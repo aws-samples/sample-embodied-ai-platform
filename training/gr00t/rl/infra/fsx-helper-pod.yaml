@@ -17,8 +17,17 @@
 #
 # The helper must be PERSISTENT and must NOT live on the HyperPod capacity the eval
 # creates and deletes — otherwise it dies with the cluster mid-sweep, exactly when the
-# script needs it to read the result. This manifest therefore schedules it on ordinary
-# cluster capacity, not on a `node-role`-labelled HyperPod node.
+# script needs it to read the result.
+#
+# PLACEMENT IS ENFORCED BY AN AFFIRMATIVE nodeSelector, NOT BY OMISSION.
+# An earlier version of this file reasoned that simply not tolerating the
+# `sagemaker.amazonaws.com/node-health-status` taint and not setting a `node-role`
+# selector would keep the pod off HyperPod nodes. That reasoning is WRONG: the health
+# taint is applied to UNHEALTHY HyperPod nodes, so a healthy HyperPod node carries no
+# taint at all and will happily accept this pod — i.e. the pod would land on precisely
+# the capacity it has to outlive, and die mid-sweep. The `nodeSelector` below is
+# therefore load-bearing. If no node carries that label the pod stays Pending, which is
+# the correct failure: visibly unschedulable beats silently doomed.
 #
 # PREREQUISITES
 # -------------
@@ -27,11 +36,22 @@
 #      has none of these — bring the stack up first, then create this.
 #   2. IMAGE must be the same unified image the training/eval pods use: eval-checkpoint.sh
 #      requires bash, python3 and tensorboard in it, and verifies all three in preflight.
-#   3. Somewhere to schedule it. HyperPod instance groups are the only GPU capacity in
-#      this stack, and they are exactly where this pod must NOT run. Provide a small
-#      non-GPU node (a tiny EKS managed node group, a Fargate profile, or any existing
-#      general-purpose node) and let this pod land there. It needs no GPU: it only reads
-#      and writes files on the FSx mount.
+#   3. Non-HyperPod capacity labelled `workload.i4h/fsx-helper=true`. HyperPod instance
+#      groups are the only compute this stack provisions, and they are exactly where this
+#      pod must NOT run, so you must supply a node yourself and label it:
+#
+#        # a one-node managed node group is the supported path; min=0/desired=0/max=1
+#        # lets you scale it up only for an eval and back to zero afterwards
+#        eksctl create nodegroup --cluster <eks-cluster> --name utility \
+#          --node-type m5.large --nodes 1 --nodes-min 0 --nodes-max 1
+#        kubectl label node <node> workload.i4h/fsx-helper=true
+#
+#      It needs no GPU — it only reads and writes files on the FSx mount.
+#
+#      NOT Fargate. EKS Fargate cannot mount FSx for Lustre at all (the FSx CSI driver
+#      is unsupported there, and Fargate offers statically-provisioned EFS as its only
+#      persistent filesystem), and Fargate additionally force-deletes long-lived pods
+#      during its OS-patching cycle — both disqualifying for this role.
 #
 # APPLY
 # -----
@@ -64,8 +84,14 @@ metadata:
     role: fsx-maintenance
 spec:
   restartPolicy: Always
-  # Do NOT tolerate the HyperPod health taint and do NOT select a node-role. That keeps
-  # this pod off the HyperPod instance groups whose lifecycle the eval owns.
+  # LOAD-BEARING. Pins the helper to capacity that is NOT part of the HyperPod cluster
+  # whose lifecycle the eval owns. Omitting this does not keep the pod off HyperPod
+  # nodes — healthy HyperPod nodes are untainted and would accept it. No labelled node
+  # => Pending, which is the failure mode you want.
+  nodeSelector:
+    workload.i4h/fsx-helper: "true"
+  # Deliberately NO toleration for sagemaker.amazonaws.com/node-health-status: this pod
+  # has no business running on HyperPod capacity, healthy or otherwise.
   containers:
     - name: helper
       image: IMAGE_PLACEHOLDER
