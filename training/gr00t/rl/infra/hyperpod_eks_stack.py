@@ -114,6 +114,9 @@ class HyperPodEKSStack(Stack):
         image_uri: str,
         num_rollout_workers: int = 8,
         fsx_capacity_gib: int = 1200,
+        # Pins FSx + every instance group to ONE subnet/AZ. Mandatory when the learner
+        # draws on an AZ-scoped Flexible Training Plan (see region 4).
+        fsx_subnet_id: str = None,
         learner_instance_type: str = "ml.p5.48xlarge",
         rollout_instance_type: str = "ml.g6e.8xlarge",
         # Non-HyperPod capacity for the FSx helper pod (region 4b). Created at
@@ -226,28 +229,16 @@ class HyperPodEKSStack(Stack):
             source_security_group_id=fsx_sg.attr_group_id,
             description="Lustre OST/MDT (self)",
         )
-        # EKS-CLUSTER-SG INGRESS — required for the UtilityNodes managed node group.
-        # The rules above are SELF-ingress only: they permit Lustre traffic from anything
-        # carrying fsx_sg itself, which is how the HyperPod nodes get access (the cluster's
-        # vpc_config attaches fsx_sg_id to them further down). A managed node group cannot
-        # be given an arbitrary extra security group without a custom launch template — it
-        # gets the EKS CLUSTER security group — so without these two rules the utility node
-        # comes up healthy, the helper pod schedules, and the FSx mount then fails. Mirrors
-        # what the plain-eks stack does for its managed node groups.
-        ec2.CfnSecurityGroupIngress(
-            self, "FsxClusterSgIngress988",
-            group_id=fsx_sg.attr_group_id,
-            ip_protocol="tcp", from_port=988, to_port=988,
-            source_security_group_id=cluster.cluster_security_group_id,
-            description="Lustre MGS/MGC from EKS-managed nodes (UtilityNodes)",
-        )
-        ec2.CfnSecurityGroupIngress(
-            self, "FsxClusterSgIngress1018",
-            group_id=fsx_sg.attr_group_id,
-            ip_protocol="tcp", from_port=1018, to_port=1023,
-            source_security_group_id=cluster.cluster_security_group_id,
-            description="Lustre OST/MDT from EKS-managed nodes (UtilityNodes)",
-        )
+        # NOTE ON EKS-CLUSTER-SG INGRESS (do not re-add it as separate rules).
+        # The UtilityNodes managed node group needs Lustre access and, having no custom
+        # launch template, carries the EKS CLUSTER security group rather than fsx_sg. That
+        # access is ALREADY granted by the two INLINE `security_group_ingress` rules on
+        # fsx_sg above, whose source is cluster.cluster_security_group_id. Adding equivalent
+        # standalone CfnSecurityGroupIngress resources duplicates them exactly, and EC2
+        # rejects duplicate rules -> phase 1 fails with InvalidPermission.Duplicate. The
+        # FsxSelfIngress* rules are the separate self-referencing pair the HyperPod nodes
+        # use (the cluster vpc_config attaches fsx_sg_id to them further down); they are
+        # additive, not a substitute, and both pairs are required.
         fsx_sg_id = fsx_sg.attr_group_id
 
         # EFA self-referencing EGRESS (a real root cause we hit). The EKS-managed
@@ -275,9 +266,20 @@ class HyperPodEKSStack(Stack):
         # ==============================================================
         # FSx is single-AZ — pick one private subnet and pin the HyperPod instance
         # groups to it (a HyperPod job's nodes land in one AZ; AWS's HyperPod-on-EKS guidance).
-        fsx_subnet = vpc.select_subnets(
-            subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
-        ).subnets[0]
+        # Default (fsx_subnet_id unset): first PRIVATE_WITH_EGRESS subnet, so the
+        # synthesized template is byte-identical to the historical default. Set
+        # fsx_subnet_id (--context) to pin FSx AND both instance groups AND the
+        # UtilityNodes group to a SPECIFIC subnet. This is REQUIRED, not cosmetic, when
+        # the learner draws on a Flexible Training Plan: an FTP reserves capacity in ONE
+        # AZ, so if index 0 resolves to a different AZ the instance group can never fill
+        # and the cluster sits InService at 0/1 with no FailureMessage. Index 0 depends
+        # on the cached VPC lookup order — do not rely on it.
+        if fsx_subnet_id:
+            fsx_subnet = ec2.Subnet.from_subnet_id(self, "FsxSubnet", fsx_subnet_id)
+        else:
+            fsx_subnet = vpc.select_subnets(
+                subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
+            ).subnets[0]
 
         fsx_security_group = ec2.SecurityGroup.from_security_group_id(
             self, "FsxSGImport", fsx_sg_id
