@@ -226,6 +226,28 @@ class HyperPodEKSStack(Stack):
             source_security_group_id=fsx_sg.attr_group_id,
             description="Lustre OST/MDT (self)",
         )
+        # EKS-CLUSTER-SG INGRESS — required for the UtilityNodes managed node group.
+        # The rules above are SELF-ingress only: they permit Lustre traffic from anything
+        # carrying fsx_sg itself, which is how the HyperPod nodes get access (the cluster's
+        # vpc_config attaches fsx_sg_id to them further down). A managed node group cannot
+        # be given an arbitrary extra security group without a custom launch template — it
+        # gets the EKS CLUSTER security group — so without these two rules the utility node
+        # comes up healthy, the helper pod schedules, and the FSx mount then fails. Mirrors
+        # what the plain-eks stack does for its managed node groups.
+        ec2.CfnSecurityGroupIngress(
+            self, "FsxClusterSgIngress988",
+            group_id=fsx_sg.attr_group_id,
+            ip_protocol="tcp", from_port=988, to_port=988,
+            source_security_group_id=cluster.cluster_security_group_id,
+            description="Lustre MGS/MGC from EKS-managed nodes (UtilityNodes)",
+        )
+        ec2.CfnSecurityGroupIngress(
+            self, "FsxClusterSgIngress1018",
+            group_id=fsx_sg.attr_group_id,
+            ip_protocol="tcp", from_port=1018, to_port=1023,
+            source_security_group_id=cluster.cluster_security_group_id,
+            description="Lustre OST/MDT from EKS-managed nodes (UtilityNodes)",
+        )
         fsx_sg_id = fsx_sg.attr_group_id
 
         # EFA self-referencing EGRESS (a real root cause we hit). The EKS-managed
