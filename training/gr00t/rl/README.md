@@ -171,6 +171,80 @@ It does a local `docker build`/`push` to the same `gr00t-rl-unified` repo and pr
 AWS_REGION=<region> AWS_DEFAULT_REGION=<region> cdk deploy --context compute_backend=batch-mnp
 ```
 
+### Deploy (HyperPod on EKS)
+
+Reserved-capacity variant. Same runtime as the EKS path — the difference is that worker
+nodes come from a SageMaker HyperPod cluster instead of EKS managed node groups. See
+[ARCHITECTURE.md](ARCHITECTURE.md#hyperpod-on-eks--fourth-backend) for the topology and
+[`skills/deploy-hyperpod-eks-training/`](skills/deploy-hyperpod-eks-training/SKILL.md) for
+the full runbook.
+
+**Extra prerequisites beyond the EKS path.** Both HyperPod *"for cluster usage"* quotas
+start at `0.0` and must be raised **before** anything will deploy:
+
+| Quota | Code | Need |
+|---|---|---|
+| `ml.p5.48xlarge for cluster usage` | `L-8762A75F` | ≥ 1, and only if the learner runs on-demand (a training plan uses the reserved-capacity quota instead) |
+| `ml.g6e.8xlarge for cluster usage` | `L-69F95BD9` | ≥ `num_rollout_workers` (+1 more in eval mode, where the head is also a g6e) |
+
+The g6e increase typically needs a support case — submit early. A Flexible Training Plan
+for the p5 is created out-of-band (`aws sagemaker create-training-plan`) and passed as
+`TRAINING_PLAN_ARN`; omit it and the learner falls back to on-demand, which then also
+needs the p5 quota above. `ml.g6e.8xlarge` is **not** training-plan-eligible, so the
+rollout fleet is always on-demand.
+
+```bash
+# 0. Build the image + stage the bucket (same artifacts pipeline as the eks path)
+cdk deploy GR00TRLArtifactsStack --context compute_backend=hyperpod-eks \
+    --context s3_data_bucket=<S3_DATA_BUCKET>
+./infra/prepare-artifacts.sh --backend hyperpod-eks --bucket <S3_DATA_BUCKET>
+
+# 1. Region/account must be explicit — the CLI otherwise defaults to us-east-1 and the
+#    CDK VPC lookup fails with "Could not find any VPCs".
+export CDK_DEFAULT_REGION=<region> AWS_REGION=<region> \
+       AWS_DEFAULT_REGION=<region> CDK_DEFAULT_ACCOUNT=<AWS_ACCOUNT_ID>
+export VPC_ID=<VPC_ID> S3_DATA_BUCKET=<S3_DATA_BUCKET> IMAGE_URI=<resolved-image-uri>
+export TRAINING_PLAN_ARN=<arn>     # optional; omit => on-demand p5 learner
+export NUM_ROLLOUT_WORKERS=8
+export ENVS_PER_WORKER=8           # REQUIRED in train mode; unset OOMs the L40S
+
+# 2. Dry-run: read-only preflight, prints every mutating command, spends nothing
+cd infra && ./deploy-hyperpod-eks.sh
+
+# 3. Real deploy (asks you to type a confirmation string)
+./deploy-hyperpod-eks.sh --execute
+```
+
+The script is **two-phase** by necessity: SageMaker requires the mandatory HyperPod
+dependencies Helm chart to be present in the cluster *before* the HyperPod cluster is
+created, so phase 1 deploys everything except the cluster, the chart is installed, then
+phase 2 adds the cluster. That makes it **initial-bring-up only** — re-running it against
+a stack that already owns a live cluster makes CloudFormation read phase 1's missing
+resource as a removal and delete that cluster. To switch an existing cluster between train
+and eval, run a single-phase
+`cdk deploy --context create_hyperpod_cluster=true --context mode=<train|eval>` instead.
+
+**Evaluation** needs one extra piece: a persistent FSx helper pod, because on this backend
+the config patch happens before any cluster exists and so there is no RayCluster worker to
+discover. Apply [`infra/fsx-helper-pod.yaml`](infra/fsx-helper-pod.yaml) (read its header
+for prerequisites), then:
+
+```bash
+export FSX_HELPER_POD=fsx-helper
+./infra/eval-checkpoint.sh --ckpt <s3-uri-or-fsx-path> --stages 3 --execute
+```
+
+Note that eval uses a **different worker count** from train: the eval head is a g6e
+eval-learner that also runs environments, so the node count is `1 + workers` and
+`--n` must divide it — for the default `--n 64`, use 7 workers. `eval-checkpoint.sh`
+sets and validates this, and refuses to spend anything if the arithmetic does not work.
+
+**Teardown.** `aws sagemaker delete-cluster` **before** `cdk destroy`, so the cluster and
+its ENIs clear first. The call is asynchronous — instances bill until deletion actually
+completes — and it releases **worker compute only**: the EKS control plane, FSx, CloudWatch
+log groups and the rest of the stack keep billing, and a training plan is a separate
+commitment that deleting the cluster does not cancel.
+
 ### Canonical end-to-end run (validated): smoke-eval → train → eval → teardown
 
 The cheapest way to prove the whole path works before committing to a real run. Each step
