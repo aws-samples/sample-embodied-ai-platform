@@ -319,7 +319,7 @@ class HyperPodEKSStack(Stack):
         # internet egress at all. Worth doing if this rule pair ever causes trouble
         # again; it changes the SG topology, so it is a deliberate follow-up rather than
         # a drive-by edit.
-        ec2.CfnSecurityGroupEgress(
+        all_outbound = ec2.CfnSecurityGroupEgress(
             self, "HyperPodClusterSgAllOutbound",
             group_id=cluster.cluster_security_group_id,
             ip_protocol="-1",
@@ -334,6 +334,20 @@ class HyperPodEKSStack(Stack):
             description="Mandatory self-referencing egress for EFA (p5 32-interface)",
         )
         self._efa_self_egress = efa_self_egress
+        # TEARDOWN ORDERING — load-bearing, learned the hard way on 2026-09-05.
+        #
+        # CloudFormation deletes in reverse dependency order, and by default these two
+        # egress rules have NO relationship to the kubectl-managed resources. On the
+        # first successful teardown CFN deleted BOTH egress rules first, which stripped
+        # all outbound from the cluster SG while `Custom::AWSCDK-EKS-*` deletes were
+        # still pending -- so the kubectl provider Lambda lost its route to STS/EKS and
+        # the stack sat in DELETE_IN_PROGRESS on aws-auth and the RayCluster until the
+        # 0.0.0.0/0 rule was re-added by hand. Exactly the create-time failure, mirrored.
+        #
+        # Making every kubectl resource depend on the egress rules forces CFN to delete
+        # the kubectl resources FIRST and tear the rules down afterwards. Same trick the
+        # CfnCluster already uses for its VPC/ENI policy below.
+        self._sg_egress_rules = [all_outbound, efa_self_egress]
         # endregion
 
         # ==============================================================
@@ -749,6 +763,16 @@ class HyperPodEKSStack(Stack):
         )
         entrypoint_cm.node.add_dependency(training_ns)
         # endregion
+
+        # Force CFN to delete every kubectl-managed resource BEFORE the cluster-SG
+        # egress rules (see the teardown-ordering note in region 3). Without this the
+        # rules go first, the provider Lambda loses outbound, and the stack strands in
+        # DELETE_IN_PROGRESS on aws-auth / the RayCluster.
+        for _kubectl_res in (
+            kuberay_chart, training_ns, fsx_sc, fsx_pv, fsx_pvc, entrypoint_cm,
+        ):
+            for _egress in self._sg_egress_rules:
+                _kubectl_res.node.add_dependency(_egress)
 
         # ==============================================================
         # region HP. SageMaker HyperPod CfnCluster (NET-NEW — no eks analog)
@@ -1252,6 +1276,10 @@ class HyperPodEKSStack(Stack):
                 },
             },
         )
+        # Same teardown-ordering guard as the other kubectl resources above.
+        for _egress in self._sg_egress_rules:
+            raycluster.node.add_dependency(_egress)
+
         # endregion
 
         # ==============================================================
