@@ -291,11 +291,15 @@ class HyperPodEKSStack(Stack):
         # ---------------------------------------------------------------------
         # MUST COME WITH THE SELF-EGRESS RULE BELOW. DO NOT DELETE.
         #
-        # EC2 removes a security group's default "allow all outbound" rule as soon as
-        # you add ANY explicit egress rule to that group. The self-referencing EFA rule
-        # below is such a rule, so adding it silently strips all-outbound from the
+        # When CloudFormation manages egress on a security group, declaring an explicit
+        # egress rule causes it to revoke the group's default all-outbound rules
+        # (0.0.0.0/0 and ::/0) -- CloudTrail shows the revoke happening as the
+        # standalone egress resource is created. The self-referencing EFA rule below is
+        # such a rule, so adding it alone silently strips all-outbound from the
         # EKS-managed cluster security group -- and that group is attached to the CDK
         # kubectl/provider Lambdas, every managed node, and every HyperPod node.
+        # (This is a CloudFormation-semantics effect, NOT a blanket EC2 rule: calling
+        # AuthorizeSecurityGroupEgress directly only adds.)
         #
         # Observed failure (2026-09-05): with only the EFA self-egress present, phase 1
         # wedged for over an hour. The kubectl provider Lambda could not reach STS, the
@@ -308,6 +312,13 @@ class HyperPodEKSStack(Stack):
         # So restore explicitly what the default rule used to provide. This is not a
         # widening: it is the same all-outbound access the group had before any explicit
         # egress rule existed.
+        #
+        # TIGHTER ALTERNATIVE, not taken here: put the self-referencing EFA ingress and
+        # egress on a DEDICATED security group attached alongside the EKS cluster SG.
+        # The cluster SG then keeps its untouched defaults and the EFA group needs no
+        # internet egress at all. Worth doing if this rule pair ever causes trouble
+        # again; it changes the SG topology, so it is a deliberate follow-up rather than
+        # a drive-by edit.
         ec2.CfnSecurityGroupEgress(
             self, "HyperPodClusterSgAllOutbound",
             group_id=cluster.cluster_security_group_id,
