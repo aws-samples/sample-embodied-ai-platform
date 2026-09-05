@@ -288,6 +288,33 @@ class HyperPodEKSStack(Stack):
         # ("EFA health checks did not run successfully") -> instance replaced -> loop.
         # This rule is a strict subset of the existing 0.0.0.0/0 egress (no new real
         # access) and cannot be turned off via OnStartDeepHealthChecks.
+        # ---------------------------------------------------------------------
+        # MUST COME WITH THE SELF-EGRESS RULE BELOW. DO NOT DELETE.
+        #
+        # EC2 removes a security group's default "allow all outbound" rule as soon as
+        # you add ANY explicit egress rule to that group. The self-referencing EFA rule
+        # below is such a rule, so adding it silently strips all-outbound from the
+        # EKS-managed cluster security group -- and that group is attached to the CDK
+        # kubectl/provider Lambdas, every managed node, and every HyperPod node.
+        #
+        # Observed failure (2026-09-05): with only the EFA self-egress present, phase 1
+        # wedged for over an hour. The kubectl provider Lambda could not reach STS, the
+        # EKS API or the Lambda API, so it was never even invoked: four
+        # Custom::AWSCDK-EKS-* resources sat in CREATE_IN_PROGRESS, the handler produced
+        # no log group at all, and the NAT gateway showed literally zero bytes from the
+        # VPC. There is no error message anywhere -- the connections just hang -- which
+        # makes this extremely expensive to diagnose after the fact.
+        #
+        # So restore explicitly what the default rule used to provide. This is not a
+        # widening: it is the same all-outbound access the group had before any explicit
+        # egress rule existed.
+        ec2.CfnSecurityGroupEgress(
+            self, "HyperPodClusterSgAllOutbound",
+            group_id=cluster.cluster_security_group_id,
+            ip_protocol="-1",
+            cidr_ip="0.0.0.0/0",
+            description="Restore default all-outbound (EC2 drops it once any explicit egress is added)",
+        )
         efa_self_egress = ec2.CfnSecurityGroupEgress(
             self, "HyperPodEfaSelfEgress",
             group_id=cluster.cluster_security_group_id,
