@@ -85,6 +85,12 @@ from aws_cdk import (
 from aws_cdk.lambda_layer_kubectl_v31 import KubectlV31Layer
 from constructs import Construct
 
+# Label that pins the FSx helper pod to non-HyperPod capacity. Must stay in sync with
+# the nodeSelector in infra/fsx-helper-pod.yaml — placement is enforced affirmatively,
+# because healthy HyperPod nodes are untainted and would otherwise accept the pod.
+FSX_HELPER_LABEL_KEY = "workload.i4h/fsx-helper"
+FSX_HELPER_LABEL_VALUE = "true"
+
 
 class HyperPodEKSStack(Stack):
     """SageMaker HyperPod (EKS-orchestrated) cluster for heterogeneous GPU training.
@@ -110,6 +116,9 @@ class HyperPodEKSStack(Stack):
         fsx_capacity_gib: int = 1200,
         learner_instance_type: str = "ml.p5.48xlarge",
         rollout_instance_type: str = "ml.g6e.8xlarge",
+        # Non-HyperPod capacity for the FSx helper pod (region 4b). Created at
+        # desired=0 so it is free between runs; eval-checkpoint.sh scales it.
+        utility_instance_type: str = "m5.large",
         training_plan_arn: str = None,
         create_hyperpod_cluster: bool = True,
         hyperpod_ami_id: str = None,
@@ -281,7 +290,68 @@ class HyperPodEKSStack(Stack):
             ),
             batch_import_meta_data_on_create=True,
         )
+        # DRA SEMANTICS YOU MUST KNOW BEFORE RELYING ON THIS (all per the FSx docs):
+        #
+        # 1. AUTO-EXPORT IS NOT A LIVE MIRROR. A file's CONTENT is propagated to S3 only
+        #    after it is CLOSED. Long-lived append-only files — TensorBoard tfevents
+        #    being the case that matters here — are held open for the life of a run and
+        #    therefore do NOT appear in S3 while that run is in flight. Read live metrics
+        #    from the FSx mount, never from S3. (Checkpoints are fine: torch.save closes.)
+        #
+        # 2. DELETING THE FILESYSTEM WITH AN EXPORT BACKLOG LOSES THAT BACKLOG. If the
+        #    CloudWatch metric AgeOfOldestQueuedMessage (dimension AutoExport) is > 0 when
+        #    the filesystem or the DRA is deleted, the not-yet-exported changes never
+        #    reach S3 — i.e. `cdk destroy` can silently drop the tail of a run. Drain it
+        #    to zero before destroying anything you care about.
+        #
+        # 3. BIDIRECTIONAL DRA HAS NO DEFINED WRITE PRECEDENCE. With BOTH auto-import and
+        #    auto-export enabled (as here), AWS states that if the same file is modified
+        #    in both places either side may overwrite the other, and a later edit is NOT
+        #    guaranteed to win. The rule this repo follows: FSx-mounted files are edited
+        #    ONLY from the FSx side. Never "optimize" a config write by putting the object
+        #    in S3 and waiting for import — auto-import is best-effort with no
+        #    per-object readiness signal, so that is a silent-wrong-config race.
+        #
+        # 4. ATTACHING A DRA DISABLES FSx FILESYSTEM BACKUPS. S3 is the durability story
+        #    for this filesystem; there are no FSx-native backups to fall back on.
         # endregion
+
+        # ==============================================================
+        # region 4b. UtilityNodes — non-HyperPod capacity for the FSx helper
+        # ==============================================================
+        # WHY THIS EXISTS. eval-checkpoint.sh --backend hyperpod-eks needs a pod with
+        # the FSx PVC mounted that SURVIVES the HyperPod cluster the eval creates and
+        # then deletes (it patches a config before the cluster exists and reads the
+        # metric after). HyperPod instance groups are the only other compute here, and
+        # they are exactly the wrong place: they die with the cluster. So the stack owns
+        # a tiny non-HyperPod node group for that helper and nothing else.
+        #
+        # An earlier iteration tried to solve this by omission — no health-taint
+        # toleration, no node-role selector — on the theory that would keep the helper
+        # off HyperPod nodes. It does not: the sagemaker health taint marks UNHEALTHY
+        # nodes, so a healthy HyperPod node is untainted and accepts the pod. Placement
+        # must be affirmative, hence the label below and the matching nodeSelector in
+        # fsx-helper-pod.yaml.
+        #
+        # NOT Fargate: EKS Fargate cannot mount FSx for Lustre (the CSI driver is
+        # unsupported there; statically-provisioned EFS is its only persistent
+        # filesystem) and it force-deletes long-lived pods during OS patching.
+        #
+        # COST. Created at min=0/desired=0/max=1, so it costs NOTHING between runs.
+        # eval-checkpoint.sh scales it to 1 before helper preflight and back to 0 in its
+        # EXIT trap, after the HyperPod cluster is confirmed gone. Left at desired=1 an
+        # m5.large is roughly $0.10/hr. Pinned to the FSx subnet so the mount is in-AZ.
+        utility_nodes = cluster.add_nodegroup_capacity(
+            "UtilityNodes",
+            instance_types=[ec2.InstanceType(utility_instance_type)],
+            min_size=0,
+            max_size=1,
+            desired_size=0,
+            subnets=ec2.SubnetSelection(subnets=[fsx_subnet]),
+            labels={FSX_HELPER_LABEL_KEY: FSX_HELPER_LABEL_VALUE},
+            capacity_type=eks.CapacityType.ON_DEMAND,
+        )
+        utility_nodes.node.add_dependency(lustre_fs)
 
         # ==============================================================
         # region 5. HyperPod instance-group compute  (REPLACES eks region 5)
@@ -1108,6 +1178,15 @@ class HyperPodEKSStack(Stack):
             "ClusterEndpoint",
             value=cluster.cluster_endpoint,
             description="EKS cluster API endpoint",
+        )
+        CfnOutput(
+            self,
+            "UtilityNodegroupName",
+            value=utility_nodes.nodegroup_name,
+            description=(
+                "Managed nodegroup that hosts the FSx helper pod (desired=0 by default). "
+                "Pass to eval-checkpoint.sh as UTILITY_NODEGROUP to skip discovery."
+            ),
         )
         if hyperpod_cluster is not None:
             CfnOutput(

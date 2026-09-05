@@ -170,6 +170,19 @@ HYPERPOD_CLUSTER_NAME="gr00t-rl-hyperpod"
 # and 64 % 9 != 0 => the eval head asserts and crash-loops. 7 => 8 nodes, which divides
 # the default N=64 at 8 envs/node. Change --n and this together, never one alone.
 HYPERPOD_NUM_ROLLOUT_WORKERS="${HYPERPOD_NUM_ROLLOUT_WORKERS:-7}"
+# The EKS cluster that ORCHESTRATES the HyperPod cluster (distinct from the plain-eks
+# backend's cluster). Used only to scale the utility nodegroup below.
+HYPERPOD_EKS_CLUSTER_NAME="gr00t-rl-hyperpod-eks"
+# The non-HyperPod nodegroup that hosts FSX_HELPER_POD (stack region 4b, created at
+# desired=0 so it costs nothing between runs). This script scales it to 1 before the
+# helper preflight and back to 0 on the way out. Empty => discover by substring, the
+# same pattern the eks teardown uses for its nodegroups. Set it to the stack's
+# UtilityNodegroupName output to skip discovery.
+UTILITY_NODEGROUP="${UTILITY_NODEGROUP:-}"
+# Optional: the FSx filesystem id (stack output FsxFileSystemId). When set, teardown
+# reports whether the auto-export backlog is drained, because deleting the filesystem
+# with a backlog silently loses the un-exported tail of this run.
+FSX_FILESYSTEM_ID="${FSX_FILESYSTEM_ID:-}"
 # The eval BATCH shape, for the SECOND divisibility invariant (see
 # check_eval_batch_divisibility). They exist so this script can pre-check an assertion
 # RLinf otherwise raises only after the paid cluster is already up.
@@ -438,6 +451,26 @@ hyperpod_cluster_state() {
   esac
 }
 
+# scale_utility_nodes(): set the utility nodegroup's desired size. That nodegroup is the
+# ONLY non-HyperPod capacity in this stack and it exists solely to host FSX_HELPER_POD,
+# which must outlive the HyperPod cluster this script creates and deletes. It sits at
+# desired=0 between runs, so this is what makes the helper both available and free.
+# Idempotent and dry-run-visible. Never call it with the HyperPod cluster still up if
+# n==0 — teardown order matters (see teardown_eval_cluster).
+scale_utility_nodes() {
+  local want="$1"
+  echo "    Scale utility nodegroup (FSx helper host) to desired=${want}"
+  if [[ -n "$UTILITY_NODEGROUP" ]]; then
+    run aws eks update-nodegroup-config \
+      --cluster-name "$HYPERPOD_EKS_CLUSTER_NAME" --region "$REGION" \
+      --nodegroup-name "$UTILITY_NODEGROUP" \
+      --scaling-config "minSize=0,maxSize=1,desiredSize=${want}"
+  else
+    echo "    (UTILITY_NODEGROUP not pinned — discover by substring 'Utility')"
+    run_sh "for ng in \$(aws eks list-nodegroups --cluster-name '${HYPERPOD_EKS_CLUSTER_NAME}' --region '${REGION}' --query \"nodegroups[?contains(@, 'Utility')]\" --output text); do aws eks update-nodegroup-config --cluster-name '${HYPERPOD_EKS_CLUSTER_NAME}' --region '${REGION}' --nodegroup-name \"\$ng\" --scaling-config minSize=0,maxSize=1,desiredSize=${want}; done"
+  fi
+}
+
 # check_eval_batch_divisibility(): the SECOND, independent eval invariant. RLinf's
 # validate_cfg asserts, for the fsdp training backend,
 #   actor.global_batch_size % (actor.micro_batch_size * actor_world_size) == 0
@@ -586,11 +619,10 @@ if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
   fi
   # Same batch-shape invariant — the eks path runs the SAME eval entrypoint.
   check_eval_batch_divisibility "$EKS_NUM_NODES" EKS_NUM_ROLLOUT_WORKERS
-  # launch_eval_eks has no --context key for actor.global_batch_size, so a non-default
-  # EVAL_ACTOR_GBS here would validate one shape and deploy another. Refuse instead of
-  # silently ignoring it.
-  [[ "$EVAL_ACTOR_GBS" == "2048" ]] \
-    || die "EVAL_ACTOR_GBS=${EVAL_ACTOR_GBS} cannot be honored on --backend eks: this path deploys via cdk and has no context key for actor.global_batch_size, so the value would be validated but never applied. Change actor.global_batch_size in the task config instead (and set EVAL_ACTOR_GBS to match so the pre-check is correct), or use --backend hyperpod-eks, which forwards it."
+  # EVAL_ACTOR_GBS IS honored here: app.py has an eval_actor_gbs context key and the
+  # stack injects EVAL_ACTOR_GBS into the eval head-pod env, which the entrypoint reads
+  # as actor.global_batch_size. launch_eval_eks forwards it below when it differs from
+  # the yaml default, so the value the pre-check validated is the value that deploys.
 fi
 
 # Parse the reference row (comma-separated percentages) into an array.
@@ -645,6 +677,26 @@ if [[ "$EXECUTE" -eq 1 ]]; then
   [[ -n "$VPC_ID" ]]         || die "VPC_ID is empty. Export VPC_ID=<vpc-id>."
   [[ -n "$S3_DATA_BUCKET" ]] || die "S3_DATA_BUCKET is empty. Export S3_DATA_BUCKET=<bucket>."
   [[ -n "$IMAGE_URI" ]]      || die "IMAGE_URI is empty. Export IMAGE_URI=<account>.dkr.ecr.${REGION}.amazonaws.com/<repo>:<tag>."
+fi
+
+# =============================================================================
+#  UTILITY-NODEGROUP SCALE-UP (hyperpod-eks) — the FSx helper's host
+# =============================================================================
+# The utility nodegroup exists solely to host FSX_HELPER_POD, which must outlive the
+# HyperPod cluster this script creates and deletes. It sits at desired=0 between runs, so
+# without scaling it up first the helper pod is Pending and every check below fails.
+# Gated on BACKEND, not on --execute, so dry-run still PRINTS the command it would issue
+# (the run() guard is what makes it safe). The readiness wait is execute-only because
+# there is nothing to wait for in a dry-run.
+if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]]; then
+  say "PREFLIGHT — scale up the utility nodegroup that hosts the FSx helper"
+  scale_utility_nodes 1
+  if [[ "$EXECUTE" -eq 1 ]]; then
+    echo "    Waiting for the helper pod to become Ready on the new node (max ${REFORM_TIMEOUT}s)"
+    kubectl wait -n "$K8S_NAMESPACE" --for=condition=Ready \
+      "pod/${FSX_HELPER_POD}" --timeout="${REFORM_TIMEOUT}s" \
+      || die "FSX_HELPER_POD '${FSX_HELPER_POD}' did not become Ready after scaling the utility nodegroup. If it is Pending, check that a node carries the label workload.i4h/fsx-helper=true (see infra/fsx-helper-pod.yaml)."
+  fi
 fi
 
 # =============================================================================
@@ -811,6 +863,27 @@ teardown_eval_cluster() {
     run aws sagemaker delete-cluster \
       --cluster-name "$HYPERPOD_CLUSTER_NAME" --region "$REGION"
   fi
+  # EXPORT DRAIN CHECK. Deleting the FSx filesystem (or its DRA) while auto-export has
+  # a backlog permanently loses the un-exported changes — i.e. the tail of this eval's
+  # outputs. This script does not delete FSx, but it is the last thing to touch it before
+  # an operator runs `cdk destroy`, so surface the backlog rather than let it be silent.
+  if [[ "$EXECUTE" -eq 1 ]]; then
+    _lag="$(aws cloudwatch get-metric-statistics --namespace AWS/FSx \
+      --metric-name AgeOfOldestQueuedMessage --dimensions Name=FileSystemId,Value="${FSX_FILESYSTEM_ID:-}" Name=Publisher,Value=AutoExport \
+      --start-time "$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" \
+      --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --period 60 --statistics Maximum \
+      --region "$REGION" --query 'max(Datapoints[].Maximum)' --output text 2>/dev/null || echo None)"
+    if [[ "$_lag" != "None" && "$_lag" != "0.0" && -n "$_lag" ]]; then
+      warn "FSx auto-export backlog is non-zero (AgeOfOldestQueuedMessage=${_lag}s). Do NOT delete the filesystem yet — un-exported changes would be lost. Wait for it to reach 0."
+    elif [[ "$_lag" == "None" ]]; then
+      echo "    (export backlog not checked — set FSX_FILESYSTEM_ID to enable this guard)"
+    else
+      ok "FSx auto-export backlog is drained — safe to destroy the filesystem if you want to."
+    fi
+  fi
+  # Release the helper's host LAST — the helper is how we read the metric, and it must
+  # outlive the HyperPod cluster. Only safe once the cluster is confirmed gone above.
+  scale_utility_nodes 0
   # NOTE: this releases WORKER COMPUTE only. The EKS control plane, FSx filesystem,
   # CloudWatch log groups and the rest of the CDK stack keep billing, and a Flexible
   # Training Plan is a separate capacity commitment that delete-cluster does NOT cancel.
@@ -1010,6 +1083,11 @@ launch_eval_eks() {
     --context "fsx_capacity_gib=${EKS_FSX_CAPACITY_GIB}"
     --context "kuberay_version=${EKS_KUBERAY_VERSION}"
   )
+  # actor.global_batch_size override. Passed ONLY when it differs from the task-yaml
+  # default, so a stack deployed without the key is not churned by a no-op context.
+  if [[ "$EVAL_ACTOR_GBS" != "2048" ]]; then
+    ctx+=( --context "eval_actor_gbs=${EVAL_ACTOR_GBS}" )
+  fi
   # rollout_subnet_ids / eval_learner_subnet_ids: pass ONLY when set (unset == app.py
   # default == FSx-AZ subnet). Set both to the same other-AZ subnet for a cross-AZ eval.
   if [[ -n "$EKS_ROLLOUT_SUBNET_IDS" ]]; then

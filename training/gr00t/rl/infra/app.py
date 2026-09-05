@@ -305,6 +305,11 @@ elif compute_backend == "hyperpod-eks":
         rollout_instance_type=(
             app.node.try_get_context("rollout_instance_type") or "ml.g6e.8xlarge"
         ),
+        # Non-HyperPod capacity for the FSx helper pod (stack region 4b). Created at
+        # desired=0, so it is free until eval-checkpoint.sh scales it up for an eval.
+        utility_instance_type=(
+            app.node.try_get_context("utility_instance_type") or "m5.large"
+        ),
         # HyperPod capacity seam: a Flexible Training Plan for the p5 learner, created
         # out-of-band via `aws sagemaker create-training-plan`. May be None for synth —
         # the learner then falls back to on-demand at deploy (which needs the p5
