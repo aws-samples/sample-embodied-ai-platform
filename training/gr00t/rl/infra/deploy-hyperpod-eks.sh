@@ -118,6 +118,14 @@ ENVS_PER_WORKER="${ENVS_PER_WORKER:-}"
 # subnet IDs to place ONLY the rollout fleet in another AZ when the FSx AZ is
 # g6e-capacity-dry; the learner + FSx remain in the FSx AZ and rollout reads FSx cross-AZ.
 ROLLOUT_SUBNET_IDS="${ROLLOUT_SUBNET_IDS:-}"
+# Pins FSx AND both HyperPod instance groups AND the UtilityNodes group to ONE
+# subnet, i.e. one AZ. Unset => the stack falls back to the first PRIVATE_WITH_EGRESS
+# subnet, whose identity depends on the cached VPC lookup order.
+# SET THIS whenever TRAINING_PLAN_ARN is set: a Flexible Training Plan reserves
+# capacity in a single AZ, so an instance group placed in any other AZ can never be
+# filled -- the cluster reports InService with the group at 0/N and emits no
+# FailureMessage, which is indistinguishable from ordinary capacity scarcity.
+FSX_SUBNET_ID="${FSX_SUBNET_ID:-}"
 # Optional pinned HyperPod base AMI. The stock DLAMI ships a newer NVIDIA
 # driver that crashes Isaac Sim's RTX renderer; pin an AL2023 HyperPod AMI with driver
 # 580 for camera-based eval. Empty => stock/latest DLAMI.
@@ -415,6 +423,9 @@ CDK_CONTEXT_ARGS=(
 )
 if [[ -n "$ROLLOUT_SUBNET_IDS" ]]; then
   CDK_CONTEXT_ARGS+=( --context "rollout_subnet_ids=${ROLLOUT_SUBNET_IDS}" )
+fi
+if [[ -n "$FSX_SUBNET_ID" ]]; then
+  CDK_CONTEXT_ARGS+=( --context "fsx_subnet_id=${FSX_SUBNET_ID}" )
 fi
 if [[ -n "$HYPERPOD_AMI_ID" ]]; then
   CDK_CONTEXT_ARGS+=( --context "hyperpod_ami_id=${HYPERPOD_AMI_ID}" )
