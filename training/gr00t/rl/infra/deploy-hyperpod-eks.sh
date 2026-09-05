@@ -126,6 +126,11 @@ ROLLOUT_SUBNET_IDS="${ROLLOUT_SUBNET_IDS:-}"
 # filled -- the cluster reports InService with the group at 0/N and emits no
 # FailureMessage, which is indistinguishable from ordinary capacity scarcity.
 FSX_SUBNET_ID="${FSX_SUBNET_ID:-}"
+# EKS control-plane minor (1.31 default .. 1.35). Selects the cluster version AND the
+# matching kubectl Lambda layer. Bump this in step with any live control-plane upgrade:
+# AWS supports kubectl only within one minor, and the CDK path applies every Kubernetes
+# object -- and tears them down -- through that layer's kubectl.
+KUBERNETES_VERSION="${KUBERNETES_VERSION:-}"
 # Optional pinned HyperPod base AMI. The stock DLAMI ships a newer NVIDIA
 # driver that crashes Isaac Sim's RTX renderer; pin an AL2023 HyperPod AMI with driver
 # 580 for camera-based eval. Empty => stock/latest DLAMI.
@@ -426,6 +431,9 @@ if [[ -n "$ROLLOUT_SUBNET_IDS" ]]; then
 fi
 if [[ -n "$FSX_SUBNET_ID" ]]; then
   CDK_CONTEXT_ARGS+=( --context "fsx_subnet_id=${FSX_SUBNET_ID}" )
+fi
+if [[ -n "$KUBERNETES_VERSION" ]]; then
+  CDK_CONTEXT_ARGS+=( --context "kubernetes_version=${KUBERNETES_VERSION}" )
 fi
 if [[ -n "$HYPERPOD_AMI_ID" ]]; then
   CDK_CONTEXT_ARGS+=( --context "hyperpod_ami_id=${HYPERPOD_AMI_ID}" )

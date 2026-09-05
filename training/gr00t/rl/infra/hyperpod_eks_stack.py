@@ -83,6 +83,10 @@ from aws_cdk import (
     aws_sagemaker as sagemaker,
 )
 from aws_cdk.lambda_layer_kubectl_v31 import KubectlV31Layer
+from aws_cdk.lambda_layer_kubectl_v32 import KubectlV32Layer
+from aws_cdk.lambda_layer_kubectl_v33 import KubectlV33Layer
+from aws_cdk.lambda_layer_kubectl_v34 import KubectlV34Layer
+from aws_cdk.lambda_layer_kubectl_v35 import KubectlV35Layer
 from constructs import Construct
 
 # Label that pins the FSx helper pod to non-HyperPod capacity. Must stay in sync with
@@ -90,6 +94,27 @@ from constructs import Construct
 # because healthy HyperPod nodes are untainted and would otherwise accept the pod.
 FSX_HELPER_LABEL_KEY = "workload.i4h/fsx-helper"
 FSX_HELPER_LABEL_VALUE = "true"
+
+
+# EKS control-plane version -> (CDK enum, matching kubectl Lambda-layer class).
+#
+# The kubectl layer is NOT cosmetic. Every CDK-managed Kubernetes object in this
+# stack (namespace, StorageClass, PV/PVC, entrypoint ConfigMap, RayCluster, the
+# KubeRay Helm release) is applied by a Lambda running this layer's kubectl binary.
+# AWS supports kubectl only within ONE minor of the control plane, so if the cluster
+# is upgraded past the pinned layer, later manifest updates -- AND TEARDOWN, which
+# also shells out to kubectl -- start failing. A stack pinned to 1.31 against a 1.35
+# cluster is the documented way to strand a stack in DELETE_FAILED.
+#
+# Upgrading a live cluster is one minor at a time; bump kubernetes_version in step
+# with it so the layer follows the control plane.
+KUBECTL_LAYERS = {
+    "1.31": (eks.KubernetesVersion.V1_31, KubectlV31Layer),
+    "1.32": (eks.KubernetesVersion.V1_32, KubectlV32Layer),
+    "1.33": (eks.KubernetesVersion.V1_33, KubectlV33Layer),
+    "1.34": (eks.KubernetesVersion.V1_34, KubectlV34Layer),
+    "1.35": (eks.KubernetesVersion.V1_35, KubectlV35Layer),
+}
 
 
 class HyperPodEKSStack(Stack):
@@ -117,6 +142,10 @@ class HyperPodEKSStack(Stack):
         # Pins FSx + every instance group to ONE subnet/AZ. Mandatory when the learner
         # draws on an AZ-scoped Flexible Training Plan (see region 4).
         fsx_subnet_id: str = None,
+        # EKS control-plane minor. Default "1.31" keeps synth byte-identical to the
+        # validated stack. Must be a key of KUBECTL_LAYERS so the kubectl Lambda layer
+        # tracks the control plane (see the map's comment).
+        kubernetes_version: str = "1.31",
         learner_instance_type: str = "ml.p5.48xlarge",
         rollout_instance_type: str = "ml.g6e.8xlarge",
         # Non-HyperPod capacity for the FSx helper pod (region 4b). Created at
@@ -178,12 +207,20 @@ class HyperPodEKSStack(Stack):
             role_name=f"gr00t-rl-hyperpod-eks-admin-{Stack.of(self).region}",
         )
 
+        if kubernetes_version not in KUBECTL_LAYERS:
+            raise ValueError(
+                f"kubernetes_version={kubernetes_version!r} is not supported. "
+                f"Choose one of: {sorted(KUBECTL_LAYERS)}. Adding a newer minor means "
+                "adding its aws-cdk.lambda-layer-kubectl-vNN dependency as well."
+            )
+        k8s_version, k8s_layer_cls = KUBECTL_LAYERS[kubernetes_version]
+
         cluster = eks.Cluster(
             self,
             "TrainingCluster",
             cluster_name="gr00t-rl-hyperpod-eks",
-            version=eks.KubernetesVersion.V1_31,
-            kubectl_layer=KubectlV31Layer(self, "KubectlLayer"),
+            version=k8s_version,
+            kubectl_layer=k8s_layer_cls(self, "KubectlLayer"),
             default_capacity=0,
             vpc=vpc,
             vpc_subnets=[

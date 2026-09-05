@@ -71,6 +71,10 @@ Context parameters:
   "kuberay_version"     - Optional string (EKS only). KubeRay operator Helm chart version. Default "1.1.0" is the validated version — a deploy without this flag synthesizes exactly the frozen 1.1.0 stack. Pass --context kuberay_version=1.2.0 for async node-recovery (which needs KubeRay >= 1.2.0). Omit the flag to fall back to 1.1.0; no in-place mutation of the validated stack.
   "rollout_subnet_ids"  - Optional string (EKS only). Default-off capacity-resilient rollout knob. Unset keeps the RolloutNodes node group on the single-AZ FSx subnet (byte-identical synth). Set to one or more comma-separated private subnet IDs to place the rollout fleet in a different AZ (chasing g6e capacity) while the learner and FSx stay in the FSx AZ. Applies to the RolloutNodes NG ONLY — the learner NG stays on the FSx subnet, and the eval-learner NG stays on the FSx subnet unless eval_learner_subnet_ids is also set. Reversible by omitting the flag; subnet IDs are supplied at deploy via --context and never committed.
   "eval_learner_subnet_ids" - Optional string (EKS only). Default-off capacity-resilient EVAL knob. Unset keeps the EvalLearnerNodes NG (which runs the eval head pod) on the single-AZ FSx subnet (byte-identical synth). Set to comma-separated private subnet IDs to place the eval-learner in another AZ when the FSx AZ is g6e-capacity-dry; FSx stays put and is read cross-AZ (the static CSI PV has no topology affinity). Pair with rollout_subnet_ids=<same subnet> so the eval head + rollout workers co-locate intra-AZ. Reversible by omitting; subnet IDs supplied at deploy via --context, never committed.
+  "kubernetes_version"  - Optional string (hyperpod-eks only). EKS control-plane minor: one of
+                          1.31 (default), 1.32, 1.33, 1.34, 1.35. Selects BOTH the cluster version
+                          and the matching kubectl Lambda layer, which must stay within one minor
+                          of the control plane or CDK manifest updates and TEARDOWN fail.
   "fsx_subnet_id"       - Optional string (eks + hyperpod-eks). Pins the single-AZ FSx-Lustre filesystem (and the CB/on-demand learner NG that co-locates with it) to a SPECIFIC private subnet instead of the first PRIVATE_WITH_EGRESS subnet (index 0). Set it to the subnet in the AZ that actually holds g6e/H100 capacity so FSx and the learner land together. Unset keeps the historical select_subnets(...).subnets[0] default (byte-identical synth). Subnet ID supplied at deploy via --context, never committed.
 """
 import os
@@ -303,6 +307,12 @@ elif compute_backend == "hyperpod-eks":
         # training_plan_arn is set: a Flexible Training Plan reserves capacity in a single
         # AZ, and an instance group in the wrong AZ never fills (InService at 0/1, no error).
         fsx_subnet_id=app.node.try_get_context("fsx_subnet_id"),
+        # EKS control-plane minor. Bump IN STEP with a live cluster upgrade so the
+        # kubectl Lambda layer stays within one minor of the control plane; otherwise
+        # CDK manifest updates and teardown start failing against the upgraded cluster.
+        kubernetes_version=(
+            app.node.try_get_context("kubernetes_version") or "1.31"
+        ),
         learner_instance_type=(
             app.node.try_get_context("learner_instance_type") or "ml.p5.48xlarge"
         ),
