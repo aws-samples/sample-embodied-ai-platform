@@ -23,6 +23,7 @@
 # the run()/run_sh() guard, so it is impossible to spend anything without --execute.
 #
 #   Dry-run (default, safe):   ./eval-checkpoint.sh --ckpt s3://<bucket>/<...>/full_weights.pt
+#   Dry-run (eks backend):     ./eval-checkpoint.sh --backend eks --ckpt s3://... --n 64
 #   Real (PAID) eval:          ./eval-checkpoint.sh --ckpt s3://... --execute
 #   Syntax check only:         bash -n ./eval-checkpoint.sh
 #   Usage:                     ./eval-checkpoint.sh --help
@@ -42,24 +43,59 @@
 #   via env or args. Nothing internal is baked in.
 #
 # ─────────────────────────────────────────────────────────────────────────────
-#  BACKEND: EKS heterogeneous stack (GR00TRLEKSStack)
+#  BACKEND SELECTION  ( --backend {hyperpod-eks | eks} , default hyperpod-eks )
 # ─────────────────────────────────────────────────────────────────────────────
-# This runbook targets the plain-EKS heterogeneous stack (GR00TRLEKSStack). It
-# PROVISIONS by invoking `cdk deploy GR00TRLEKSStack --context compute_backend=eks
-# --context mode=eval ...` directly (per the deploy-eks-training SKILL), and its
-# capacity is EKS *managed nodegroups*, not a SageMaker cluster — so TEARDOWN scales
-# the eval-learner + rollout nodegroups to 0 via `aws eks update-nodegroup-config ...
-# desiredSize=0`. vpc_id / s3_data_bucket / image_uri are read from env exactly as
-# the eks SKILL shows.
+# The DEFAULT backend is hyperpod-eks: it provisions via deploy-hyperpod-eks.sh
+# (MODE=eval) and tears down with `aws sagemaker delete-cluster` (a SageMaker
+# HyperPod-cluster op), BLOCKING until the cluster is actually gone — delete-cluster is
+# asynchronous and the instances bill until it finishes.
+#
+# FRESH-CLUSTER ONLY. deploy-hyperpod-eks.sh is an INITIAL-BRING-UP script: its phase-1
+# `cdk deploy` sets create_hyperpod_cluster=false, so the AWS::SageMaker::Cluster
+# resource is ABSENT from that template and CloudFormation would DELETE a live cluster of
+# the same name. This script therefore REFUSES to --execute on hyperpod-eks when
+# HYPERPOD_CLUSTER_NAME already exists, and that check runs BEFORE the EXIT trap is armed
+# (armed first, the trap would delete the very cluster the refusal is protecting).
+# Switching an EXISTING cluster between train and eval is a separate, out-of-band
+# single-phase `cdk deploy --context create_hyperpod_cluster=true --context mode=eval`
+# operation — and only after diffing the synthesized AWS::SageMaker::Cluster to confirm
+# the instance groups are unchanged. This script does not implement that transition.
+#
+# MODE ASYMMETRY — the eval divisibility trap. In TRAIN the Ray head is the p5 FSDP
+# learner and runs NO envs. In EVAL the head is a g6e "eval-learner" that DOES run envs,
+# so env_world_size = 1 + rollout workers. deploy-hyperpod-eks.sh defaults
+# NUM_ROLLOUT_WORKERS to 8 (train-shaped) => 9 eval nodes, and 64 % 9 != 0, so the eval
+# head asserts in RLinf's config validation and crash-loops while billing g6e.
+# HYPERPOD_NUM_ROLLOUT_WORKERS (default 7 => 8 nodes) is ALWAYS forwarded explicitly, and
+# N-divisibility is validated up-front for dry-run as well as --execute.
+#
+# hyperpod-eks is also SINGLE-STAGE per invocation (no RayCluster reform on this path)
+# and requires a pinned FSX_HELPER_POD in --execute: the success_stage patch happens
+# before any cluster exists, so there is no worker pod to auto-discover. That helper must
+# be PERSISTENT and must NOT live on the HyperPod capacity this invocation creates and
+# deletes.
+#
+# HyperPod teardown releases WORKER COMPUTE ONLY. The EKS control plane, the FSx
+# filesystem, CloudWatch log groups and the rest of the CDK stack keep billing, and a
+# Flexible Training Plan is a separate capacity commitment that delete-cluster does NOT
+# cancel.
+#
+# --backend eks targets the plain-EKS heterogeneous stack (GR00TRLEKSStack). That
+# path has NO deploy script: it PROVISIONS by invoking `cdk deploy GR00TRLEKSStack
+# --context compute_backend=eks --context mode=eval ...` directly (per the
+# deploy-eks-training skill), and its capacity is EKS *managed nodegroups*, not a
+# SageMaker cluster — so TEARDOWN scales the eval-learner + rollout nodegroups to 0
+# via `aws eks update-nodegroup-config ... desiredSize=0`. vpc_id / s3_data_bucket /
+# image_uri are read from env exactly as the eks skill shows.
 #
 # ─────────────────────────────────────────────────────────────────────────────
-#  CAVEAT: ONE STACK CANNOT BE BOTH train AND eval AT ONCE
+#  CAVEAT (eks backend only): ONE STACK CANNOT BE BOTH train AND eval AT ONCE
 # ─────────────────────────────────────────────────────────────────────────────
 # A single GR00TRLEKSStack bakes the head pod's MODE (train vs eval) at DEPLOY time
 # (the RayCluster head-pod shape + env are selected by is_eval at synth). You cannot
-# run one GR00TRLEKSStack in train and eval mode simultaneously. Therefore
-# eval-checkpoint.sh is an END-OF-RUN / SEPARATE-WINDOW tool: run it after a training
-# run (or in its own deploy window), not against a live training stack.
+# run one GR00TRLEKSStack in train and eval mode simultaneously. Therefore, on the
+# eks backend, eval-checkpoint.sh is an END-OF-RUN / SEPARATE-WINDOW tool: run it
+# after a training run (or in its own deploy window), not against a live training stack.
 #
 # For IN-FLIGHT eval DURING a training run, do NOT use this script — use the
 # `val_check_interval=N` knob instead: it streams the aggregate eval metric into the
@@ -70,9 +106,9 @@
 #   * val_check_interval=N -> the in-flight AGGREGATE eval number, live in TensorBoard.
 #
 # ─────────────────────────────────────────────────────────────────────────────
-#  DESIGN NOTES / SELF-CONTAINED STAGE MACHINE
+#  DESIGN NOTES / SELF-CONTAINED STAGE MACHINE  (eks backend)
 # ─────────────────────────────────────────────────────────────────────────────
-# This backend drives the ENTIRE per-stage sweep in ONE `--execute` invocation with NO
+# The eks backend drives the ENTIRE per-stage sweep in ONE `--execute` invocation with NO
 # human/agent in the loop (public-mirror requirement). It deploys the stack + forms the
 # RayCluster ONCE, then for each requested stage: patches success_stage on FSx -> REFORMS
 # the RayCluster (reform_raycluster_eks) so a fresh head re-reads the stage -> waits for a
@@ -89,11 +125,12 @@
 #     local test -f). An s3://<S3_DATA_BUCKET>/<key> arg is auto-translated to ${FSX_MOUNT}/<key>.
 # R4. FSx-side ops (patch/read) run on the UNIFIED image with FSx mounted — auto-discovered
 #     from a Running RayCluster worker (no separate helper needed); pin FSX_HELPER_POD only
-#     if you maintain a dedicated unified-image helper.
+#     if you maintain a dedicated unified-image helper (REQUIRED for hyperpod-eks).
 # R5. Teardown scales NGs to 0 OUTSIDE CloudFormation; a later identical `cdk deploy` won't
 #     un-drift them (no template change) — restore_eval_ng_desired() re-asserts desired sizes.
 # SAFETY: every stage is deadline-guarded (REFORM_TIMEOUT + per-stage MAX_RUNTIME) and a
 # FRESHNESS ASSERTION fails closed (won't report a metric unless a NEW LOG_DIR appeared).
+# hyperpod-eks implements NONE of the reform machinery and stays single-stage-per-invocation.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -110,11 +147,46 @@ ACCOUNT_ID="${CDK_DEFAULT_ACCOUNT:-}"
 VPC_ID="${VPC_ID:-}"
 S3_DATA_BUCKET="${S3_DATA_BUCKET:-}"
 IMAGE_URI="${IMAGE_URI:-}"
+# Optional pinned Isaac-Sim-compatible HyperPod base AMI. Empty => the stock HyperPod
+# DLAMI. Some DLAMI NVIDIA driver revisions crash Isaac Sim's RTX renderer, so a
+# camera-based eval may need a pinned image. An AMI id is REGION-SPECIFIC — never copy
+# one between regions.
+HYPERPOD_AMI_ID="${HYPERPOD_AMI_ID:-}"
 
 # Resource names (these are stack resource names, not secrets — same as the deploy script).
+# DELIBERATELY NOT env-overridable. The name is hard-coded in BOTH
+# deploy-hyperpod-eks.sh (HYPERPOD_CLUSTER_NAME=) and hyperpod_eks_stack.py
+# (CfnCluster cluster_name=), so an override here would only desynchronize this script
+# from the resource it manages: the existence guard would probe name X while the deploy
+# created/deleted gr00t-rl-hyperpod, and teardown would then delete X (absent) and leave
+# the real g6e cluster billing. If you fork the stack, change the name in all three
+# places together.
+HYPERPOD_CLUSTER_NAME="gr00t-rl-hyperpod"
+# hyperpod-eks eval TOPOLOGY. MUST be passed through to deploy-hyperpod-eks.sh: that
+# script's own NUM_ROLLOUT_WORKERS default is 8 (a TRAIN-shaped default, where the p5
+# head is the FSDP learner and runs NO envs). In EVAL the head IS an eval-learner that
+# DOES run envs, so the Ray node count is 1 + workers and N must divide it (see the
+# divisibility check below). Leaving this unset lets the deploy script's 8 win => 9 nodes,
+# and 64 % 9 != 0 => the eval head asserts and crash-loops. 7 => 8 nodes, which divides
+# the default N=64 at 8 envs/node. Change --n and this together, never one alone.
+HYPERPOD_NUM_ROLLOUT_WORKERS="${HYPERPOD_NUM_ROLLOUT_WORKERS:-7}"
+# The eval BATCH shape, for the SECOND divisibility invariant (see
+# check_eval_batch_divisibility). They exist so this script can pre-check an assertion
+# RLinf otherwise raises only after the paid cluster is already up.
+#
+# EVAL_ACTOR_GBS is a REAL override on the hyperpod-eks path: the eval entrypoint reads
+# it as actor.global_batch_size (default 2048), and launch_eval forwards it. The eks path
+# has NO context key for it, so setting it there is REJECTED rather than silently ignored.
+#
+# EVAL_ACTOR_MBS is a DECLARATION, NOT AN OVERRIDE. actor.micro_batch_size lives in the
+# task yaml and nothing here forwards it. Set it only to tell this script what your
+# config actually contains, so the pre-check computes the right constraint. Setting it
+# does not change the deployed config.
+EVAL_ACTOR_GBS="${EVAL_ACTOR_GBS:-2048}"
+EVAL_ACTOR_MBS="${EVAL_ACTOR_MBS:-128}"
 FSX_MOUNT="${FSX_MOUNT:-/mnt/fsx}"
 CONFIG_NAME="${CONFIG_NAME:-isaaclab_ppo_gr00t_assemble_trocar}"
-COMPUTE_BACKEND="eks"
+COMPUTE_BACKEND="${COMPUTE_BACKEND:-hyperpod-eks}"
 K8S_NAMESPACE="${K8S_NAMESPACE:-training}"
 # FSx-side ops (patch success_stage, read tfevents) need the UNIFIED image
 # (bash+python3+tensorboard) with FSx mounted. Default EMPTY => the script auto-discovers
@@ -122,7 +194,7 @@ K8S_NAMESPACE="${K8S_NAMESPACE:-training}"
 # SELF-CONTAINED with no separate helper to pre-create. Pin FSX_HELPER_POD only if you
 # maintain a dedicated unified-image helper pod (then it is used as-is, default container).
 FSX_HELPER_POD="${FSX_HELPER_POD:-}"
-# Per-stage RayCluster reform tuning — the script drives stage transitions itself
+# Per-stage RayCluster reform tuning (eks) — the script drives stage transitions itself
 # (patch success_stage -> reform head+workers -> read metric), no human/agent in the loop.
 REFORM_TIMEOUT="${REFORM_TIMEOUT:-900}"      # max seconds to reach num_nodes Ray nodes/stage
 REFORM_RECYCLE_EVERY="${REFORM_RECYCLE_EVERY:-120}"  # re-recycle not-joined workers every N s
@@ -174,13 +246,15 @@ EKS_KUBERAY_VERSION="${EKS_KUBERAY_VERSION:-1.1.0}"
 EKS_ROLLOUT_SUBNET_IDS="${EKS_ROLLOUT_SUBNET_IDS:-}"
 # Capacity-resilient EVAL knob: when the FSx AZ is g6e-dry,
 # set BOTH EKS_EVAL_LEARNER_SUBNET_IDS and EKS_ROLLOUT_SUBNET_IDS to a same other-AZ
-# private subnet (e.g. us-east-2b) so the eval head + rollout workers co-locate there;
-# FSx stays in 2a and is read cross-AZ. Unset == app.py default == the FSx-AZ subnet.
+# private subnet in another AZ so the eval head + rollout workers co-locate there; FSx
+# stays in its own AZ and is read cross-AZ. Unset == app.py default == the FSx-AZ subnet.
 EKS_EVAL_LEARNER_SUBNET_IDS="${EKS_EVAL_LEARNER_SUBNET_IDS:-}"
 
-# The reused FSx success_stage patch, referenced-not-copied. SCRIPT_DIR anchors
-# the infra dir (used as the cwd for `cdk deploy`).
+# The eval-path deploy this script wraps, and the reused FSx success_stage patch — both
+# referenced, not copied. SCRIPT_DIR anchors the infra dir (it is both the cwd for
+# `cdk deploy` and where deploy-hyperpod-eks.sh sits, next to this script).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEPLOY_SCRIPT="${DEPLOY_SCRIPT:-${SCRIPT_DIR}/deploy-hyperpod-eks.sh}"
 # patch-success-stage.sh lives on the FSx mount inside the fsx-helper pod (sha256-verified
 # copy of the git-tracked source). Override PATCH_SCRIPT for a different mount layout.
 PATCH_SCRIPT="${PATCH_SCRIPT:-${FSX_MOUNT}/scratch/step-a/patch-success-stage.sh}"
@@ -207,14 +281,19 @@ usage() {
   cat <<'USAGE'
 
 eval-checkpoint.sh — usage
-  --backend eks              Compute backend (default and only: eks). Provisions via
-                             `cdk deploy GR00TRLEKSStack --context mode=eval ...` and
-                             tears down with `aws eks update-nodegroup-config ...
-                             desiredSize=0`. CAVEAT: one GR00TRLEKSStack cannot be
-                             train AND eval at once (head-pod mode is baked at deploy);
-                             this is an end-of-run / separate-window tool. For in-flight
-                             eval during a training run use `val_check_interval=N`
-                             (streams the aggregate eval into the same TensorBoard).
+  --backend <hyperpod-eks|eks>  Compute backend (default hyperpod-eks).
+                             hyperpod-eks = deploy-hyperpod-eks.sh provision +
+                             `aws sagemaker delete-cluster` teardown (blocking).
+                             FRESH-CLUSTER ONLY and SINGLE-STAGE per invocation; see the
+                             BACKEND SELECTION block above.
+                             eks = `cdk deploy GR00TRLEKSStack --context mode=eval ...`
+                             provision + `aws eks update-nodegroup-config ...
+                             desiredSize=0` teardown. CAVEAT (eks): one GR00TRLEKSStack
+                             cannot be train AND eval at once (head-pod mode is baked at
+                             deploy); on eks this is an end-of-run / separate-window tool.
+                             For in-flight eval during a training run use
+                             `val_check_interval=N` (streams the aggregate eval into the
+                             same TensorBoard).
   --ckpt <s3-uri|fsx-path>   Actor .pt checkpoint to eval (passed as EVAL_CKPT).
   --model-path <fsx-dir>     Base/SFT model dir to eval (passed as MODEL_PATH). Mutually
                              exclusive with --ckpt; use one or the other.
@@ -225,12 +304,43 @@ eval-checkpoint.sh — usage
   --execute                  Actually run the PAID g6e eval (default = dry-run).
   -h | --help                Show this help and exit (zero AWS calls).
 
-TOPOLOGY env vars (silent-NG-churn fix — override before invoking):
+hyperpod-eks-backend env vars:
+  HYPERPOD_NUM_ROLLOUT_WORKERS  Rollout worker count (default 7). Forwarded to
+                             deploy-hyperpod-eks.sh as NUM_ROLLOUT_WORKERS — which
+                             defaults to 8 on its own, a TRAIN-shaped value. In EVAL the
+                             head is an eval-learner that RUNS ENVS, so the Ray node
+                             count is 1 + workers and --n MUST be divisible by it
+                             (7 => 8 nodes, which divides the default N=64). The script
+                             validates this up-front and lists the worker counts that fit.
+  FSX_HELPER_POD             REQUIRED with --execute: a PERSISTENT unified-image pod with
+                             the same FSx mounted, NOT on the HyperPod capacity this
+                             invocation creates and deletes.
+  HYPERPOD_AMI_ID            (optional) Pinned Isaac-Sim-compatible base AMI.
+                             Region-specific — never copy an AMI id across regions.
+  TEARDOWN_TIMEOUT           Seconds to wait for delete-cluster to COMPLETE (default
+                             1800). On timeout the script exits 3 and warns that capacity
+                             may still be billing — it never reports a false all-clear.
+                             The cluster name is NOT overridable: it is hard-coded here,
+                             in deploy-hyperpod-eks.sh and in hyperpod_eks_stack.py, and
+                             an override would only desynchronize this script from the
+                             cluster it creates and deletes.
+
+Both backends — eval BATCH shape (a second divisibility invariant):
+  EVAL_ACTOR_GBS / EVAL_ACTOR_MBS   actor.global_batch_size (default 2048) and
+                             actor.micro_batch_size (default 128), mirroring the eval
+                             entrypoint and the task config. RLinf asserts
+                             GBS % (MBS x node_count) == 0 for the fsdp backend, but only
+                             AFTER the paid cluster is up — so it is pre-checked here.
+                             At the defaults the node count must divide 16, i.e. --n 64
+                             admits 1, 3, 7 or 15 rollout workers. Override these only if
+                             you also override them in the config the eval loads.
+
+eks-backend TOPOLOGY env vars (silent-NG-churn fix — override before invoking):
   EKS_ROLLOUT_INSTANCE_TYPE  Rollout + eval-learner instance type (default g6e.8xlarge).
                              MUST be >= g6e.8xlarge: the eval head pod requests
                              cpu:24/mem:100Gi, which a g6e.4xlarge (the app.py
                              default) cannot fit → head Pending → eval hangs.
-  EKS_NUM_ROLLOUT_WORKERS    Rollout worker count (default 8).
+  EKS_NUM_ROLLOUT_WORKERS    Rollout worker count (default 7 => 8 nodes, divides N=64).
   CAPACITY_RESERVATION_ID    (optional) Set ONLY to co-provision/preserve the
                              CB-backed p5 learner NG during eval; unset = g6e-only
                              (no idle p5). EKS_LEARNER_INSTANCE_TYPE pairs with it.
@@ -311,9 +421,43 @@ run_capture_argv() {
 # =============================================================================
 #  Input validation
 # =============================================================================
+# hyperpod_cluster_state(): echo the cluster's ClusterStatus, or the literal ABSENT when
+# AWS explicitly reports it does not exist, or ERROR for ANY other failure (AccessDenied,
+# expired credentials, throttling, endpoint unreachable). Callers MUST fail closed on
+# ERROR: a bare `describe-cluster >/dev/null 2>&1` treats "I could not ask" the same as
+# "it is not there", which on the guard path means proceeding to delete a live cluster
+# and on the teardown path means declaring released capacity that is still billing.
+hyperpod_cluster_state() {
+  local out rc
+  out="$(aws sagemaker describe-cluster --cluster-name "$HYPERPOD_CLUSTER_NAME" \
+          --region "$REGION" --query 'ClusterStatus' --output text 2>&1)"; rc=$?
+  if [[ "$rc" -eq 0 ]]; then printf '%s\n' "$out"; return 0; fi
+  case "$out" in
+    *ResourceNotFound*) echo "ABSENT" ;;
+    *) echo "ERROR"; echo "    [aws] ${out}" >&2 ;;
+  esac
+}
+
+# check_eval_batch_divisibility(): the SECOND, independent eval invariant. RLinf's
+# validate_cfg asserts, for the fsdp training backend,
+#   actor.global_batch_size % (actor.micro_batch_size * actor_world_size) == 0
+# and in eval the entrypoint places the actor across EVERY Ray node (component_placement
+# entries are GLOBAL GPU ranks, and the eval instance types carry ONE GPU each), so
+# actor_world_size == the node count. N can divide the node count while the batch shape
+# still fails — and that failure surfaces only AFTER the paid cluster is up, as a
+# crash-looping head. So check it here, for dry-run too.
+check_eval_batch_divisibility() {
+  local nodes="$1" knob="$2" denom
+  denom=$(( EVAL_ACTOR_MBS * nodes ))
+  (( EVAL_ACTOR_GBS % denom == 0 )) && return 0
+  local _ok_nodes
+  _ok_nodes="$(python3 -c "g=$EVAL_ACTOR_GBS; m=$EVAL_ACTOR_MBS; print(', '.join(str(n) for n in range(1,33) if g%(m*n)==0))" 2>/dev/null || echo '?')"
+  die "eval requires actor.global_batch_size (${EVAL_ACTOR_GBS}) to be divisible by actor.micro_batch_size (${EVAL_ACTOR_MBS}) x node count (${nodes}) = ${denom}; ${EVAL_ACTOR_GBS} % ${denom} = $(( EVAL_ACTOR_GBS % denom )). RLinf asserts this for the fsdp backend, but only AFTER the paid cluster is up. Node counts that satisfy this batch shape: ${_ok_nodes} — set ${knob} to one less than one of those (it is workers, the node count is workers+1). Or set EVAL_ACTOR_GBS / EVAL_ACTOR_MBS to match the config your eval actually loads."
+}
+
 case "$COMPUTE_BACKEND" in
-  eks) ;;
-  *) die "--backend must be 'eks' (the only supported backend; got '$COMPUTE_BACKEND')." ;;
+  hyperpod-eks|eks) ;;
+  *) die "--backend must be 'hyperpod-eks' or 'eks' (got '$COMPUTE_BACKEND')." ;;
 esac
 if [[ -n "$CKPT" && -n "$MODEL_PATH_ARG" ]]; then
   die "Pass EITHER --ckpt OR --model-path, not both."
@@ -323,6 +467,8 @@ if [[ -z "$CKPT" && -z "$MODEL_PATH_ARG" ]]; then
 fi
 [[ "$N" =~ ^[0-9]+$ && "$N" -gt 0 ]] || die "--n must be a positive integer (got '$N')."
 [[ "$MAX_RUNTIME" =~ ^[0-9]+$ && "$MAX_RUNTIME" -gt 0 ]] || die "--max-runtime must be a positive integer seconds (got '$MAX_RUNTIME')."
+[[ "$EVAL_ACTOR_GBS" =~ ^[0-9]+$ && "$EVAL_ACTOR_GBS" -gt 0 ]] || die "EVAL_ACTOR_GBS must be a positive integer (got '$EVAL_ACTOR_GBS')."
+[[ "$EVAL_ACTOR_MBS" =~ ^[0-9]+$ && "$EVAL_ACTOR_MBS" -gt 0 ]] || die "EVAL_ACTOR_MBS must be a positive integer (got '$EVAL_ACTOR_MBS')."
 [[ -n "$REGION" ]] || die "no region — export AWS_REGION before invoking (no baked default)."
 
 # STAGES validation: non-empty AND every token in 1..4 (an empty/whitespace --stages
@@ -330,6 +476,39 @@ fi
 _num_stages=$(echo "$STAGES" | wc -w)
 [[ "$_num_stages" -ge 1 ]] || die "--stages must name at least one stage in 1..4 (got '${STAGES}')."
 for _s in $STAGES; do case "$_s" in 1|2|3|4) ;; *) die "--stages entries must each be in 1..4 (got '$_s')." ;; esac; done
+# MULTI-STAGE support: the eks backend drives per-stage transitions ITSELF (patch
+# success_stage -> reform_raycluster_eks -> wait for a fresh metric), so a single
+# `--execute` sweeps all requested stages autonomously. The hyperpod-eks backend does NOT
+# implement the per-stage reform, so it stays single-stage-per-invocation (checked HERE,
+# in early validation, BEFORE the EXIT trap is armed — a refusal can't tear anything down).
+if [[ "$EXECUTE" -eq 1 && "$COMPUTE_BACKEND" == "hyperpod-eks" && "$_num_stages" -ne 1 ]]; then
+  die "hyperpod-eks --execute requires EXACTLY ONE stage (per-stage reform is implemented for --backend eks only). Run one stage per invocation, or use --backend eks for an autonomous multi-stage sweep."
+fi
+# hyperpod-eks patches success_stage BEFORE any cluster exists, so it needs a pinned,
+# persistent unified-image helper pod. eks auto-discovers a Running RayCluster worker
+# (the cluster is deployed once up-front), so no pinned helper is required there.
+# EXECUTE-ONLY: a dry-run makes zero cluster calls, so requiring the helper there would
+# make the default `./eval-checkpoint.sh --ckpt ...` preview unusable.
+if [[ "$EXECUTE" -eq 1 && "$COMPUTE_BACKEND" == "hyperpod-eks" && -z "$FSX_HELPER_POD" ]]; then
+  die "hyperpod-eks requires a pinned FSX_HELPER_POD for the success_stage patch: a PERSISTENT unified-image pod (bash+python3+tensorboard) with the same FSx mounted, which must NOT live on the HyperPod capacity this invocation creates and deletes. Set FSX_HELPER_POD=<pod>. (eks auto-discovers a RayCluster worker.)"
+fi
+
+# hyperpod-eks TOPOLOGY + EVAL DIVISIBILITY. The value below is forwarded to
+# deploy-hyperpod-eks.sh as NUM_ROLLOUT_WORKERS (launch_eval); without it that script's
+# own TRAIN-shaped default of 8 would win. In EVAL the head is an eval-learner that DOES
+# run envs, so env_world_size == 1 + workers and RLinf's config validation requires
+# total_num_envs (N) to be divisible by it. Enforced for dry-run too, so a bad pair can
+# never reach a paid deploy.
+if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]]; then
+  [[ "$HYPERPOD_NUM_ROLLOUT_WORKERS" =~ ^[0-9]+$ && "$HYPERPOD_NUM_ROLLOUT_WORKERS" -ge 1 && "$HYPERPOD_NUM_ROLLOUT_WORKERS" -le 16 ]] \
+    || die "HYPERPOD_NUM_ROLLOUT_WORKERS must be an integer in 1..16 (got '$HYPERPOD_NUM_ROLLOUT_WORKERS'). Raise the in-script ceiling only deliberately — this is a paid g6e fleet."
+  HYPERPOD_NUM_NODES=$(( HYPERPOD_NUM_ROLLOUT_WORKERS + 1 ))
+  if (( N % HYPERPOD_NUM_NODES != 0 )); then
+    _valid_workers="$(python3 -c "n=$N; print(', '.join(str(d-1) for d in range(2,n+1) if n%d==0 and d-1>=1))" 2>/dev/null || echo '?')"
+    die "eval requires N (total_num_envs=${N}) divisible by the Ray node count (1 eval-learner head + HYPERPOD_NUM_ROLLOUT_WORKERS = ${HYPERPOD_NUM_NODES}); ${N} % ${HYPERPOD_NUM_NODES} = $(( N % HYPERPOD_NUM_NODES )). Set HYPERPOD_NUM_ROLLOUT_WORKERS to one of: ${_valid_workers} (each yields a node count that divides ${N})."
+  fi
+  check_eval_batch_divisibility "$HYPERPOD_NUM_NODES" HYPERPOD_NUM_ROLLOUT_WORKERS
+fi
 
 # INJECTION CLOSE: every env-overridable identifier that is interpolated
 # into a run_sh()/run_capture() `bash -c` string (the NG discovery/teardown loops and the
@@ -339,7 +518,7 @@ _safe_id='^[A-Za-z0-9._/-]+$'
 for _pair in "AWS_REGION:${REGION}" "EKS_CLUSTER_NAME:${EKS_CLUSTER_NAME}" \
              "EKS_STACK_NAME:${EKS_STACK_NAME}" "K8S_NAMESPACE:${K8S_NAMESPACE}" \
              "CONFIG_NAME:${CONFIG_NAME}" \
-             "FSX_MOUNT:${FSX_MOUNT}"; do
+             "FSX_MOUNT:${FSX_MOUNT}" "HYPERPOD_CLUSTER_NAME:${HYPERPOD_CLUSTER_NAME}"; do
   [[ "${_pair#*:}" =~ $_safe_id ]] || die "${_pair%%:*} contains unsafe characters ('${_pair#*:}') — must match ${_safe_id} (it is interpolated into a shell command)."
 done
 [[ -z "$ACCOUNT_ID" || "$ACCOUNT_ID" =~ ^[0-9]+$ ]] || die "CDK_DEFAULT_ACCOUNT must be numeric (got '$ACCOUNT_ID')."
@@ -349,37 +528,41 @@ done
 [[ -z "$EKS_EVAL_LEARNER_NG" || "$EKS_EVAL_LEARNER_NG" =~ $_safe_id ]] || die "EKS_EVAL_LEARNER_NG contains unsafe characters ('$EKS_EVAL_LEARNER_NG')."
 [[ -z "$EKS_ROLLOUT_NG" || "$EKS_ROLLOUT_NG" =~ $_safe_id ]] || die "EKS_ROLLOUT_NG contains unsafe characters ('$EKS_ROLLOUT_NG')."
 
-# Validate eks topology overrides. The injection class is closed structurally by the
-# array-safe launch_eval_eks (no bash -c string flattening); these checks additionally
+# Validate eks topology overrides — eks BACKEND ONLY (these knobs shape the
+# GR00TRLEKSStack nodegroups and are meaningless on hyperpod-eks, whose topology comes
+# from HYPERPOD_NUM_ROLLOUT_WORKERS above). The injection class is closed structurally by
+# the array-safe launch_eval_eks (no bash -c string flattening); these checks additionally
 # reject values that would provision the wrong/too-small/too-expensive fleet. Enforced
 # for both dry-run and execute so a bad value can never reach `cdk deploy`.
-# Allowlist: rollout runs Isaac Sim (needs RTX/L40S => g6e) AND the eval head pod
-# requests cpu:24/mem:100Gi, so only g6e.8xlarge+ fit. A bare format regex is not
-# enough (it accepted t3.micro) — pin to the head-capable L40S sizes.
-case "$EKS_ROLLOUT_INSTANCE_TYPE" in
-  g6e.8xlarge|g6e.12xlarge|g6e.16xlarge|g6e.24xlarge|g6e.48xlarge) ;;
-  *) die "EKS_ROLLOUT_INSTANCE_TYPE must be a head-capable L40S type g6e.{8,12,16,24,48}xlarge (got '$EKS_ROLLOUT_INSTANCE_TYPE'): Isaac Sim needs RTX/L40S and the eval head needs >= g6e.8xlarge (cpu:24/mem:100Gi)." ;;
-esac
-# Worker count: positive AND ceilinged (a fat-fingered 100 would cost a fortune).
-[[ "$EKS_NUM_ROLLOUT_WORKERS" =~ ^[0-9]+$ && "$EKS_NUM_ROLLOUT_WORKERS" -ge 1 && "$EKS_NUM_ROLLOUT_WORKERS" -le 16 ]] \
-  || die "EKS_NUM_ROLLOUT_WORKERS must be an integer in 1..16 (got '$EKS_NUM_ROLLOUT_WORKERS'). Raise the in-script ceiling only deliberately — this is a paid g6e fleet."
-[[ "$EKS_FSX_CAPACITY_GIB" =~ ^[0-9]+$ && "$EKS_FSX_CAPACITY_GIB" -gt 0 ]] \
-  || die "EKS_FSX_CAPACITY_GIB must be a positive integer (got '$EKS_FSX_CAPACITY_GIB')."
-[[ "$EKS_KUBERAY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || die "EKS_KUBERAY_VERSION must look like 1.1.0 (got '$EKS_KUBERAY_VERSION')."
-if [[ -n "$CAPACITY_RESERVATION_ID" ]]; then
-  [[ "$CAPACITY_RESERVATION_ID" =~ ^cr-[0-9a-f]+$ ]] \
-    || die "CAPACITY_RESERVATION_ID must look like cr-0123abcd... (got '$CAPACITY_RESERVATION_ID')."
-  [[ "$EKS_LEARNER_INSTANCE_TYPE" =~ ^[a-z][a-z0-9]*\.[a-z0-9]+$ ]] \
-    || die "EKS_LEARNER_INSTANCE_TYPE must be an instance type (got '$EKS_LEARNER_INSTANCE_TYPE')."
-fi
-if [[ -n "$EKS_ROLLOUT_SUBNET_IDS" ]]; then
-  [[ "$EKS_ROLLOUT_SUBNET_IDS" =~ ^subnet-[0-9a-f]+(,subnet-[0-9a-f]+)*$ ]] \
-    || die "EKS_ROLLOUT_SUBNET_IDS must be a comma-separated list of subnet-ids (got '$EKS_ROLLOUT_SUBNET_IDS')."
-fi
-if [[ -n "$EKS_EVAL_LEARNER_SUBNET_IDS" ]]; then
-  [[ "$EKS_EVAL_LEARNER_SUBNET_IDS" =~ ^subnet-[0-9a-f]+(,subnet-[0-9a-f]+)*$ ]] \
-    || die "EKS_EVAL_LEARNER_SUBNET_IDS must be a comma-separated list of subnet-ids (got '$EKS_EVAL_LEARNER_SUBNET_IDS')."
+if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
+  # Allowlist: rollout runs Isaac Sim (needs RTX/L40S => g6e) AND the eval head pod
+  # requests cpu:24/mem:100Gi, so only g6e.8xlarge+ fit. A bare format regex is not
+  # enough (it accepted t3.micro) — pin to the head-capable L40S sizes.
+  case "$EKS_ROLLOUT_INSTANCE_TYPE" in
+    g6e.8xlarge|g6e.12xlarge|g6e.16xlarge|g6e.24xlarge|g6e.48xlarge) ;;
+    *) die "EKS_ROLLOUT_INSTANCE_TYPE must be a head-capable L40S type g6e.{8,12,16,24,48}xlarge (got '$EKS_ROLLOUT_INSTANCE_TYPE'): Isaac Sim needs RTX/L40S and the eval head needs >= g6e.8xlarge (cpu:24/mem:100Gi)." ;;
+  esac
+  # Worker count: positive AND ceilinged (a fat-fingered 100 would cost a fortune).
+  [[ "$EKS_NUM_ROLLOUT_WORKERS" =~ ^[0-9]+$ && "$EKS_NUM_ROLLOUT_WORKERS" -ge 1 && "$EKS_NUM_ROLLOUT_WORKERS" -le 16 ]] \
+    || die "EKS_NUM_ROLLOUT_WORKERS must be an integer in 1..16 (got '$EKS_NUM_ROLLOUT_WORKERS'). Raise the in-script ceiling only deliberately — this is a paid g6e fleet."
+  [[ "$EKS_FSX_CAPACITY_GIB" =~ ^[0-9]+$ && "$EKS_FSX_CAPACITY_GIB" -gt 0 ]] \
+    || die "EKS_FSX_CAPACITY_GIB must be a positive integer (got '$EKS_FSX_CAPACITY_GIB')."
+  [[ "$EKS_KUBERAY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || die "EKS_KUBERAY_VERSION must look like 1.1.0 (got '$EKS_KUBERAY_VERSION')."
+  if [[ -n "$CAPACITY_RESERVATION_ID" ]]; then
+    [[ "$CAPACITY_RESERVATION_ID" =~ ^cr-[0-9a-f]+$ ]] \
+      || die "CAPACITY_RESERVATION_ID must look like cr-<hex> (got '$CAPACITY_RESERVATION_ID')."
+    [[ "$EKS_LEARNER_INSTANCE_TYPE" =~ ^[a-z][a-z0-9]*\.[a-z0-9]+$ ]] \
+      || die "EKS_LEARNER_INSTANCE_TYPE must be an instance type (got '$EKS_LEARNER_INSTANCE_TYPE')."
+  fi
+  if [[ -n "$EKS_ROLLOUT_SUBNET_IDS" ]]; then
+    [[ "$EKS_ROLLOUT_SUBNET_IDS" =~ ^subnet-[0-9a-f]+(,subnet-[0-9a-f]+)*$ ]] \
+      || die "EKS_ROLLOUT_SUBNET_IDS must be a comma-separated list of subnet-ids (got '$EKS_ROLLOUT_SUBNET_IDS')."
+  fi
+  if [[ -n "$EKS_EVAL_LEARNER_SUBNET_IDS" ]]; then
+    [[ "$EKS_EVAL_LEARNER_SUBNET_IDS" =~ ^subnet-[0-9a-f]+(,subnet-[0-9a-f]+)*$ ]] \
+      || die "EKS_EVAL_LEARNER_SUBNET_IDS must be a comma-separated list of subnet-ids (got '$EKS_EVAL_LEARNER_SUBNET_IDS')."
+  fi
 fi
 # Reform knobs: RAY_*_CONTAINER flow into kubectl exec / bash -c strings
 # (validate as safe names); REFORM_TIMEOUT/REFORM_RECYCLE_EVERY enter Bash arithmetic
@@ -388,15 +571,26 @@ fi
 [[ "$RAY_WORKER_CONTAINER" =~ ^[A-Za-z0-9._-]+$ ]] || die "RAY_WORKER_CONTAINER must be a container name (got '$RAY_WORKER_CONTAINER')."
 [[ "$REFORM_TIMEOUT" =~ ^[0-9]+$ && "$REFORM_TIMEOUT" -gt 0 ]] || die "REFORM_TIMEOUT must be a positive integer (got '$REFORM_TIMEOUT')."
 [[ "$REFORM_RECYCLE_EVERY" =~ ^[0-9]+$ && "$REFORM_RECYCLE_EVERY" -gt 0 ]] || die "REFORM_RECYCLE_EVERY must be a positive integer (got '$REFORM_RECYCLE_EVERY')."
-# EVAL CONFIG DIVISIBILITY (RLinf validate_embodied_cfg): total_num_envs (N) MUST be
-# divisible by env_world_size, which equals the eval node count num_nodes = 1 head/
-# eval-learner + num_rollout_workers (the entrypoint places env on every node, 0..num_nodes-1).
-# If not, the eval head asserts + crash-loops (never emits eval/success_once). Validate
-# here and, if it fails, name the worker counts that DO divide N so the fix is obvious.
-EKS_NUM_NODES=$(( EKS_NUM_ROLLOUT_WORKERS + 1 ))
-if (( N % EKS_NUM_NODES != 0 )); then
-  _valid_workers="$(python3 -c "n=$N; print(', '.join(str(d-1) for d in range(2,n+1) if n%d==0 and d-1>=1))" 2>/dev/null || echo '?')"
-  die "eval requires N (total_num_envs=${N}) divisible by num_nodes (1 + EKS_NUM_ROLLOUT_WORKERS = ${EKS_NUM_NODES}); ${N} % ${EKS_NUM_NODES} = $(( N % EKS_NUM_NODES )). Set EKS_NUM_ROLLOUT_WORKERS to one of: ${_valid_workers} (each yields num_nodes | ${N})."
+# EVAL CONFIG DIVISIBILITY (eks backend; RLinf's config validation): total_num_envs (N)
+# MUST be divisible by env_world_size, which equals the eval node count num_nodes = 1
+# head/eval-learner + num_rollout_workers (the entrypoint places env on every node,
+# 0..num_nodes-1). If not, the eval head asserts + crash-loops (never emits
+# eval/success_once). Validate here and, if it fails, name the worker counts that DO
+# divide N so the fix is obvious. hyperpod-eks has its own copy of this check above,
+# keyed on HYPERPOD_NUM_ROLLOUT_WORKERS.
+if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
+  EKS_NUM_NODES=$(( EKS_NUM_ROLLOUT_WORKERS + 1 ))
+  if (( N % EKS_NUM_NODES != 0 )); then
+    _valid_workers="$(python3 -c "n=$N; print(', '.join(str(d-1) for d in range(2,n+1) if n%d==0 and d-1>=1))" 2>/dev/null || echo '?')"
+    die "eval requires N (total_num_envs=${N}) divisible by num_nodes (1 + EKS_NUM_ROLLOUT_WORKERS = ${EKS_NUM_NODES}); ${N} % ${EKS_NUM_NODES} = $(( N % EKS_NUM_NODES )). Set EKS_NUM_ROLLOUT_WORKERS to one of: ${_valid_workers} (each yields num_nodes | ${N})."
+  fi
+  # Same batch-shape invariant — the eks path runs the SAME eval entrypoint.
+  check_eval_batch_divisibility "$EKS_NUM_NODES" EKS_NUM_ROLLOUT_WORKERS
+  # launch_eval_eks has no --context key for actor.global_batch_size, so a non-default
+  # EVAL_ACTOR_GBS here would validate one shape and deploy another. Refuse instead of
+  # silently ignoring it.
+  [[ "$EVAL_ACTOR_GBS" == "2048" ]] \
+    || die "EVAL_ACTOR_GBS=${EVAL_ACTOR_GBS} cannot be honored on --backend eks: this path deploys via cdk and has no context key for actor.global_batch_size, so the value would be validated but never applied. Change actor.global_batch_size in the task config instead (and set EVAL_ACTOR_GBS to match so the pre-check is correct), or use --backend hyperpod-eks, which forwards it."
 fi
 
 # Parse the reference row (comma-separated percentages) into an array.
@@ -409,15 +603,22 @@ PAYLOAD="${CKPT:-$MODEL_PATH_ARG}"
 PAYLOAD_KIND="EVAL_CKPT (actor .pt)"
 [[ -n "$MODEL_PATH_ARG" ]] && PAYLOAD_KIND="MODEL_PATH (base/SFT model dir)"
 
-# What the banner shows for the eval capacity target (EKS stack).
-CLUSTER_DISPLAY="${EKS_CLUSTER_NAME} (stack ${EKS_STACK_NAME})"
-# Node count = num_rollout_workers rollout + 1 eval-learner (both rollout_instance_type).
-EKS_TOTAL_G6E=$(( EKS_NUM_ROLLOUT_WORKERS + 1 ))
-EKS_TOPO_DISPLAY="${EKS_TOTAL_G6E}x ${EKS_ROLLOUT_INSTANCE_TYPE} (=${EKS_NUM_ROLLOUT_WORKERS} rollout +1 eval-learner)"
-if [[ -n "$CAPACITY_RESERVATION_ID" ]]; then
-  EKS_TOPO_DISPLAY="${EKS_TOPO_DISPLAY}; +1 CB learner ${EKS_LEARNER_INSTANCE_TYPE} (CR set)"
+# What the banner shows for the eval capacity target (HyperPod cluster vs EKS stack).
+if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
+  CLUSTER_DISPLAY="${EKS_CLUSTER_NAME} (stack ${EKS_STACK_NAME})"
+  # Node count = num_rollout_workers rollout + 1 eval-learner (both rollout_instance_type).
+  EKS_TOTAL_G6E=$(( EKS_NUM_ROLLOUT_WORKERS + 1 ))
+  EKS_TOPO_DISPLAY="${EKS_TOTAL_G6E}x ${EKS_ROLLOUT_INSTANCE_TYPE} (=${EKS_NUM_ROLLOUT_WORKERS} rollout +1 eval-learner)"
+  if [[ -n "$CAPACITY_RESERVATION_ID" ]]; then
+    EKS_TOPO_DISPLAY="${EKS_TOPO_DISPLAY}; +1 CB learner ${EKS_LEARNER_INSTANCE_TYPE} (CR set)"
+  else
+    EKS_TOPO_DISPLAY="${EKS_TOPO_DISPLAY}; no p5 (g6e-only eval)"
+  fi
 else
-  EKS_TOPO_DISPLAY="${EKS_TOPO_DISPLAY}; no p5 (g6e-only eval)"
+  CLUSTER_DISPLAY="${HYPERPOD_CLUSTER_NAME}"
+  # Show the node count that the eval divisibility invariant actually turns on: the head
+  # is an eval-learner that RUNS ENVS, so env_world_size = 1 + rollout workers.
+  EKS_TOPO_DISPLAY="${HYPERPOD_NUM_NODES}x g6e Ray nodes (=${HYPERPOD_NUM_ROLLOUT_WORKERS} rollout +1 eval-learner head); $(( N / HYPERPOD_NUM_NODES )) envs/node; no p5 (g6e-only eval)"
 fi
 
 echo "============================================================================"
@@ -447,19 +648,92 @@ if [[ "$EXECUTE" -eq 1 ]]; then
 fi
 
 # =============================================================================
-#  Eval-cluster lifecycle guard — teardown + max-runtime deadline (SKILL #14)
+#  DESTRUCTIVE-INVOCATION GUARD (hyperpod-eks) — MUST precede the EXIT trap
 # =============================================================================
+# launch_eval() on this backend invokes deploy-hyperpod-eks.sh, which is an
+# INITIAL-BRING-UP script: its phase-1 `cdk deploy` runs with
+# create_hyperpod_cluster=false, i.e. the AWS::SageMaker::Cluster resource is
+# deliberately ABSENT from that template. Run against a stack that already owns a live
+# cluster, CloudFormation reads that absence as a removal and DELETES the cluster —
+# killing a running training job. So refuse when a cluster of this name already exists;
+# switching a live cluster between train and eval is a single-phase
+# `cdk deploy --context create_hyperpod_cluster=true --context mode=eval` operation,
+# and only after diffing the synthesized AWS::SageMaker::Cluster to confirm the instance
+# groups are unchanged.
+#
+# ORDERING IS LOAD-BEARING: this block runs BEFORE `trap on_exit EXIT` is installed.
+# Installed first, the trap would fire on this very die() and issue delete-cluster
+# against the live cluster we are refusing to touch — the guard would cause the damage
+# it exists to prevent.
+if [[ "$EXECUTE" -eq 1 && "$COMPUTE_BACKEND" == "hyperpod-eks" ]]; then
+  say "PREFLIGHT — refuse to run the initial-bring-up deploy against an existing cluster"
+  _hp_state="$(hyperpod_cluster_state)"
+  case "$_hp_state" in
+    ABSENT)
+      ok "no cluster named '${HYPERPOD_CLUSTER_NAME}' in ${REGION} — safe to bring one up." ;;
+    ERROR)
+      # FAIL CLOSED: we could not determine whether a cluster exists (AccessDenied,
+      # expired credentials, throttling, unreachable endpoint). Proceeding would risk
+      # deleting a live cluster on the strength of a failed API call.
+      die "could not determine whether HyperPod cluster '${HYPERPOD_CLUSTER_NAME}' exists in ${REGION} (see the [aws] line above). Refusing to proceed: this script must not invoke the initial-bring-up deploy without positive proof that no cluster of that name is live." ;;
+    *)
+      die "HyperPod cluster '${HYPERPOD_CLUSTER_NAME}' ALREADY EXISTS in ${REGION} (ClusterStatus=${_hp_state}). Refusing to invoke ${DEPLOY_SCRIPT}: it is an initial-bring-up script whose phase-1 template omits the SageMaker cluster, so CloudFormation would DELETE the live cluster. Either delete it first (aws sagemaker delete-cluster --cluster-name ${HYPERPOD_CLUSTER_NAME}) and wait for it to clear, or switch it to eval mode out-of-band with a single-phase 'cdk deploy --context create_hyperpod_cluster=true --context mode=eval ...'." ;;
+  esac
+  # NOTE: this is a check, not a lock. Two concurrent --execute invocations in the same
+  # account+region can both pass it and then fight over the one fixed cluster name. Run
+  # one at a time; the fixed name means there is nothing to partition on.
+  #
+  # The pinned helper must be alive and FSx-mounted BEFORE we create paid capacity;
+  # discovering a broken helper after the deploy would burn g6e for nothing. Read-only.
+  say "PREFLIGHT — verify the pinned FSx helper pod is Running with ${FSX_MOUNT} mounted"
+  kubectl get pod -n "$K8S_NAMESPACE" "$FSX_HELPER_POD" >/dev/null \
+    || die "FSX_HELPER_POD '${FSX_HELPER_POD}' not found in namespace ${K8S_NAMESPACE}."
+  # Prove FSx is really MOUNTED, not merely that the path is a directory — an unmounted
+  # image can ship an empty /mnt/fsx and pass `test -d`, and the patch/read would then
+  # silently operate on container-local scratch.
+  kubectl exec -n "$K8S_NAMESPACE" "$FSX_HELPER_POD" -- \
+    sh -c "mountpoint -q '${FSX_MOUNT}' || findmnt -T '${FSX_MOUNT}' >/dev/null" \
+    || die "FSX_HELPER_POD '${FSX_HELPER_POD}': ${FSX_MOUNT} is not a mount point (an unmounted empty directory would silently pass a bare 'test -d')."
+  # And that it can actually do the two jobs we need it for.
+  kubectl exec -n "$K8S_NAMESPACE" "$FSX_HELPER_POD" -- test -f "$PATCH_SCRIPT" \
+    || die "FSX_HELPER_POD '${FSX_HELPER_POD}': patch script not found at ${PATCH_SCRIPT} (set PATCH_SCRIPT for a different mount layout)."
+  kubectl exec -n "$K8S_NAMESPACE" "$FSX_HELPER_POD" -- \
+    python3 -c "import tensorboard" >/dev/null 2>&1 \
+    || die "FSX_HELPER_POD '${FSX_HELPER_POD}': python3 cannot import tensorboard, so the eval metric could not be read. Pin a unified-image helper."
+  ok "helper pod '${FSX_HELPER_POD}' is usable for the success_stage patch + metric read."
+fi
+
+# =============================================================================
+#  Eval-cluster lifecycle guard — teardown + max-runtime deadline
+# =============================================================================
+# There is deliberately NO scale-instance-groups-to-0 alternative on the hyperpod-eks
+# path. UpdateCluster's InstanceGroups parameter is a FULL
+# ClusterInstanceGroupSpecification, not a patch: InstanceCount, InstanceGroupName and
+# ExecutionRole are all required members, and any omitted optional member (InstanceType,
+# LifeCycleConfig, TrainingPlanArn, ImageId, OverrideVpcConfig, KubernetesConfig...) is
+# REDEFINED rather than preserved. A name+count-only payload fails validation outright,
+# and a "complete" one hand-written here would silently drift the group away from what
+# CDK deployed. delete-cluster is the only teardown this script issues.
 TEARDOWN_DONE=0
+# TEARDOWN_INCOMPLETE: set to 1 when teardown could NOT prove the capacity is released.
+# on_exit turns that into a NON-ZERO exit, so an unattended caller (CI, a wrapper script)
+# cannot mistake "I gave up waiting" for "released".
+TEARDOWN_INCOMPLETE=0
+# Bound on the post-delete wait. NOT MAX_RUNTIME: this runs inside the EXIT trap, where a
+# die() would only re-enter cleanup, and an unbounded wait there is worse than the async
+# return it replaces. Default 30 min covers a normal HyperPod delete with margin.
+TEARDOWN_TIMEOUT="${TEARDOWN_TIMEOUT:-1800}"
+[[ "$TEARDOWN_TIMEOUT" =~ ^[0-9]+$ && "$TEARDOWN_TIMEOUT" -gt 0 ]] || die "TEARDOWN_TIMEOUT must be a positive integer seconds (got '$TEARDOWN_TIMEOUT')."
 
 # teardown_eval_eks(): eks teardown. The eval capacity is EKS *managed nodegroups*
 # (eval-learner + rollout), NOT a SageMaker cluster — so we scale them to 0 via
 # `aws eks update-nodegroup-config ... desiredSize=0` (per the deploy-eks-training
-# SKILL). This is the SKILL #14 idle-burn guard: a crashed/hung eval head pod cannot
-# keep g6e nodes alive once their nodegroups are at desired=0. The EKS cluster + FSx +
-# CFN stack are RETAINED (fast re-run). Idempotent + dry-run-visible.
+# skill). This is the idle-burn guard: a crashed/hung eval head pod cannot keep g6e nodes
+# alive once their nodegroups are at desired=0. The EKS cluster + FSx + CFN stack are
+# RETAINED (fast re-run). Idempotent + dry-run-visible.
 teardown_eval_eks() {
   echo "    (eks: scale eval-learner + rollout managed nodegroups to desired=0; EKS cluster + stack retained)"
-  echo "    (eks capacity is EKS managed nodegroups; SKILL #14 idle-burn guard)"
+  echo "    (eks capacity is EKS managed nodegroups; idle-burn guard)"
   if [[ -n "$EKS_EVAL_LEARNER_NG" && -n "$EKS_ROLLOUT_NG" ]]; then
     run aws eks update-nodegroup-config \
       --cluster-name "$EKS_CLUSTER_NAME" --region "$REGION" \
@@ -478,19 +752,95 @@ teardown_eval_cluster() {
   [[ "$TEARDOWN_DONE" -eq 1 ]] && return 0
   TEARDOWN_DONE=1
   say "TEARDOWN — releasing the g6e eval capacity (idempotent; runs on EVERY exit path)"
-  # Scale managed nodegroups to 0 (not a SageMaker cluster op).
-  teardown_eval_eks
-  ok "Teardown issued — no eval capacity outlives this script."
+  # eks backend: scale managed nodegroups to 0 (not a SageMaker cluster op).
+  if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
+    teardown_eval_eks
+    ok "Teardown issued — no eval capacity outlives this script."
+    return 0
+  fi
+  # hyperpod-eks backend (default): SageMaker HyperPod-cluster teardown.
+  # delete-cluster BEFORE any cdk destroy so the SageMaker cluster + its ENIs are gone
+  # first and no g6e keeps running.
+  echo "    (delete-cluster: full release of the g6e eval cluster)"
+  if [[ "$EXECUTE" -eq 1 ]]; then
+    local _state
+    _state="$(hyperpod_cluster_state)"
+    if [[ "$_state" == "ABSENT" ]]; then
+      ok "no cluster '${HYPERPOD_CLUSTER_NAME}' exists — nothing to release."
+      return 0
+    fi
+    # ERROR here is NOT "nothing to do" — say so loudly rather than print a false
+    # all-clear, because a cluster we cannot see may still be billing.
+    if [[ "$_state" == "ERROR" ]]; then
+      warn "could not query cluster '${HYPERPOD_CLUSTER_NAME}' (see the [aws] line above) — issuing delete-cluster anyway; VERIFY MANUALLY that it is gone."
+    fi
+    run aws sagemaker delete-cluster \
+      --cluster-name "$HYPERPOD_CLUSTER_NAME" --region "$REGION" || \
+      warn "delete-cluster returned non-zero — VERIFY MANUALLY; capacity may still be billing."
+    # BLOCK until the cluster is really gone. delete-cluster is ASYNCHRONOUS: it returns
+    # immediately while the instances keep billing, and a HyperPod teardown can stall for
+    # a long time (e.g. an ENI-permission race during cluster deletion). "Delete issued"
+    # is not proof the capacity is released. BOUNDED by TEARDOWN_TIMEOUT — an unbounded
+    # wait inside the EXIT trap would be worse than the async return it replaces, and
+    # MAX_RUNTIME does not apply here (check_deadline die()s, which inside the trap would
+    # just re-enter cleanup). Only an explicit ABSENT counts as success; a transient API
+    # failure must not be read as "gone".
+    echo "    Waiting up to ${TEARDOWN_TIMEOUT}s for deletion to COMPLETE (delete-cluster is"
+    echo "    asynchronous; instances bill until it finishes)."
+    local _waited=0
+    while true; do
+      _state="$(hyperpod_cluster_state)"
+      [[ "$_state" == "ABSENT" ]] && { ok "cluster '${HYPERPOD_CLUSTER_NAME}' is GONE — g6e capacity released."; break; }
+      if (( _waited >= TEARDOWN_TIMEOUT )); then
+        warn "cluster '${HYPERPOD_CLUSTER_NAME}' is STILL PRESENT (last state: ${_state}) after ${TEARDOWN_TIMEOUT}s."
+        warn "CAPACITY MAY STILL BE BILLING. Check the console and, if it sits in Deleting or Failed, re-issue: aws sagemaker delete-cluster --cluster-name ${HYPERPOD_CLUSTER_NAME} --region ${REGION}"
+        TEARDOWN_INCOMPLETE=1
+        break
+      fi
+      # A cluster that flips to Failed mid-delete needs the delete re-issued (the failure
+      # is usually transient, e.g. "Instance group deletion failed, please retry").
+      if [[ "$_state" == "Failed" ]]; then
+        warn "cluster entered Failed during deletion — re-issuing delete-cluster."
+        aws sagemaker delete-cluster --cluster-name "$HYPERPOD_CLUSTER_NAME" \
+          --region "$REGION" >/dev/null 2>&1 || true
+      fi
+      sleep 20; _waited=$(( _waited + 20 ))
+      (( _waited % 300 == 0 )) && echo "    ...state=${_state} after ${_waited}s of ${TEARDOWN_TIMEOUT}s (a stalled teardown can take hours)"
+    done
+  else
+    run aws sagemaker delete-cluster \
+      --cluster-name "$HYPERPOD_CLUSTER_NAME" --region "$REGION"
+  fi
+  # NOTE: this releases WORKER COMPUTE only. The EKS control plane, FSx filesystem,
+  # CloudWatch log groups and the rest of the CDK stack keep billing, and a Flexible
+  # Training Plan is a separate capacity commitment that delete-cluster does NOT cancel.
+  # ONLY claim success when release was actually PROVEN — the whole point of the bounded
+  # wait is to not print an all-clear we cannot back up.
+  if [[ "$TEARDOWN_INCOMPLETE" -eq 1 ]]; then
+    warn "Teardown NOT confirmed — see the warnings above. Do not assume the capacity is released."
+  else
+    ok "Teardown complete — no eval cluster outlives this script."
+  fi
 }
 
 # on_exit(): the trap. Fires on normal completion, non-zero failure, AND interrupt.
-# It ALWAYS tears the eval cluster down so a crashed/hung eval cannot burn g6e (SKILL #14).
+# It ALWAYS tears the eval cluster down so a crashed/hung eval cannot burn g6e.
 on_exit() {
   local rc=$?
+  # DISARM FIRST. Teardown can legitimately block for many minutes waiting for the
+  # cluster to clear; a Ctrl-C during that window must not re-enter on_exit and start a
+  # second, nested cleanup (or abandon the wait silently).
+  trap - EXIT INT TERM
   if [[ "$rc" -ne 0 ]]; then
     warn "Non-zero/interrupted exit (rc=${rc}) — forcing eval-cluster teardown."
   fi
   teardown_eval_cluster
+  # A teardown that could not PROVE the capacity is gone must not exit 0 — otherwise an
+  # unattended caller reads "success" while g6e keeps billing.
+  if [[ "$TEARDOWN_INCOMPLETE" -eq 1 && "$rc" -eq 0 ]]; then
+    rc=3
+    warn "exiting non-zero (3): teardown could not confirm the eval capacity was released."
+  fi
   exit "$rc"
 }
 trap on_exit EXIT INT TERM
@@ -712,12 +1062,40 @@ restore_eval_ng_desired() {
   fi
 }
 
-# launch_eval(): provision/point the g6e-only eval cluster at the checkpoint for one stage
-# via cdk deploy GR00TRLEKSStack (launch_eval_eks). Everything is env-prefixed and run
-# array-safe (run env "${envs[@]}" ...) so dry-run prints the full invocation.
+# launch_eval(): provision/point the g6e-only eval cluster at the checkpoint for one stage.
+# Dispatches by backend: eks -> cdk deploy GR00TRLEKSStack (launch_eval_eks);
+# hyperpod-eks (default) -> deploy-hyperpod-eks.sh MODE=eval. Everything is env-prefixed
+# and run array-safe (run env "${envs[@]}" ...) so dry-run prints the full invocation.
 launch_eval() {
   local stage="$1"
-  launch_eval_eks "$stage"
+  if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
+    launch_eval_eks "$stage"
+    return 0
+  fi
+  local envs=(
+    "AWS_REGION=${REGION}" "CDK_DEFAULT_REGION=${REGION}" "AWS_DEFAULT_REGION=${REGION}"
+    "CDK_DEFAULT_ACCOUNT=${ACCOUNT_ID}" "VPC_ID=${VPC_ID}" "S3_DATA_BUCKET=${S3_DATA_BUCKET}"
+    "IMAGE_URI=${IMAGE_URI}" "MODE=eval" "EVAL_TOTAL_ENVS=${N}"
+    # MUST be explicit: deploy-hyperpod-eks.sh defaults NUM_ROLLOUT_WORKERS to 8, which
+    # in eval mode yields 9 Ray nodes (the eval head runs envs too) and 64 % 9 != 0 =>
+    # the head asserts. Validated against N up-front (divisibility check).
+    "NUM_ROLLOUT_WORKERS=${HYPERPOD_NUM_ROLLOUT_WORKERS}"
+    # Forwarded so the value the divisibility pre-check validated is the value the eval
+    # actually runs with. Without this, a non-default EVAL_ACTOR_GBS would pass the
+    # pre-check and then fail RLinf's assertion on the paid cluster.
+    "EVAL_ACTOR_GBS=${EVAL_ACTOR_GBS}"
+  )
+  [[ -n "$HYPERPOD_AMI_ID" ]] && envs+=( "HYPERPOD_AMI_ID=${HYPERPOD_AMI_ID}" )
+  if [[ -n "$EVAL_CKPT_VAL" ]]; then
+    envs+=( "EVAL_CKPT=${EVAL_CKPT_VAL}" )
+  else
+    envs+=( "MODEL_PATH=${MODEL_PATH_VAL}" )
+  fi
+  echo "    Launch MODE=eval sweep for stage ${stage} (g6e-only; 1 eval-learner + rollout, NO p5)"
+  echo "    NOTE: deploy-hyperpod-eks.sh asks for its OWN typed confirmation — expect a second prompt."
+  # Array-safe: pass the env as an argv array to `env`, not a bash -c string — so
+  # VPC_ID/IMAGE_URI/EVAL_CKPT (which contain ://, /) can't be shell-reparsed.
+  run env "${envs[@]}" "$DEPLOY_SCRIPT" --execute
 }
 
 # _reader: the tfevents scalar reader (shared). Reads the LAST eval/success_once value
@@ -862,12 +1240,15 @@ read_success_once() {
 #  STEP 2 — Per-stage sweep -> collect k/N
 # =============================================================================
 say "STEP 2 — Per-stage success_stage sweep (MODE=eval, N=${N})"
-# SELF-CONTAINED: the script drives the whole stage machine in ONE invocation with
+# SELF-CONTAINED (eks): the script drives the whole stage machine in ONE invocation with
 # NO human/agent in the loop — deploy the stack + form the cluster ONCE, then per stage:
 # patch success_stage on FSx -> REFORM the RayCluster (fresh head re-reads the stage) ->
-# wait for a FRESH eval/success_once -> read it.
-say "Provision the eks eval stack + form the initial RayCluster (once)"
-launch_eval "${STAGES%% *}"     # initial cdk deploy + restore_eval_ng_desired
+# wait for a FRESH eval/success_once -> read it. (hyperpod-eks keeps the per-stage deploy
+# path and is single-stage-gated in early validation.)
+if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
+  say "Provision the eks eval stack + form the initial RayCluster (once)"
+  launch_eval "${STAGES%% *}"     # initial cdk deploy + restore_eval_ng_desired
+fi
 
 KVALS=()          # collected k (successes) per swept stage, index-aligned with STAGE_ARR
 STAGE_ARR=()      # the stages actually swept, in order
@@ -881,7 +1262,11 @@ for stage in $STAGES; do
   # FRESHNESS baseline: the newest eval LOG_DIR BEFORE this stage's run. A genuinely fresh
   # stage run (head re-reads success_stage after the reform) yields a NEW LOG_DIR != this.
   PRE_LOGDIR="$(latest_eval_logdir || true)"
-  reform_raycluster_eks "$STAGE_START"    # fresh head reads the just-patched success_stage
+  if [[ "$COMPUTE_BACKEND" == "eks" ]]; then
+    reform_raycluster_eks "$STAGE_START"   # fresh head reads the just-patched success_stage
+  else
+    launch_eval "$stage"                   # hyperpod-eks: per-stage deploy (single-stage)
+  fi
   # Wait for a FRESH LOG_DIR (!= baseline) with eval/success_once — fails closed on overrun.
   LOG_DIR="$(wait_for_fresh_eval "$stage" "$STAGE_START" "$PRE_LOGDIR")"
   if [[ "$EXECUTE" -eq 1 ]]; then
@@ -903,7 +1288,7 @@ done
 # =============================================================================
 #  STEP 3 — Wilson 95% CI per stage + PASS/CONTINUE verdict
 # =============================================================================
-# Wilson 95% CI recomputation — paste-ready, matches 07.1.1-STEP-A-RESULTS.md at N.
+# Wilson 95% CI recomputation — paste-ready, computed at the swept N.
 # Verdict rule: for each swept stage, PASS_i holds when the reference p_i lies WITHIN our
 # Wilson band OR BELOW its lower bound (i.e. we meet-or-exceed). The only failing case is
 # ref_i ABOVE our upper bound (hi) — we are short. Verdict = PASS iff every swept stage

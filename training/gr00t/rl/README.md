@@ -8,6 +8,7 @@ Reinforcement learning post-training for NVIDIA GR00T N1.5 on the Assemble Troca
 |---------|---------|-----------|----------|
 | **EKS + KubeRay** (heterogeneous) — *recommended* | `--context compute_backend=eks` | 1× g6e.48xlarge (8× L40S) + 4× g6e.8xlarge (1× L40S each), configurable | Real runs: better GPU utilization, no RAM OOM |
 | **AWS Batch MNP** (homogeneous) | `--context compute_backend=batch-mnp` | 5× g6e.12xlarge (1 learner + 4 rollout, 4× L40S each; default `num_rollout_nodes=4`) | Simple setup — quick experiments only (~$52/hr on-demand) |
+| **SageMaker HyperPod on EKS** (heterogeneous, self-healing) | `--context compute_backend=hyperpod-eks` | 1× ml.p5.48xlarge (8× H100) + N× ml.g6e.8xlarge, configurable | Reserved learner capacity via a Flexible Training Plan + automatic node recovery |
 
 > **Why g6e.8xlarge (not g6e.4xlarge) for EKS rollout:** each rollout worker pod requests
 > 24 vCPU / 200 GiB, which does **not** fit `g6e.4xlarge` (16 vCPU / 128 GiB → pods stay
@@ -15,6 +16,30 @@ Reinforcement learning post-training for NVIDIA GR00T N1.5 on the Assemble Troca
 > Cost figures are approximate us-east-1 on-demand (g6e.8xlarge ≈ $4.53/hr, g6e.48xlarge ≈ $30.13/hr,
 > g6e.12xlarge ≈ $10.49/hr) — **scale the fleet to 0 / tear it down immediately after each run**
 > (see Teardown).
+
+### When to choose HyperPod on EKS
+
+`compute_backend=hyperpod-eks` is a third, **additive** backend. The plain `eks` path is untouched by
+it. Reach for HyperPod when either of these matters:
+
+- **Reserved learner capacity.** `ml.p5.48xlarge` (8× H100) is eligible for a SageMaker **Flexible
+  Training Plan**, so the learner can hold reserved capacity instead of competing for scarce on-demand
+  H100s. `ml.g6e.8xlarge` is **not** plan-eligible, so the rollout fleet stays on-demand — a single
+  reservation covering the whole heterogeneous cluster is not achievable today.
+- **Self-healing nodes.** `NodeRecovery=Automatic` + `node_provisioning_mode=Continuous` replace
+  faulted nodes without operator intervention.
+
+It costs more setup than plain `eks`: two HyperPod-specific service quotas that **start at 0.0**, a
+**mandatory** dependencies Helm chart that the CDK/API path does not install for you, and a
+**mandatory** LifeCycleConfig object per instance group. All three are enforced/staged by
+`infra/deploy-hyperpod-eks.sh`, which is dry-run by default. Read
+[`skills/deploy-hyperpod-eks-training/`](skills/deploy-hyperpod-eks-training/SKILL.md) first — it opens
+with four things that cost real money or destroy a running cluster if you get them wrong.
+
+> **Why the split (p5 learner + g6e rollout)?** The rollout workers run Isaac Sim, which needs **RT
+> cores** for camera rendering. H100 has none, so sim must live on the L40S g6e nodes; the p5 is purely
+> the FSDP learner. This is also why `mode=eval` needs an L40S-class GPU for its head pod — eval places
+> environments on every Ray node, including the head.
 
 **EKS + KubeRay is validated end-to-end: 8 clean PPO iterations across ~37h unattended, with checkpoints saved.** The Batch MNP path RAM-OOMs after ~2 PPO iterations (the head node exhausts system RAM), so use EKS for any real run and reserve Batch for short smoke tests.
 
@@ -25,6 +50,7 @@ human) can drive a deploy end-to-end — prerequisites, build/stage/deploy, moni
 
 - [`skills/deploy-eks-training/`](skills/deploy-eks-training/SKILL.md) — EKS + KubeRay (recommended, validated), incl. train + standalone-eval + per-stage eval.
 - [`skills/deploy-batch-training/`](skills/deploy-batch-training/SKILL.md) — AWS Batch MNP (homogeneous, quick experiments).
+- [`skills/deploy-hyperpod-eks-training/`](skills/deploy-hyperpod-eks-training/SKILL.md) — SageMaker HyperPod on EKS (reserved p5 learner via a training plan, self-healing nodes).
 
 ## Quick Start
 
@@ -510,7 +536,7 @@ export AWS_REGION=<region> AWS_DEFAULT_REGION=<region> CDK_DEFAULT_REGION=<regio
 | Algorithm | PPO (Proximal Policy Optimization) |
 | Model | GR00T N1.5 (3B params, per the NVIDIA model card) |
 | FSDP | Fully Sharded Data Parallel across actor GPUs |
-| micro_batch_size | **32 on L40S-class hardware (L40S-safe — mbs 64 AND 128 both OOM the 44 GB L40S, per the 2026-06-15 benchmark)**; 128 (no gradient checkpointing) only on H100/p5 (80 GB VRAM). Configurable via `MICRO_BATCH_SIZE` env var (entrypoint sync default is already 32) |
+| micro_batch_size | **32 on L40S-class hardware (L40S-safe — mbs 64 AND 128 both OOM the 44 GB L40S in our benchmarking)**; 128 (no gradient checkpointing) only on H100/p5 (80 GB VRAM). Configurable via `MICRO_BATCH_SIZE` env var (entrypoint sync default is already 32) |
 | gradient_checkpointing | True (must stay True at these batch sizes) |
 | Rollout epochs | 8 per iteration |
 | Update epochs | 4 per iteration |

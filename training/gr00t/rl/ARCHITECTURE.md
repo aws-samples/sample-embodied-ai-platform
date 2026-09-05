@@ -1,6 +1,6 @@
 # GR00T RL Post-Training — Architecture & Decision Record
 
-End-to-end architecture for reinforcement-learning post-training of NVIDIA **GR00T N1.5** (3B diffusion Vision-Language-Action policy) on the **Assemble Trocar** task, across three AWS compute backends (`batch-mnp`, `sagemaker`, `eks`). Includes a step-by-step flow and an **architecture-decisions table** documenting why each significant choice was made over its alternative, with sources and quantified impact.
+End-to-end architecture for reinforcement-learning post-training of NVIDIA **GR00T N1.5** (3B diffusion Vision-Language-Action policy) on the **Assemble Trocar** task, across four AWS compute backends (`batch-mnp`, `sagemaker`, `eks`, `hyperpod-eks`). Includes a step-by-step flow and an **architecture-decisions table** documenting why each significant choice was made over its alternative, with sources and quantified impact.
 
 > Pricing cells use a **pricing snapshot retrieved 2026-08-09** (us-east-2; re-verify before budgeting) from the AWS Price List API (p5.48xlarge on-demand `$55.04/hr`, g6e.8xlarge on-demand `$4.53/hr` / spot `~$1.81/hr`). Rates change — re-verify before budgeting.
 
@@ -18,6 +18,7 @@ flowchart LR
         B1["batch-mnp"]
         B2["sagemaker"]
         B3["eks — reference (validated) path"]
+        B4["hyperpod-eks — SageMaker HyperPod variant"]
     end
     subgraph EKSCtl["EKS Control Plane (k8s 1.31)"]
         KubeRay["KubeRay Operator"]
@@ -38,7 +39,7 @@ flowchart LR
         FSx[("FSx for Lustre<br/>hot cache /mnt/fsx")]
     end
     Operator -->|"cdk deploy --context ..."| CDK
-    CDK --> B1 & B2 & B3
+    CDK --> B1 & B2 & B3 & B4
     B3 --> EKSCtl
     EKSCtl --> Nodes
     KubeRay --> RayC
@@ -53,7 +54,7 @@ flowchart LR
     classDef storage fill:#e8f5e9,stroke:#1b5e20
     classDef ctl fill:#fce4ec,stroke:#880e4f
     class Operator op
-    class CDK,B1,B2,B3 cdk
+    class CDK,B1,B2,B3,B4 cdk
     class Learner,Rollout,EvalNG,Head,Workers compute
     class S3,FSx storage
     class KubeRay,NVDP,FSxCSI ctl
@@ -61,10 +62,83 @@ flowchart LR
 
 ---
 
+## HyperPod on EKS — fourth backend
+
+`compute_backend=hyperpod-eks` keeps the entire `eks` runtime — the same RayCluster manifest, the same FSx-for-Lustre + DRA storage layer, the same container entrypoint — and swaps only **where the worker nodes come from**. Instead of EKS managed node groups, an `AWS::SageMaker::Cluster` (HyperPod) contributes the compute and joins it to an EKS control plane as ordinary Kubernetes worker nodes. The `eks` path is untouched by this backend.
+
+> **Why bother.** On the `eks` path, reserved p5 capacity arrives as Capacity Blocks, and rotating to the next block means a manual CDK re-deploy (see [Failure handling](#failure-handling)). HyperPod replaces that with a persistent, self-healing cluster: `NodeRecovery=Automatic` plus `node_provisioning_mode=Continuous` means a failed node is replaced without operator involvement, and a Flexible Training Plan reserves the p5 for a scheduled window rather than a fixed block.
+
+```mermaid
+flowchart TB
+    subgraph EKSCP["EKS control plane — orchestrator, 1:1 with the HyperPod cluster"]
+        Addons["VPC CNI + CoreDNS<br/>(standard EKS, still required)"]
+        HPChart["HyperPod dependencies Helm chart<br/>in kube-system → immutable aws-hyperpod ns<br/>device + EFA plugins, training operator, health agent"]
+        KR["KubeRay operator >= 1.2.0<br/>(needed for node-recovery pod replacement)"]
+    end
+    subgraph HP["SageMaker HyperPod cluster"]
+        IGL["Learner instance group<br/>1x ml.p5.48xlarge · 8x H100<br/>label node-role=learner<br/>Flexible Training Plan"]
+        IGR["Rollout instance group<br/>Nx ml.g6e.8xlarge · 1x L40S each<br/>label node-role=rollout<br/>on-demand"]
+        LCC["LifeCycleConfig on_create.sh<br/>MANDATORY per instance group<br/>staged to S3 by the deploy script"]
+    end
+    subgraph RayC["RayCluster CR — byte-identical to the eks path"]
+        Head["Ray head<br/>nodeSelector node-role=learner"]
+        Work["Ray workers xN<br/>nodeSelector node-role=rollout"]
+    end
+    subgraph St["Storage — unchanged"]
+        S3H[("S3 source of truth")]
+        FSxH[("FSx for Lustre /mnt/fsx")]
+    end
+    HP -->|"nodes register as EKS workers"| EKSCP
+    LCC -.->|"runs at node bootstrap"| IGL & IGR
+    KR --> RayC
+    Head -.scheduled on.-> IGL
+    Work -.scheduled on.-> IGR
+    S3H <-->|"DRA auto import/export"| FSxH
+    FSxH -->|"code + model + config + checkpoints"| RayC
+    classDef ctl fill:#fce4ec,stroke:#880e4f
+    classDef compute fill:#f3e5f5,stroke:#4a148c
+    classDef storage fill:#e8f5e9,stroke:#1b5e20
+    class Addons,HPChart,KR ctl
+    class IGL,IGR,LCC,Head,Work compute
+    class S3H,FSxH storage
+```
+
+### What makes this backend different
+
+| Concern | How it works here | Why it matters |
+|---|---|---|
+| **Node identity** | Instance groups carry `kubernetes_config.labels` with the same `node-role` values the RayCluster manifest already selects on | The manifest schedules **unchanged**. The only manifest delta versus `eks` is a toleration for the `sagemaker.amazonaws.com/node-health-status` taint, which is a no-op on healthy nodes. |
+| **Capacity model** | **Hybrid, and not by choice**: `ml.p5.48xlarge` *is* Flexible-Training-Plan eligible, `ml.g6e.8xlarge` is *not*, so the rollout fleet runs on-demand | A single reservation covering the whole heterogeneous cluster is not achievable today. The rotation pain only ever applied to the p5 learner, which *is* eligible — so the pain is solved even though the ideal is not reachable. |
+| **NVIDIA driver** | The HyperPod DLAMI owns the driver, and the dependencies Helm chart owns the device plugins | Do **not** install the `eks` path's `nvidia-device-plugin` here — two owners of the same resource. The deploy script asserts it is absent. |
+| **Mandatory Helm chart** | The HyperPod dependencies chart is auto-installed **only** by the CloudFormation/console path, never by the API/CDK path | Our CDK path must install it explicitly, and SageMaker requires it to exist **before** cluster creation. That ordering constraint is why the deploy is two-phase. |
+| **Mandatory LifeCycleConfig** | Every instance group needs an `on_create.sh` in S3 (`SourceS3Uri` + `OnCreate`), or cluster creation fails outright | For EKS orchestration, node-join is handled by the `HYPERPOD_LINUX` access entry, so a minimal succeed-and-exit script suffices. The deploy script stages it to S3 before any `cdk deploy`. |
+| **KubeRay floor** | ≥ 1.2.0 | Earlier versions do not do the pod replacement that makes `NodeRecovery=Automatic` useful. |
+| **Storage** | Identical to `eks` — FSx for Lustre + DRA auto-export to S3 | Checkpoints replicate to S3 automatically, which is what lets evaluation run later, and in a different region, from the same artifacts. |
+
+### Two-phase deploy, and why re-running is destructive
+
+Because the Helm dependencies must exist before the SageMaker cluster is created, `deploy-hyperpod-eks.sh` deploys the stack **twice**:
+
+1. **Phase 1** — `create_hyperpod_cluster=false`: EKS, FSx + DRA, add-ons, KubeRay, RayCluster. The `AWS::SageMaker::Cluster` resource is deliberately **absent** from this template.
+2. Install the dependencies chart, reconcile the device plugins, bump KubeRay.
+3. **Phase 2** — `create_hyperpod_cluster=true`: the same stack **plus** the cluster.
+
+That makes the script **initial-bring-up only**. Re-running it against a stack that already owns a live cluster makes CloudFormation read phase 1's missing resource as a *removal* and delete the cluster, taking every instance group with it. To switch an existing cluster between train and eval, run a **single-phase** `cdk deploy --context create_hyperpod_cluster=true --context mode=<train|eval>` instead, and diff the synthesized `AWS::SageMaker::Cluster` first to confirm no instance-group change. `eval-checkpoint.sh --backend hyperpod-eks` refuses to run when a cluster of that name already exists, for exactly this reason.
+
+### Evaluation topology — the mode asymmetry
+
+In **train** mode the Ray head is the p5 FSDP learner and runs **no** environments. In **eval** mode there is no p5 at all: the stack repurposes the head instance group as a single g6e **eval-learner**, and that head **does** run environments. So the environment world size is `1 + rollout_workers`, not `rollout_workers`, and RLinf requires `total_num_envs` to be divisible by it — with a second, independent constraint that `actor.global_batch_size` be divisible by `actor.micro_batch_size × node_count`. At the shipped batch shape (2048 / 128) the node count must divide 16, so `--n 64` admits 1, 3, 7 or 15 rollout workers. `eval-checkpoint.sh` pre-checks both invariants **before** spending anything, because RLinf itself only raises them after the cluster is up and billing.
+
+### Teardown
+
+`aws sagemaker delete-cluster` **before** `cdk destroy`, so the cluster and its VPC ENIs clear first. Two things to know: the call is **asynchronous** — instances bill until deletion actually completes, so "delete issued" is not "capacity released" — and it releases **worker compute only**. The EKS control plane, the FSx filesystem, CloudWatch log groups and the rest of the stack keep billing, and a Flexible Training Plan is a separate capacity commitment that deleting the cluster does not cancel.
+
+---
+
 ## Architecture Flow
 
 ### Deployment (steps 1–6)
-1. Engineer runs `cdk deploy --context compute_backend={batch-mnp|sagemaker|eks} ...`. `app.py` routes to the matching stack. **`eks` is the reference (validated) path.**
+1. Engineer runs `cdk deploy --context compute_backend={batch-mnp|sagemaker|eks|hyperpod-eks} ...`. `app.py` routes to the matching stack. **`eks` is the reference (validated) path**; `hyperpod-eks` is the managed-capacity variant described in [HyperPod on EKS](#hyperpod-on-eks--fourth-backend).
 2. The EKS backend provisions the cluster (k8s 1.31) with three node groups: learner (Capacity-Block-backed p5), rollout (g6e ×8), and eval-learner (on-demand, `desired=0` unless `mode=eval`).
 3. FSx for Lustre is created and linked to the S3 bucket via a Data Repository Association (DRA). S3 is the source of truth; FSx is the hot cache. `batch_import_meta_data_on_create=True` so FSx sees existing S3 data at boot.
 4. KubeRay operator (Helm) reconciles the RayCluster custom resource into a heterogeneous head pod (nodeSelector `node-role: learner`) + 8 worker pods (`node-role: rollout`).
@@ -334,6 +408,7 @@ Each row: the choice, the rejected alternative, why it won, an authoritative sou
 | H100 procurement | **EC2 Capacity Blocks** ▸ on-demand p5 | on-demand p5 was not reliably available in the target Region/AZ during validation | [Capacity Blocks](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html) | **prepaid**; block handoff = ~15 min manual re-deploy |
 | GPU AMI | **AL2023_X86_64_NVIDIA** ▸ AL2 GPU / Bottlerocket | AL2023 = driver 580 + CUDA 13; device plugin Helm-installed | [EKS optimized accelerated AMI](https://docs.aws.amazon.com/eks/latest/userguide/eks-optimized-ami.html) | device plugin not bundled → must Helm-install |
 | Rollout Spot | **Deferred, candidate** ▸ Spot now / Spot-for-MNP | rollout stateless/restartable = Spot-safe; MNP Spot out-of-scope (gang-schedule reclaim kills job) | [Karpenter+Spot](https://aws.amazon.com/blogs/containers/using-amazon-ec2-spot-instances-with-karpenter/) | **~60% off** ($4.53→~$1.81/hr snapshot) |
+| HyperPod capacity | **Training Plan (p5) + on-demand (g6e)** ▸ one reservation for the whole cluster | `ml.g6e.8xlarge` is **not** training-plan-eligible, `ml.p5.48xlarge` is | [training plans](https://docs.aws.amazon.com/sagemaker/latest/dg/reserve-capacity-with-training-plans.html) | a single heterogeneous reservation is not achievable today; both `for cluster usage` quotas start at 0.0 |
 
 <details>
 <summary><b>1.1 · Learner instance sizing — the formula, and why p5</b></summary>
@@ -377,6 +452,10 @@ Notes on the candidates (all **unverified on this workload**): **p4d.24xlarge (�
 | Heterogeneous backend | **EKS + KubeRay** ▸ SageMaker heterogeneous / Batch MNP | SageMaker VPC-mode blocks EFA on multi-GPU heterogeneous; Batch MNP homogeneous-only | `infra/eks_kuberay_stack.py` | enables p5+g6e on one cluster |
 | Ray lifecycle | **KubeRay CR** ▸ manual `ray start` | declarative; removes ~200 lines of IP-discovery from the Batch entrypoint | [KubeRay docs](https://docs.ray.io/en/latest/cluster/kubernetes/index.html) | delegates to `$KUBERAY_GEN_RAY_START_CMD` |
 | GPU scheduling | **k8s device plugin** ▸ CUDA_VISIBLE_DEVICES / DRA driver | isolation + placement; k8s DRA needs 1.34 (we're on 1.31) | `infra/eks_kuberay_stack.py` | pods Pending if plugin missing |
+| 4th backend | **HyperPod on EKS** ▸ HyperPod standalone/Slurm | persistent self-healing cluster removes the Capacity-Block rotation, and keeps the KubeRay + RayCluster investment as-is | `infra/hyperpod_eks_stack.py`; [HyperPod on EKS](https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-eks.html) | targets the manual block-handoff re-deploy |
+| HyperPod stack shape | **separate `GR00TRLHyperPodEKSStack`** ▸ extend the EKS stack | keeps the validated `eks` flow byte-for-byte untouched | `infra/app.py` backend switch | zero risk to the reference path |
+| HyperPod node parity | **label instance groups `node-role`** ▸ parameterize the manifest nodeSelector | the RayCluster manifest runs unchanged across both backends | `infra/hyperpod_eks_stack.py` | one added health-taint toleration |
+| HyperPod Helm chart | **deploy-script step** ▸ wire through CDK | the chart is auto-installed only by the CloudFormation/console path, and SageMaker needs it present *before* cluster creation | `infra/deploy-hyperpod-eks.sh` | forces the two-phase deploy |
 
 ### 3 · Storage
 

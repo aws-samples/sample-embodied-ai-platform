@@ -48,7 +48,7 @@ Context parameters:
   num_rollout_workers   - Number of rollout worker pods for eks (default: 4)
   learner_instance_type - EC2 instance type for learner node group (default: g6e.48xlarge)
   rollout_instance_type - EC2 instance type for rollout node group (default: g6e.8xlarge — the rollout worker pod requests 24 vCPU / 200 GiB, which does NOT fit g6e.4xlarge's 16 vCPU / 128 GiB)
-  compute_backend       - "batch-mnp" (default), "sagemaker", "eks", or "network"
+  compute_backend       - "batch-mnp" (default), "sagemaker", "eks", "hyperpod-eks", or "network"
   create_network        - Truthy (1/true/yes) to select the cold-start network bootstrap
                           (equivalent to compute_backend=network). Mutually exclusive with an
                           explicit non-network compute_backend. Deploys ONLY GR00TRLNetworkStack.
@@ -80,6 +80,7 @@ from mnp_batch_stack import RLBatchMNPStack
 from eks_kuberay_stack import EKSKubeRayStack
 from artifacts_stack import GR00TRLArtifactsStack
 from network_stack import GR00TRLNetworkStack
+from hyperpod_eks_stack import HyperPodEKSStack
 
 app = cdk.App()
 
@@ -129,7 +130,7 @@ _raw_backend = app.node.try_get_context("compute_backend")
 compute_backend = _raw_backend or "batch-mnp"
 
 # ===================================================================================
-# NETWORK SELECTOR (Phase 15) — resolved FIRST, before ANY backend/artifacts routing.
+# NETWORK SELECTOR — resolved FIRST, before ANY backend/artifacts routing.
 # ===================================================================================
 # Opt-in cold-start network bootstrap: a SEPARATE, PERSISTENT stack that creates an
 # EKS-ready VPC (>=2 AZs, private+public subnets, NAT egress, EKS subnet tags) and
@@ -180,7 +181,11 @@ if _create_network or compute_backend == "network":
 # with infra/prepare-artifacts.sh, then deploy the backend stack with the resolved
 # image_uri. Instantiated as its own stack so it OWNS those resources persistently
 # (independent of any single backend deploy).
-if compute_backend == "eks":
+#
+# Both EKS-family backends need it: hyperpod-eks consumes the SAME unified image and the
+# SAME staged bucket as eks. Gating this on "eks" alone left a hyperpod-eks operator with
+# no way to build the image or stage the data.
+if compute_backend in ("eks", "hyperpod-eks"):
     GR00TRLArtifactsStack(
         app,
         "GR00TRLArtifactsStack",
@@ -281,10 +286,76 @@ elif compute_backend == "eks":
         ),
         env=env,
     )
+elif compute_backend == "hyperpod-eks":
+    stack = HyperPodEKSStack(
+        app,
+        "GR00TRLHyperPodEKSStack",
+        vpc_id=app.node.try_get_context("vpc_id"),
+        s3_data_bucket=app.node.try_get_context("s3_data_bucket"),
+        image_uri=app.node.try_get_context("image_uri"),
+        num_rollout_workers=int(
+            app.node.try_get_context("num_rollout_workers") or 8
+        ),
+        fsx_capacity_gib=int(
+            app.node.try_get_context("fsx_capacity_gib") or 1200
+        ),
+        learner_instance_type=(
+            app.node.try_get_context("learner_instance_type") or "ml.p5.48xlarge"
+        ),
+        rollout_instance_type=(
+            app.node.try_get_context("rollout_instance_type") or "ml.g6e.8xlarge"
+        ),
+        # HyperPod capacity seam: a Flexible Training Plan for the p5 learner, created
+        # out-of-band via `aws sagemaker create-training-plan`. May be None for synth —
+        # the learner then falls back to on-demand at deploy (which needs the p5
+        # "for cluster usage" quota). g6e is NOT plan-eligible, so rollout is on-demand.
+        training_plan_arn=app.node.try_get_context("training_plan_arn"),
+        # Two-phase deploy seam: SageMaker requires the HyperPod dependencies Helm chart
+        # present in the EKS cluster BEFORE the HyperPod cluster is created. Phase 1
+        # (create_hyperpod_cluster=false) builds EKS+FSx+KubeRay+RayCluster; the deploy
+        # script helm-installs the deps; phase 2 (=true) adds the cluster. Default true.
+        # WARNING: passing false against an EXISTING stack omits the CfnCluster from the
+        # template and CloudFormation will DELETE the live HyperPod cluster.
+        create_hyperpod_cluster=(
+            (app.node.try_get_context("create_hyperpod_cluster") or "true").lower()
+            != "false"
+        ),
+        # Pin a HyperPod base AMI: the stock DLAMI ships a newer NVIDIA driver that
+        # crashes Isaac Sim's RTX renderer. Pass an AL2023 HyperPod AMI with driver 580
+        # (matching the working eks path) for camera-based eval. None => stock DLAMI.
+        hyperpod_ami_id=app.node.try_get_context("hyperpod_ami_id"),
+        mode=app.node.try_get_context("mode") or "train",
+        eval_ckpt=app.node.try_get_context("eval_ckpt"),
+        model_path=app.node.try_get_context("model_path"),
+        eval_total_envs=app.node.try_get_context("eval_total_envs"),
+        eval_actor_gbs=app.node.try_get_context("eval_actor_gbs"),
+        task_description=app.node.try_get_context("task_description"),
+        eval_inject_noise=app.node.try_get_context("eval_inject_noise"),
+        noise_level=app.node.try_get_context("noise_level"),
+        # Additive + default-off: optional in-TensorBoard eval cadence for the train
+        # path. None => the train head pod omits VAL_CHECK_INTERVAL (eval off).
+        val_check_interval=app.node.try_get_context("val_check_interval"),
+        # None => entrypoint default ENVS_PER_WORKER=32. LOWER it (e.g. 8) to shrink the
+        # co-located rollout footprint: 32 envs/GPU CUDA-OOMs the 46 GiB g6e L40S at the
+        # Eagle-VLM lm_head. Mirrors the eks path's envs_per_worker knob.
+        envs_per_worker=app.node.try_get_context("envs_per_worker"),
+        # None => the rollout instance group inherits the cluster's FSx-AZ subnet. Set to
+        # comma-separated subnet IDs to place ONLY the rollout fleet cross-AZ when the FSx
+        # AZ is g6e-capacity-dry; the learner + FSx stay in the FSx AZ and are read
+        # cross-AZ (the static FSx CSI PV has no topology affinity).
+        rollout_subnet_ids=app.node.try_get_context("rollout_subnet_ids"),
+        # Container Insights pod logs to CloudWatch: ON by default; disable with
+        # --context enable_cloudwatch_logs=false (any of false/0/no disables).
+        enable_cloudwatch_logs=(
+            str(app.node.try_get_context("enable_cloudwatch_logs")).lower()
+            not in ("false", "0", "no")
+        ),
+        env=env,
+    )
 else:
     raise ValueError(
         f"Unknown compute_backend: {compute_backend}. "
-        "Supported: 'batch-mnp', 'sagemaker', 'eks', 'network'"
+        "Supported: 'batch-mnp', 'sagemaker', 'eks', 'hyperpod-eks', 'network'"
     )
 
 app.synth()

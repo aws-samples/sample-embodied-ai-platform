@@ -1,0 +1,91 @@
+# fsx-helper-pod.yaml — the persistent FSx helper that eval-checkpoint.sh needs.
+#
+# WHY THIS EXISTS
+# ---------------
+# On the `eks` backend, eval-checkpoint.sh does its FSx-side work (patching
+# success_stage, reading the TensorBoard metric) by auto-discovering a Running
+# RayCluster worker — the cluster is already up when those steps run, and a worker IS
+# the unified image with FSx mounted.
+#
+# On the `hyperpod-eks` backend that does not work. The success_stage patch happens
+# BEFORE any HyperPod cluster exists, so there is no worker pod to discover, and the
+# metric read happens around a cluster whose lifecycle the script owns. So that path
+# REQUIRES a pinned helper:
+#
+#     export FSX_HELPER_POD=fsx-helper
+#     ./eval-checkpoint.sh --ckpt <...> --stages 3 --execute
+#
+# The helper must be PERSISTENT and must NOT live on the HyperPod capacity the eval
+# creates and deletes — otherwise it dies with the cluster mid-sweep, exactly when the
+# script needs it to read the result. This manifest therefore schedules it on ordinary
+# cluster capacity, not on a `node-role`-labelled HyperPod node.
+#
+# PREREQUISITES
+# -------------
+#   1. Phase 1 of the deploy has run, so the `training` namespace, the FSx filesystem
+#      and the `fsx-training-pvc` PersistentVolumeClaim all exist. A truly fresh account
+#      has none of these — bring the stack up first, then create this.
+#   2. IMAGE must be the same unified image the training/eval pods use: eval-checkpoint.sh
+#      requires bash, python3 and tensorboard in it, and verifies all three in preflight.
+#   3. Somewhere to schedule it. HyperPod instance groups are the only GPU capacity in
+#      this stack, and they are exactly where this pod must NOT run. Provide a small
+#      non-GPU node (a tiny EKS managed node group, a Fargate profile, or any existing
+#      general-purpose node) and let this pod land there. It needs no GPU: it only reads
+#      and writes files on the FSx mount.
+#
+# APPLY
+# -----
+#   kubectl apply -n training -f fsx-helper-pod.yaml \
+#     --dry-run=client -o yaml    # inspect first
+#   IMAGE=<account>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>
+#   sed "s|IMAGE_PLACEHOLDER|${IMAGE}|" fsx-helper-pod.yaml | kubectl apply -n training -f -
+#   kubectl wait -n training --for=condition=Ready pod/fsx-helper --timeout=300s
+#
+# VERIFY it satisfies what eval-checkpoint.sh checks in preflight:
+#   kubectl exec -n training fsx-helper -- mountpoint -q /mnt/fsx && echo "FSx mounted"
+#   kubectl exec -n training fsx-helper -- python3 -c "import tensorboard; print('tb ok')"
+#   kubectl exec -n training fsx-helper -- ls /mnt/fsx/scratch/step-a/patch-success-stage.sh
+#
+# The last check is the FSx-side copy of patch-success-stage.sh. Stage it once:
+#   kubectl cp patch-success-stage.sh training/fsx-helper:/mnt/fsx/scratch/step-a/patch-success-stage.sh
+# (or override PATCH_SCRIPT to wherever you keep it on the mount).
+#
+# CLEAN UP when you are done evaluating — it is a long-lived pod holding an FSx mount:
+#   kubectl delete pod -n training fsx-helper
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fsx-helper
+  labels:
+    app: fsx-helper
+    # Deliberately NOT labelled ray.io/is-ray-node=yes: the eks per-stage reform deletes
+    # every pod carrying that label, and this helper must survive it.
+    role: fsx-maintenance
+spec:
+  restartPolicy: Always
+  # Do NOT tolerate the HyperPod health taint and do NOT select a node-role. That keeps
+  # this pod off the HyperPod instance groups whose lifecycle the eval owns.
+  containers:
+    - name: helper
+      image: IMAGE_PLACEHOLDER
+      # Sleep forever — every operation is driven by `kubectl exec`.
+      command: ["/bin/bash", "-c", "trap 'exit 0' TERM; sleep infinity & wait"]
+      resources:
+        # Intentionally tiny. This pod only reads and writes FSx; a large request would
+        # make it compete with real workloads for schedulable capacity.
+        requests:
+          cpu: "500m"
+          memory: "2Gi"
+        limits:
+          cpu: "2"
+          memory: "8Gi"
+      volumeMounts:
+        - name: fsx-storage
+          mountPath: /mnt/fsx
+  volumes:
+    - name: fsx-storage
+      persistentVolumeClaim:
+        # Created by the stack in phase 1. Must match hyperpod_eks_stack.py /
+        # eks_kuberay_stack.py — both name it fsx-training-pvc.
+        claimName: fsx-training-pvc

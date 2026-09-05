@@ -16,7 +16,7 @@
 #   The standalone GR00TRLArtifactsStack MUST be deployed BEFORE running this — it
 #   owns the GR00T-RL-Pipeline CodeBuild project + the gr00t-rl-unified ECR repo.
 #   This script only TRIGGERS + VERIFIES that project; it does not create it.
-#     cdk deploy GR00TRLArtifactsStack --context compute_backend=eks \
+#     cdk deploy GR00TRLArtifactsStack --context compute_backend=<eks|hyperpod-eks> \
 #         --context s3_data_bucket=<bucket>
 #
 # ─────────────────────────────────────────────────────────────────────────────
@@ -41,7 +41,8 @@
 #
 # Usage:
 #   ./prepare-artifacts.sh --region <r> [--mode image|data|all] [--project <name>]
-#                          [--stack <name>] [--deploy-stack <name>] [--bucket <s3-bucket>]
+#                          [--stack <name>] [--deploy-stack <name>] [--backend <eks|hyperpod-eks>]
+#                          [--bucket <s3-bucket>]
 #                          [--image-uri <uri>] [--deploy]
 #                          [-- <extra args forwarded verbatim to cdk deploy>]
 #
@@ -74,6 +75,10 @@ PROJECT="${PIPELINE_PROJECT:-GR00T-RL-Pipeline}"
 STACK="${ARTIFACTS_STACK_NAME:-GR00TRLArtifactsStack}"
 # DEPLOY target: the BACKEND stack that --deploy actually deploys.
 DEPLOY_STACK="${EKS_STACK_NAME:-GR00TRLEKSStack}"
+# Which EKS-family backend the emitted deploy line targets. Both consume the SAME
+# unified image and the SAME staged bucket, so this script serves either; only the
+# --context compute_backend value and the stack name differ.
+COMPUTE_BACKEND="${COMPUTE_BACKEND:-eks}"
 BUCKET="${S3_DATA_BUCKET:-}"             # resolved from stack DataBucketName if empty
 ECR_REPO="${ECR_REPO:-gr00t-rl-unified}" # the unified image repo (interface-fixed)
 IMAGE_TAG="${IMAGE_TAG:-latest}"         # the moving tag the buildspec pushes (+ build-$N)
@@ -102,6 +107,7 @@ while [[ $# -gt 0 ]]; do
     --project)      PROJECT="$2"; shift 2 ;;
     --stack)        STACK="$2"; shift 2 ;;
     --deploy-stack) DEPLOY_STACK="$2"; shift 2 ;;
+    --backend)      COMPUTE_BACKEND="$2"; shift 2 ;;
     --bucket)       BUCKET="$2"; shift 2 ;;
     --image-uri)    IMAGE_URI="$2"; shift 2 ;;
     --deploy)       DEPLOY=1; shift ;;
@@ -283,8 +289,17 @@ if [[ -z "$RESOLVED_IMAGE" ]]; then
   exit 0
 fi
 
+case "$COMPUTE_BACKEND" in
+  eks|hyperpod-eks) ;;
+  *) die "--backend must be 'eks' or 'hyperpod-eks' (got '$COMPUTE_BACKEND')." ;;
+esac
+# Pair the stack with the backend unless the operator pinned one explicitly.
+if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" && "$DEPLOY_STACK" == "GR00TRLEKSStack" ]]; then
+  DEPLOY_STACK="GR00TRLHyperPodEKSStack"
+fi
+
 DEPLOY_CMD=(cdk deploy "$DEPLOY_STACK"
-            --context compute_backend=eks
+            --context "compute_backend=${COMPUTE_BACKEND}"
             --context "image_uri=${RESOLVED_IMAGE}")
 if [[ ${#PASSTHRU[@]} -gt 0 ]]; then
   DEPLOY_CMD+=("${PASSTHRU[@]}")
@@ -293,7 +308,7 @@ DEPLOY_CMD+=(--require-approval never)
 
 say "artifacts verified. Resolved image_uri:"
 echo "    ${RESOLVED_IMAGE}"
-say "next: deploy the EKS backend ($DEPLOY_STACK) with the verified image:"
+say "next: deploy the ${COMPUTE_BACKEND} backend ($DEPLOY_STACK) with the verified image:"
 echo "    ${DEPLOY_CMD[*]}"
 
 if [[ "$DEPLOY" -eq 1 ]]; then
