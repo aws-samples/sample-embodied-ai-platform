@@ -597,6 +597,35 @@ class HyperPodEKSStack(Stack):
             ],
         )
 
+        # ==============================================================
+        # CORE COMPONENTS AS MANAGED ADD-ONS — REQUIRED FOR UPGRADABILITY.
+        #
+        # eks.Cluster provisions kube-proxy, CoreDNS and the VPC CNI as plain
+        # EKS-managed WORKLOADS, not as add-ons. That distinction is invisible until you
+        # upgrade: `update-addon` has nothing to update, so they stay pinned at the
+        # version the cluster was CREATED with while the control plane advances.
+        #
+        # Measured 2026-09-07 on a live 1.31 -> 1.35 walk: by the 1.34 hop kube-proxy was
+        # still v1.31.14 (three minors behind) and the managed node group upgrade FAILED
+        # with `NodeCreationFailure: Couldn't proceed with upgrade process as new nodes are
+        # not joining node group` — new nodes launched and never registered. The error
+        # never mentions version skew, so it reads like a capacity or bootstrap problem.
+        # Adopting these three as managed add-ons and updating them made the IDENTICAL
+        # node group update succeed, with the new node joining in about a minute.
+        #
+        # addon_version is deliberately NOT pinned: omitting it selects the default for
+        # the cluster's Kubernetes version, so these track kubernetes_version instead of
+        # needing a second place to bump. OVERWRITE lets the add-on adopt the existing
+        # self-managed DaemonSet/Deployment rather than colliding with it.
+        for _core_addon in ("kube-proxy", "coredns", "vpc-cni"):
+            eks.CfnAddon(
+                self,
+                f"CoreAddon{_core_addon.replace('-', '').title()}",
+                addon_name=_core_addon,
+                cluster_name=cluster.cluster_name,
+                resolve_conflicts="OVERWRITE",
+            )
+
         fsx_addon = eks.CfnAddon(
             self,
             "FSxCSIAddon",
