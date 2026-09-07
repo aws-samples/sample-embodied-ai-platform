@@ -613,10 +613,21 @@ class HyperPodEKSStack(Stack):
         # Adopting these three as managed add-ons and updating them made the IDENTICAL
         # node group update succeed, with the new node joining in about a minute.
         #
-        # addon_version is deliberately NOT pinned: omitting it selects the default for
-        # the cluster's Kubernetes version, so these track kubernetes_version instead of
-        # needing a second place to bump. OVERWRITE lets the add-on adopt the existing
-        # self-managed DaemonSet/Deployment rather than colliding with it.
+        # addon_version is deliberately NOT pinned: omitting it makes EKS pick the default
+        # for the cluster's Kubernetes version AT CREATE TIME, so a fresh deploy at any
+        # supported kubernetes_version gets a matching set without a second place to bump.
+        # OVERWRITE lets the add-on adopt the existing self-managed DaemonSet/Deployment
+        # rather than colliding with it.
+        #
+        # WHAT THIS DOES *NOT* DO: it does not auto-track later cluster upgrades. EKS never
+        # updates add-ons on its own, and because AddonVersion is absent the CFN resource's
+        # properties do not change when kubernetes_version changes -- so CFN takes no action
+        # and the add-on stays where it was. Upgrading a LIVE cluster therefore still
+        # requires updating each add-on per hop (`aws eks update-addon --addon-version
+        # <default for the target minor> --resolve-conflicts OVERWRITE`), which is exactly
+        # the step whose omission caused the NodeCreationFailure described above. Declaring
+        # them as add-ons is what makes that update POSSIBLE; it is not what makes it
+        # automatic.
         for _core_addon in ("kube-proxy", "coredns", "vpc-cni"):
             eks.CfnAddon(
                 self,
@@ -965,7 +976,13 @@ class HyperPodEKSStack(Stack):
             hyperpod_cluster.node.add_dependency(hyperpod_vpc_eni_policy)
             # EFA self-egress must exist BEFORE the cluster provisions p5 EFA
             # interfaces, else the p5's 32-interface EFA health check fails.
-            hyperpod_cluster.node.add_dependency(self._efa_self_egress)
+            # BOTH egress rules, not just the EFA one. Depending on self-egress alone
+            # leaves a window on a fresh single-phase deploy where HyperPod starts after
+            # self-egress but before all-outbound is restored, and symmetrically lets
+            # teardown revoke all-outbound while cluster deletion (which needs the AWS
+            # APIs) is still in flight.
+            for _egress in self._sg_egress_rules:
+                hyperpod_cluster.node.add_dependency(_egress)
         # endregion
 
         # ==============================================================
