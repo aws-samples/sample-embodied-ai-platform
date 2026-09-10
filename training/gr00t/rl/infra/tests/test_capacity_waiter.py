@@ -63,6 +63,18 @@ class ReadinessTests(unittest.TestCase):
         for n in kube['items']:n['spec'].pop('providerID')
         self.assertTrue(hp.readiness(cluster(),service,kube,{'eval-learner':1,'rollout':1})['ready'])
 
+    def test_hyperpod_provider_ids_match_real_service_instance_ids(self):
+        service,kube=nodes()
+        for index,(entry,node) in enumerate(zip(service['ClusterNodeSummaries'],kube['items'])):
+            instance='i-'+format(index+1,'017x')
+            entry['InstanceId']=instance
+            entry.pop('PrivateDnsHostname')
+            node['metadata']['name']='hyperpod-'+instance
+            node['spec']['providerID']='aws:///example-zone-id/sagemaker/cluster/hyperpod-example-'+instance
+        self.assertTrue(hp.readiness(cluster(),service,kube,{'eval-learner':1,'rollout':1})['ready'])
+        kube['items'][1]['spec']['providerID']+='-invalid'
+        self.assertFalse(hp.readiness(cluster(),service,kube,{'eval-learner':1,'rollout':1})['ready'])
+
     def test_unexpected_target_fails_closed(self):
         service,kube=nodes();c=cluster();c['InstanceGroups'][0]['TargetCount']=2
         with self.assertRaisesRegex(hp.ApiError,'target count changed'):hp.readiness(c,service,kube,{'eval-learner':1,'rollout':1})

@@ -82,7 +82,14 @@ def readiness(cluster, service_nodes, kube_nodes, expected, head_gpus=1):
     kubernetes = {}
     dns_nodes = {}
     for node in kube_nodes.get("items", []):
-        instance_id = node.get("spec", {}).get("providerID", "").rsplit("/", 1)[-1]
+        provider_id = node.get("spec", {}).get("providerID", "")
+        instance_id = provider_id.rsplit("/", 1)[-1]
+        # HyperPod reports aws:///<zone-id>/sagemaker/cluster/
+        # hyperpod-<cluster-id>-i-<instance-id>, unlike the EKS EC2 provider.
+        # Keep matching against the real instance IDs from ListClusterNodes.
+        if provider_id.startswith("aws:///") and "/sagemaker/cluster/" in provider_id:
+            match = re.fullmatch(r"hyperpod-[^/]+-(i-[0-9a-f]{8}(?:[0-9a-f]{9})?)", instance_id)
+            instance_id = match[1] if match else ""
         if instance_id:
             kubernetes[instance_id] = node
         dns_nodes[node.get("metadata", {}).get("name", "")] = node
