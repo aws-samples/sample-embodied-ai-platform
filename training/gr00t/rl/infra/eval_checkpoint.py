@@ -503,6 +503,12 @@ def report(a, results):
           "VERDICT: PASS — reference is not above the upper CI at any swept stage")
 
 
+def interrupted(signum, frame):
+    # selectors/SDK polling may treat InterruptedError as retryable EINTR.
+    # KeyboardInterrupt escapes those loops so execute() reaches finally cleanup.
+    raise KeyboardInterrupt(f"received signal {signum}")
+
+
 def execute(a):
     tool_preflight(a)
     aws = clients(a)
@@ -548,8 +554,6 @@ def execute(a):
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watchdog", str(state_path)],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     print(f"Watchdog armed; local evidence: {directory}", flush=True)
-    def interrupted(signum, frame):
-        raise InterruptedError(f"received signal {signum}")
     old_handlers = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
     results = []
     overall_deadline = time.monotonic() + max(0, state["hard_deadline"]-time.time())
@@ -619,6 +623,6 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

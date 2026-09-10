@@ -255,6 +255,28 @@ class GateTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_signal_interrupt_escapes_subprocess_polling(self):
+        code = f"""
+import os, signal, subprocess, sys, threading
+sys.path.insert(0, {str(INFRA)!r})
+from eval_checkpoint import interrupted
+signal.signal(signal.SIGTERM, interrupted)
+timer = threading.Timer(.2, lambda: os.kill(os.getpid(), signal.SIGTERM))
+timer.start()
+try:
+    subprocess.run([sys.executable, '-c', 'import time; time.sleep(2)'],
+                   stdout=subprocess.PIPE, timeout=5)
+except KeyboardInterrupt:
+    print('interrupt reached cleanup')
+else:
+    raise SystemExit('interrupt was swallowed')
+finally:
+    timer.cancel()
+"""
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("interrupt reached cleanup", result.stdout)
+
     def test_real_cli_version_numbers_are_not_library_versions(self):
         self.assertGreater(preflight.version_tuple('2.1140.0 (build example)'),preflight.version_tuple('2.1122.0'))
         with self.assertRaises(ValueError):preflight.version_tuple('garbage')
