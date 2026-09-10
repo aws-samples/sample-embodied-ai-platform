@@ -308,50 +308,50 @@ not valid with 64 eval environments.
 
 ### Per-stage sweeps
 
-Stage the shared configuration helper once:
+Both EKS backends support stages 1–4 in one invocation:
 
 ```bash
-aws s3 cp patch-success-stage.sh \
-  "s3://${S3_DATA_BUCKET}/scratch/step-a/patch-success-stage.sh"
-
-./eval-checkpoint.sh --backend eks \
+./eval-checkpoint.sh --backend hyperpod-eks \
   --ckpt "s3://${S3_DATA_BUCKET}/<checkpoint-key>/full_weights.pt" --n 64
 ```
 
-The command previews the sweep. With `--execute`, the EKS helper deploys once,
-changes `success_stage` between stages, reforms Ray workers, reads fresh metrics,
-and attempts teardown on completion, error, or timeout. It reports per-stage
-`eval/success_once`, Wilson confidence intervals, and a comparison to its
-configured reference row.
-`--stages` selects stage IDs; the default EKS sweep covers stages 1–4, while
-`--stages 3` evaluates only stage 3.
+Use `--backend eks` for managed node groups, `--model-path` for a base/SFT model,
+or `--stages "3 4"` for a subset. The command previews the run; add `--execute`
+after reviewing the deployment inputs. Install `infra/requirements.txt` in the
+Python environment used by `python3`; the caller also needs ECR DescribeImages access.
 
-Set `FSX_SUBNET_ID` to the subnet used by the deployed FSx filesystem; the EKS
-helper forwards this pin during redeployment. Cross-AZ rollout/eval placement uses
-`EKS_ROLLOUT_SUBNET_IDS` and `EKS_EVAL_LEARNER_SUBNET_IDS`.
+The controller resolves the ECR image to a digest before deployment. Each stage
+receives an explicit success threshold, checked against the simulator’s applied
+termination setting. The head writes a terminal
+JSON result to `s3://<bucket>/rl-eval-results/<run-id>/stage-<N>.json`; the controller
+checks its run, stage, checkpoint, image and observed episode count before
+reporting the success rate and Wilson interval. Shared task files stay unchanged.
+The runtime is supplied through a ConfigMap, so this change needs no image rebuild.
 
-HyperPod evaluation accepts one stage per execution and requires a persistent
-FSx helper pod on non-HyperPod capacity. The infrastructure pass must already
-have created the namespace, PVC, and utility node group. The evaluation driver
-scales that utility group from its idle setting of zero. Run the helper after
-the training HyperPod cluster has been removed, keeping the EKS/FSx stack.
-Each execution creates and deletes its own HyperPod compute.
+The controller deploys once, restarts its Ray pods between stages, and attempts
+compute cleanup on completion, error or timeout. A separate local watchdog starts
+before deployment. `--max-runtime` bounds each stage (including the initial deploy);
+`TEARDOWN_TIMEOUT` bounds cleanup. Results remain in S3 and the printed local run
+directory. Keep the controller host running; its watchdog cannot survive host loss.
 
-Configure [`fsx-helper-pod.yaml`](infra/fsx-helper-pod.yaml) with the unified
-image and keep the compute pins exported:
+HyperPod execution requires the subnet, Kubernetes and AMI pins above and refuses
+an existing HyperPod cluster. EKS execution requires an existing idle stack, checks Kubernetes access and refuses
+active training/evaluation node groups. Run one controller per stack. Set `FSX_SUBNET_ID` to the deployed
+filesystem's subnet; cross-AZ placement uses `EKS_ROLLOUT_SUBNET_IDS` and
+`EKS_EVAL_LEARNER_SUBNET_IDS`. Compute cleanup retains the EKS control plane,
+FSx and other persistent resources.
 
-```bash
-sed "s|IMAGE_PLACEHOLDER|${IMAGE_URI}|" fsx-helper-pod.yaml \
-  | kubectl apply -n training -f -
-export EVAL_CKPT='<fsx-path-or-s3-uri-to-full_weights.pt>'
-export FSX_HELPER_POD=fsx-helper
-./eval-checkpoint.sh --backend hyperpod-eks \
-  --ckpt "$EVAL_CKPT" --stages 3 --n 64
-```
+The evaluation head receives an IAM role scoped to the bucket's
+`rl-eval-results/` prefix. The operator needs read access to that prefix plus the
+deployment and teardown permissions. A customer-managed KMS key also needs to
+permit the head role to encrypt/decrypt these objects.
 
-Add `--execute` after reviewing preflight. The helper refuses to run against an
-existing HyperPod cluster. Eval requests a g6e head in place of the training
-learner, so do not assume it can reuse a held p5 allocation.
+The producer uses conditional S3 writes. The bucket remains linked to FSx, so
+external writes to `/mnt/fsx/rl-eval-results/` can still alter those objects; keep
+that directory reserved for evaluation results.
+
+The new result path has local runtime and synthesis checks; a full GPU sweep is
+still required before treating it as validated end to end.
 
 ## Monitor and retrieve results
 

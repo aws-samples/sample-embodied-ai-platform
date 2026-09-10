@@ -63,9 +63,30 @@ echo "MODEL_PATH: ${MODEL_PATH}"
 # propagation to subprocesses spawned by training script)
 # ==============================================================
 export RLINF_EXT_MODULE=rlinf_ext
+if [ "${MODE:-train}" = "eval" ]; then
+    export RLINF_EXT_MODULE=gr00t_eval_ext
+    export MODEL_PATH
+fi
 export TORCHDYNAMO_DISABLE=1
 export RAY_DISABLE_VERSION_CHECK=1
 export EMBODIED_PATH="${FSX_MOUNT}/third_party/embodied-ai-platform"
+
+if [ "${MODE:-train}" = "eval" ] && [ -n "${EVAL_RUN_ID:-}" ]; then
+    export CONFIG_NAME="${CONFIG_NAME:-isaaclab_ppo_gr00t_assemble_trocar}"
+    eval_exit() {
+        local rc=$?
+        trap - EXIT
+        if [ "$rc" -ne 0 ]; then
+            /isaac-sim/python.sh /opt/gr00t-eval/eval_contract.py \
+                --failure "Eval head exited with status ${rc}; inspect pod logs" \
+                || echo "ERROR: terminal result delivery failed; candidate remains in /tmp/gr00t-eval-result.json" >&2
+        fi
+        # Preserve the Ray GCS and terminal result until the controller transitions
+        # stages or tears down. KubeRay must not restart a completed one-shot eval.
+        sleep infinity
+    }
+    trap eval_exit EXIT
+fi
 
 # ==============================================================
 # Section 4: Wait for FSx mount availability
@@ -307,7 +328,7 @@ elif [ "${MODE}" = "eval" ]; then
         CONFIG_NAME="${CONFIG_NAME:-isaaclab_ppo_gr00t_assemble_trocar}"
         # Provenance-in-path (see train branch): <config>_<backend>_eval/<timestamp>.
         LOG_DIR="${FSX_MOUNT}/rl-training/results/${CONFIG_NAME}_${COMPUTE_BACKEND:-eks}_eval/$(date +'%Y%m%d-%H%M%S')"
-        EVAL_SCRIPT="${RLINF_PATH}/examples/embodiment/eval_embodied_agent.py"
+        EVAL_SCRIPT="/opt/gr00t-eval/eval_driver.py"
 
         # Video sink parent must exist before Hydra evaluates env.eval.video_cfg.
         mkdir -p "${LOG_DIR}/video/eval"
@@ -468,6 +489,7 @@ elif [ "${MODE}" = "eval" ]; then
             "+cluster.component_placement.env=${RANK_RANGE}" \
             "cluster.num_nodes=${TOTAL_EXPECTED}" \
             "env.eval.total_num_envs=${EVAL_TOTAL_ENVS:-64}" \
+            "++env.eval.init_params.success_stage=${EVAL_SUCCESS_STAGE:-4}" \
             "actor.global_batch_size=${EVAL_ACTOR_GBS:-2048}" \
             "++env.eval.init_params.task_description=${TASK_DESCRIPTION:-install trocar from box}" \
             "${NOISE_LEVEL_ARG[@]}" \

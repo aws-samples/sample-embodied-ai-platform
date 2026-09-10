@@ -438,9 +438,14 @@ if [[ -n "$ROLLOUT_SUBNET_IDS" ]]; then
   CDK_CONTEXT_ARGS+=( --context "rollout_subnet_ids=${ROLLOUT_SUBNET_IDS}" )
 fi
 if [[ "$MODE" == "eval" ]]; then
+  # This placement assigns one GPU rank per node. Preserve its single-GPU profile.
+  CDK_CONTEXT_ARGS+=( --context "rollout_instance_type=ml.g6e.8xlarge" )
+  CDK_CONTEXT_ARGS+=( --context "eval_success_stage=${EVAL_SUCCESS_STAGE:-4}" )
+  [[ -n "${EVAL_RUN_ID:-}" ]] && CDK_CONTEXT_ARGS+=( --context "eval_run_id=${EVAL_RUN_ID}" )
+  [[ -n "${EVAL_ACTOR_GBS:-}" ]] && CDK_CONTEXT_ARGS+=( --context "eval_actor_gbs=${EVAL_ACTOR_GBS}" )
   # Eval: no p5 learner; head runs on a g6e eval-learner. Pass the model selector.
-  [[ -n "$MODEL_PATH" ]]       && CDK_CONTEXT_ARGS+=( --context "model_path=${MODEL_PATH}" )
-  [[ -n "$EVAL_CKPT" ]]        && CDK_CONTEXT_ARGS+=( --context "eval_ckpt=${EVAL_CKPT}" )
+  CDK_CONTEXT_ARGS+=( --context "model_path=${MODEL_PATH}" )
+  CDK_CONTEXT_ARGS+=( --context "eval_ckpt=${EVAL_CKPT}" )
   [[ -n "$EVAL_TOTAL_ENVS" ]]  && CDK_CONTEXT_ARGS+=( --context "eval_total_envs=${EVAL_TOTAL_ENVS}" )
 else
   # Train: optionally point PPO at the SFT base per the the pinned training-config

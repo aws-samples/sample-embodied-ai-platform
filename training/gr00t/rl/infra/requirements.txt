@@ -8,3 +8,6 @@ aws-cdk.lambda-layer-kubectl-v32>=2.1.0
 aws-cdk.lambda-layer-kubectl-v33>=2.2.2
 aws-cdk.lambda-layer-kubectl-v34>=2.2.2
 aws-cdk.lambda-layer-kubectl-v35>=2.2.2
+
+# Eval controller and immutable S3 result contract.
+boto3>=1.39.11

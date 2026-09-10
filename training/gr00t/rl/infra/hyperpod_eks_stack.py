@@ -91,12 +91,7 @@ from aws_cdk.lambda_layer_kubectl_v33 import KubectlV33Layer
 from aws_cdk.lambda_layer_kubectl_v34 import KubectlV34Layer
 from aws_cdk.lambda_layer_kubectl_v35 import KubectlV35Layer
 from constructs import Construct
-
-# Label that pins the FSx helper pod to non-HyperPod capacity. Must stay in sync with
-# the nodeSelector in infra/fsx-helper-pod.yaml — placement is enforced affirmatively,
-# because healthy HyperPod nodes are untainted and would otherwise accept the pod.
-FSX_HELPER_LABEL_KEY = "workload.i4h/fsx-helper"
-FSX_HELPER_LABEL_VALUE = "true"
+from eval_runtime import EvalRuntime
 
 
 # EKS control-plane version -> (CDK enum, matching kubectl Lambda-layer class).
@@ -148,9 +143,6 @@ class HyperPodEKSStack(Stack):
         kubernetes_version: str = None,
         learner_instance_type: str = "ml.p5.48xlarge",
         rollout_instance_type: str = "ml.g6e.8xlarge",
-        # Non-HyperPod capacity for the FSx helper pod (region 4b). Created at
-        # desired=0 so it is free between runs; eval-checkpoint.sh scales it.
-        utility_instance_type: str = "m5.large",
         training_plan_arn: str = None,
         create_hyperpod_cluster: bool = True,
         hyperpod_ami_id: str = None,
@@ -159,6 +151,8 @@ class HyperPodEKSStack(Stack):
         model_path: str = None,
         eval_total_envs: str = None,
         eval_actor_gbs: str = None,
+        eval_success_stage: str = None,
+        eval_run_id: str = None,
         task_description: str = None,
         eval_inject_noise: str = None,
         noise_level: str = None,
@@ -277,16 +271,8 @@ class HyperPodEKSStack(Stack):
             source_security_group_id=fsx_sg.attr_group_id,
             description="Lustre OST/MDT (self)",
         )
-        # NOTE ON EKS-CLUSTER-SG INGRESS (do not re-add it as separate rules).
-        # The UtilityNodes managed node group needs Lustre access and, having no custom
-        # launch template, carries the EKS CLUSTER security group rather than fsx_sg. That
-        # access is ALREADY granted by the two INLINE `security_group_ingress` rules on
-        # fsx_sg above, whose source is cluster.cluster_security_group_id. Adding equivalent
-        # standalone CfnSecurityGroupIngress resources duplicates them exactly, and EC2
-        # rejects duplicate rules -> phase 1 fails with InvalidPermission.Duplicate. The
-        # FsxSelfIngress* rules are the separate self-referencing pair the HyperPod nodes
-        # use (the cluster vpc_config attaches fsx_sg_id to them further down); they are
-        # additive, not a substitute, and both pairs are required.
+        # Preserve cluster-SG Lustre access for EKS nodes. The equivalent inline
+        # ingress rules already exist above; standalone duplicates are rejected.
         fsx_sg_id = fsx_sg.attr_group_id
 
         # EFA self-referencing EGRESS (a real root cause we hit). The EKS-managed
@@ -364,7 +350,7 @@ class HyperPodEKSStack(Stack):
         # ==============================================================
         # region 4. FSx for Lustre filesystem + DRA  (mirrors eks region 4)
         # ==============================================================
-        # Pin FSx, the learner, utility nodes, and the default rollout placement.
+        # Pin FSx, the learner, and the default rollout placement.
         # A rollout_subnet_ids override can place only rollout in another AZ.
         # With a training plan, the FSx/learner subnet must match the reserved AZ.
         fsx_subnet = ec2.Subnet.from_subnet_id(self, "FsxSubnet", fsx_subnet_id)
@@ -427,43 +413,6 @@ class HyperPodEKSStack(Stack):
         # 4. ATTACHING A DRA DISABLES FSx FILESYSTEM BACKUPS. S3 is the durability story
         #    for this filesystem; there are no FSx-native backups to fall back on.
         # endregion
-
-        # ==============================================================
-        # region 4b. UtilityNodes — non-HyperPod capacity for the FSx helper
-        # ==============================================================
-        # WHY THIS EXISTS. eval-checkpoint.sh --backend hyperpod-eks needs a pod with
-        # the FSx PVC mounted that SURVIVES the HyperPod cluster the eval creates and
-        # then deletes (it patches a config before the cluster exists and reads the
-        # metric after). HyperPod instance groups are the only other compute here, and
-        # they are exactly the wrong place: they die with the cluster. So the stack owns
-        # a tiny non-HyperPod node group for that helper and nothing else.
-        #
-        # An earlier iteration tried to solve this by omission — no health-taint
-        # toleration, no node-role selector — on the theory that would keep the helper
-        # off HyperPod nodes. It does not: the sagemaker health taint marks UNHEALTHY
-        # nodes, so a healthy HyperPod node is untainted and accepts the pod. Placement
-        # must be affirmative, hence the label below and the matching nodeSelector in
-        # fsx-helper-pod.yaml.
-        #
-        # NOT Fargate: EKS Fargate cannot mount FSx for Lustre (the CSI driver is
-        # unsupported there; statically-provisioned EFS is its only persistent
-        # filesystem) and it force-deletes long-lived pods during OS patching.
-        #
-        # COST. Created at min=0/desired=0/max=1, so it costs NOTHING between runs.
-        # eval-checkpoint.sh scales it to 1 before helper preflight and back to 0 in its
-        # EXIT trap, after the HyperPod cluster is confirmed gone. Left at desired=1 an
-        # m5.large is roughly $0.10/hr. Pinned to the FSx subnet so the mount is in-AZ.
-        utility_nodes = cluster.add_nodegroup_capacity(
-            "UtilityNodes",
-            instance_types=[ec2.InstanceType(utility_instance_type)],
-            min_size=0,
-            max_size=1,
-            desired_size=0,
-            subnets=ec2.SubnetSelection(subnets=[fsx_subnet]),
-            labels={FSX_HELPER_LABEL_KEY: FSX_HELPER_LABEL_VALUE},
-            capacity_type=eks.CapacityType.ON_DEMAND,
-        )
-        utility_nodes.node.add_dependency(lustre_fs)
 
         # ==============================================================
         # region 5. HyperPod instance-group compute  (REPLACES eks region 5)
@@ -1057,9 +1006,13 @@ class HyperPodEKSStack(Stack):
         }
         head_pod_shape = eval_head_pod if is_eval else train_head_pod
 
+        eval_runtime = EvalRuntime(
+            self, cluster, training_ns, enabled=is_eval, stage=eval_success_stage,
+            run_id=eval_run_id, bucket=s3_data_bucket, image=image_uri, backend="hyperpod-eks",
+        )
         raycluster = cluster.add_manifest(
             "RayClusterTraining",
-            {
+            eval_runtime.configure({
                 "apiVersion": "ray.io/v1",
                 "kind": "RayCluster",
                 "metadata": {
@@ -1316,8 +1269,13 @@ class HyperPodEKSStack(Stack):
                         }
                     ],
                 },
-            },
+            }),
         )
+        for resource in eval_runtime.dependencies:
+            raycluster.node.add_dependency(resource)
+            for rule in self._sg_egress_rules:
+                resource.node.add_dependency(rule)
+
         # Same teardown-ordering guard as the other kubectl resources above.
         for _egress in self._sg_egress_rules:
             raycluster.node.add_dependency(_egress)
@@ -1347,15 +1305,6 @@ class HyperPodEKSStack(Stack):
             "ClusterEndpoint",
             value=cluster.cluster_endpoint,
             description="EKS cluster API endpoint",
-        )
-        CfnOutput(
-            self,
-            "UtilityNodegroupName",
-            value=utility_nodes.nodegroup_name,
-            description=(
-                "Managed nodegroup that hosts the FSx helper pod (desired=0 by default). "
-                "Pass to eval-checkpoint.sh as UTILITY_NODEGROUP to skip discovery."
-            ),
         )
         if hyperpod_cluster is not None:
             CfnOutput(

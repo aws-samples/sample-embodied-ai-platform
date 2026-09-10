@@ -66,6 +66,8 @@ Context parameters:
   "eval_ckpt"           - Full path to actor checkpoint (.pt) for mode=eval; ignored for mode=train
   "model_path"          - Full FSx-visible path (mount root /mnt/fsx) to the model dir. When omitted, the entrypoint's default (RL model) is used. Enables SFT/RL model swap without editing the entrypoint.
   "eval_total_envs"     - Optional integer. When set, appends EVAL_TOTAL_ENVS=<val> to the eval head-pod env, which entrypoint-eks.sh reads to override env.eval.total_num_envs. Omit to fall through to the yaml default (64). MUST be divisible by num_nodes = 1 + num_rollout_workers (eval places one env process per node).
+  "eval_success_stage" - Evaluation success threshold (1..4, default 4); applied in each environment process.
+  "eval_run_id"        - Optional unique evaluation ID; enables terminal S3 results under rl-eval-results/<id>/.
   "eval_actor_gbs"      - Optional integer. When set, appends EVAL_ACTOR_GBS=<val> to the eval head-pod env, which entrypoint-eks.sh reads to override actor.global_batch_size. Omit to fall through to the yaml default (2048). Lets you satisfy the RLinf validator (gbs % (mbs * world_size) == 0) at unusual node counts — e.g. EVAL_ACTOR_GBS=1280 with mbs=128 unlocks world_size=10 for a 10-node topology. Safe in eval mode because actor.global_batch_size is consumed only by the FSDP trainer, which eval_embodied_agent.py never spawns.
   "task_description"    - Optional string. When set, appends TASK_DESCRIPTION=<val> to the eval head-pod env, which entrypoint-eks.sh reads to override env.eval.init_params.task_description. Omit to fall through to the yaml default ("install trocar from box"). Useful when comparing against a baseline that used a different prompt (e.g. "assemble trocar from tray"). Additive-only; unset preserves the shipped byte-identical behavior.
   "eval_inject_noise"   - Optional string. When set to "true", appends EVAL_INJECT_NOISE=true to the eval head-pod env. On the FSx-side, the patched RLinf gr00t_action_model.py reads this env var and, when true, uses the train-mode noise formula (flow_sde + noise_level yaml default) at eval time instead of the deterministic x_t_std=0 branch. Diagnostic knob for probing whether eval-time sampling temperature affects results. Requires the corresponding FSx-side patch to have any effect. Additive-only; when unset the patched Python code preserves original eval-mode behavior byte-identically.
@@ -283,6 +285,8 @@ elif compute_backend == "eks":
         max_epochs=app.node.try_get_context("max_epochs"),
         eval_total_envs=app.node.try_get_context("eval_total_envs"),
         eval_actor_gbs=app.node.try_get_context("eval_actor_gbs"),
+        eval_success_stage=app.node.try_get_context("eval_success_stage"),
+        eval_run_id=app.node.try_get_context("eval_run_id"),
         task_description=app.node.try_get_context("task_description"),
         eval_inject_noise=app.node.try_get_context("eval_inject_noise"),
         noise_level=app.node.try_get_context("noise_level"),
@@ -314,7 +318,7 @@ elif compute_backend == "hyperpod-eks":
         fsx_capacity_gib=int(
             app.node.try_get_context("fsx_capacity_gib") or 1200
         ),
-        # Pins FSx + both instance groups + UtilityNodes to one subnet/AZ. REQUIRED when
+        # Pins FSx + both instance groups to one subnet/AZ. REQUIRED when
         # training_plan_arn is set: a Flexible Training Plan reserves capacity in a single
         # AZ, and an instance group in the wrong AZ never fills (InService at 0/1, no error).
         fsx_subnet_id=app.node.try_get_context("fsx_subnet_id"),
@@ -330,9 +334,6 @@ elif compute_backend == "hyperpod-eks":
         ),
         # Non-HyperPod capacity for the FSx helper pod (stack region 4b). Created at
         # desired=0, so it is free until eval-checkpoint.sh scales it up for an eval.
-        utility_instance_type=(
-            app.node.try_get_context("utility_instance_type") or "m5.large"
-        ),
         # HyperPod capacity seam: a Flexible Training Plan for the p5 learner, created
         # out-of-band via `aws sagemaker create-training-plan`. May be None for synth —
         # the learner then falls back to on-demand at deploy (which needs the p5
@@ -356,6 +357,8 @@ elif compute_backend == "hyperpod-eks":
         model_path=app.node.try_get_context("model_path"),
         eval_total_envs=app.node.try_get_context("eval_total_envs"),
         eval_actor_gbs=app.node.try_get_context("eval_actor_gbs"),
+        eval_success_stage=app.node.try_get_context("eval_success_stage"),
+        eval_run_id=app.node.try_get_context("eval_run_id"),
         task_description=app.node.try_get_context("task_description"),
         eval_inject_noise=app.node.try_get_context("eval_inject_noise"),
         noise_level=app.node.try_get_context("noise_level"),

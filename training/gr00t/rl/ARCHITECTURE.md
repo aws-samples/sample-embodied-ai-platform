@@ -108,15 +108,13 @@ flowchart TB
     end
     Head -. "scheduled on" .-> Learner
     Workers -. "scheduled on" .-> Rollout
-    EKS --> Utility["EKS utility node group<br/>desired=0 between evals"]
-    Utility --> Helper["Persistent FSx helper pod"]
     FSx[("FSx /mnt/fsx<br/>linked to S3")]
-    FSx --> Head & Workers & Helper
+    FSx --> Head & Workers
     classDef control fill:#fce4ec,stroke:#880e4f
     classDef compute fill:#f3e5f5,stroke:#4a148c
     classDef storage fill:#e8f5e9,stroke:#1b5e20
     class EKS control
-    class Learner,Rollout,Head,Workers,Utility,Helper compute
+    class Learner,Rollout,Head,Workers compute
     class FSx storage
 ```
 
@@ -143,7 +141,7 @@ Three explicit inputs are required, including for the first infrastructure pass:
 
 | Context | Purpose |
 |---|---|
-| `fsx_subnet_id` | Pins FSx, learner, utility nodes, and default rollout placement; use the plan's AZ for a reserved learner |
+| `fsx_subnet_id` | Pins FSx, learner, and default rollout placement; use the plan's AZ for a reserved learner |
 | `kubernetes_version` | Selects the control plane and matching kubectl layer; this stack supports `1.31`–`1.35` |
 | `hyperpod_ami_id` | Pins a regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
@@ -275,20 +273,46 @@ not divide 64 episodes.
 
 ### Per-stage evaluation
 
-`success_stage` currently lives in the task's Python configuration on FSx.
-`patch-success-stage.sh` changes it between evaluations. A stage result measures
-that stage's success condition; it is not interchangeable with an aggregate
-training rollout score.
+`eval_success_stage` (1–4, default 4) becomes a Hydra input to each environment
+process. The evaluation extension sets the threshold on a fresh IsaacLab config
+before `gym.make`; it does not edit the Python task file on FSx. Each simulator
+step reports the termination manager’s applied stage; the worker checks it before
+recording metrics. Missing or incorrect stage evidence fails evaluation.
 
-For EKS, `eval-checkpoint.sh` deploys once and reforms the Ray head and workers
-between stages. It reads a fresh TensorBoard result for each stage and attempts
-cleanup on completion, error, or timeout. Set `FSX_SUBNET_ID` to preserve the
-deployed filesystem's subnet during the helper's EKS redeployment.
+`eval-checkpoint.sh` generates a unique `eval_run_id`, deploys once, and advances
+stages by updating the owned RayCluster's head environment and restarting its
+pods. Both backends use this flow. The head stays alive after completion so
+KubeRay does not repeatedly run a finished evaluation.
 
-For HyperPod, the helper supports one stage per execution and requires an FSx
-helper pod on the separate EKS utility node group. That pod must outlive the
-HyperPod compute it helps evaluate. Dry-run and execution require the same
-subnet, Kubernetes, and AMI pins. Execution refuses an existing HyperPod cluster.
+The first-party driver calls `EmbodiedEvalRunner.evaluate()` and preserves native
+metric logging. It publishes a versioned JSON document directly to S3, containing
+the request identity, terminal status, metrics and completion time. Conditional
+writes (`IfNoneMatch=*`) preserve the producer’s first terminal result. Because
+the results bucket is DRA-linked, other writers with FSx access can still alter
+these objects; this is not write-once storage enforced against all principals. The controller polls
+the exact run/stage key and rejects mismatched requests, missing metrics and
+trajectory counts different from the requested N. Access errors fail the run.
+
+Simulator queue reads detect child exit and time out after 900 seconds without a
+response. Transient S3 transport/service errors are retried within the run deadline;
+authentication and permission errors remain fatal. A failed delivery retains the
+computed terminal candidate for the shell fallback instead of replacing it with
+a failure result.
+
+An evaluation-only ConfigMap distributes the driver and extension to head and
+workers. A head-only service account grants S3 Get/Put on `rl-eval-results/*`
+and prefix-scoped listing; workers receive no result-writer role. The operator
+must configure key permissions separately for buckets using customer-managed KMS.
+
+A local watchdog is armed before deployment. Cleanup waits for CloudFormation
+to settle, then deletes owned HyperPod compute or scales EKS eval/rollout groups
+to zero and checks their instances. Failure to confirm release returns an error;
+EKS/FSx remain. HyperPod refuses existing compute, and EKS refuses active training
+or evaluation groups before acquiring lifecycle ownership. Keep the controller
+host available for the sweep and teardown.
+
+These changes have offline checks and source/API verification. Simulator startup,
+worker propagation and a full GPU stage sweep still need live validation.
 
 Switching HyperPod from train to eval changes the head group from the training
 learner to a rollout-class instance. This requests a different capacity layout;
@@ -310,7 +334,8 @@ sequenceDiagram
     participant F as FSx
     participant S as S3
     participant E as Engineer
-    participant V as Evaluation helper
+    participant V as Evaluation controller
+    participant H as Evaluation head
     T->>F: TensorBoard training metrics
     opt val_check_interval enabled
         T->>F: Aggregate eval metrics
@@ -319,7 +344,10 @@ sequenceDiagram
     E->>S: Sync TensorBoard files
     E->>E: Inspect curves locally
     E->>V: Evaluate a saved checkpoint
-    V->>V: Read per-stage results and Wilson intervals
+    V->>H: Explicit stage and run ID
+    H->>S: Conditional write of terminal result JSON
+    V->>S: Read and validate exact run/stage key
+    V->>V: Compute Wilson intervals
     V-->>E: Comparison against configured reference
 ```
 
@@ -343,9 +371,9 @@ PASS/CONTINUE comparison is not a guarantee of convergence.
 - Staging applies the included `_broadcast` exception patch to pinned RLinf.
   It improves failure visibility; recovery still needs monitoring and restart
   from a usable checkpoint.
-- An eval head can finish and restart under KubeRay. The sweep helper handles
-  stage transitions; direct eval deployments need explicit cleanup after the
-  desired result.
+- Result-enabled eval heads remain alive after their terminal result. The controller
+  handles stage transitions and compute cleanup; direct deployments need an
+  operator-managed deadline and cleanup.
 - Capacity Block rotation requires updating the reservation configuration.
   HyperPod node recovery restores capacity, while application-state recovery
   remains a checkpoint concern.

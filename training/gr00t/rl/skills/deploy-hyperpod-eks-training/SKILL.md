@@ -61,7 +61,7 @@ into the doc):
 | `<S3_DATA_BUCKET>` | S3 bucket in `<region>` with staged training data (DRA-linked to FSx) | you create/stage it |
 | `<repo>:<tag>` | ECR repo + image tag for the unified image | your ECR repo |
 | `<IMAGE_URI>` | Full ECR URI: `<AWS_ACCOUNT_ID>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>` | composed from the above |
-| `<FSX_SUBNET_ID>` | Required private subnet for FSx, learner, utility nodes and default rollout placement | Select in your VPC; match the plan's reserved AZ when using a training plan |
+| `<FSX_SUBNET_ID>` | Required private subnet for FSx, learner and default rollout placement | Select in your VPC; match the plan's reserved AZ when using a training plan |
 | `<KUBERNETES_VERSION>` | Required EKS minor and matching kubectl layer | Choose `1.31`, `1.32`, `1.33`, `1.34`, or `1.35`; preserve the deployed minor on existing stacks |
 | `<HYPERPOD_AMI_ID>` | Required regional HyperPod AMI compatible with that minor and the Isaac Sim image | Use the AMI-selection procedure below; the Isaac Sim 5.1 validation used driver 580 |
 | `<TRAINING_PLAN_ARN>` | (optional) SageMaker Flexible Training Plan ARN for the p5 learner | `aws sagemaker create-training-plan` (out-of-band); omit ⇒ on-demand learner |
@@ -144,13 +144,13 @@ The artifact wrapper's automatic `--deploy` and trailing CDK arguments are
 EKS-only. For HyperPod it prepares the image/data and prints the handoff to
 `deploy-hyperpod-eks.sh`.
 
-> **HyperPod eval also needs a persistent FSx helper pod.** `eval-checkpoint.sh
-> --backend hyperpod-eks` requires `FSX_HELPER_POD`: on this backend the success_stage
-> patch runs *before* any cluster exists, so there is no RayCluster worker to
-> auto-discover, and the helper must survive the cluster the eval creates and deletes.
-> A ready-to-apply manifest ships at `infra/fsx-helper-pod.yaml` — read its header for
-> the prerequisites (it needs the phase-1 stack up, the unified image, and non-HyperPod
-> capacity to schedule on).
+Evaluation uses explicit stage inputs and terminal S3 JSON results. Run
+`eval-checkpoint.sh --backend hyperpod-eks --ckpt <path> --stages "1 2 3 4"`
+for a dry-run. The controller owns its newly created HyperPod compute, refuses an
+existing cluster, and arms a local teardown watchdog before deployment. Keep the
+same compute pins exported. The head's result-writer role is scoped to
+`rl-eval-results/*`; configure KMS key permissions separately when applicable.
+Full GPU validation of this result path remains pending.
 
 > **Eval mode uses a different worker count.** In eval the head is a g6e eval-learner
 > that RUNS environments, so the Ray node count is `1 + NUM_ROLLOUT_WORKERS` and

@@ -36,6 +36,7 @@ from aws_cdk import (
 )
 from aws_cdk.lambda_layer_kubectl_v31 import KubectlV31Layer
 from constructs import Construct
+from eval_runtime import EvalRuntime
 
 
 class EKSKubeRayStack(Stack):
@@ -68,6 +69,8 @@ class EKSKubeRayStack(Stack):
         max_epochs: str = None,
         eval_total_envs: str = None,
         eval_actor_gbs: str = None,
+        eval_success_stage: str = None,
+        eval_run_id: str = None,
         task_description: str = None,
         eval_inject_noise: str = None,
         noise_level: str = None,
@@ -670,9 +673,13 @@ class EKSKubeRayStack(Stack):
         }
         head_pod_shape = eval_head_pod if is_eval else train_head_pod
 
+        eval_runtime = EvalRuntime(
+            self, cluster, training_ns, enabled=is_eval, stage=eval_success_stage,
+            run_id=eval_run_id, bucket=s3_data_bucket, image=image_uri, backend="eks",
+        )
         raycluster = cluster.add_manifest(
             "RayClusterTraining",
-            {
+            eval_runtime.configure({
                 "apiVersion": "ray.io/v1",
                 "kind": "RayCluster",
                 "metadata": {
@@ -910,8 +917,11 @@ class EKSKubeRayStack(Stack):
                         }
                     ],
                 },
-            },
+            }),
         )
+        for resource in eval_runtime.dependencies:
+            raycluster.node.add_dependency(resource)
+
         # endregion
 
         # ==============================================================

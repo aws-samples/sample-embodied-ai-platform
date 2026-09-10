@@ -1,0 +1,69 @@
+"""Eval-only pod configuration and S3 permissions for both EKS backends."""
+from pathlib import Path
+import re
+from aws_cdk import Stack, aws_iam as iam
+
+
+class EvalRuntime:
+    def __init__(self, scope, cluster, namespace, *, enabled, stage, run_id, bucket, image, backend):
+        self.dependencies = []
+        self.enabled = enabled
+        self.stage = str(stage or "4")
+        self.run_id = run_id or ""
+        if self.stage not in ("1", "2", "3", "4"):
+            raise ValueError("eval_success_stage must be 1, 2, 3 or 4")
+        if self.run_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", self.run_id):
+            raise ValueError("eval_run_id must contain 1–80 letters, digits, underscores or hyphens")
+        if not enabled:
+            if self.run_id:
+                raise ValueError("eval_run_id requires mode=eval")
+            return
+        self.env = {"HYDRA_FULL_ERROR": "1", "COMPUTE_BACKEND": backend, "EVAL_SUCCESS_STAGE": self.stage, "EVAL_RUN_ID": self.run_id,
+                    "EVAL_RESULTS_BUCKET": bucket, "EVAL_IMAGE_URI": image,
+                    "EVAL_BUCKET_OWNER": Stack.of(scope).account,
+                    "AWS_REGION": Stack.of(scope).region, "AWS_DEFAULT_REGION": Stack.of(scope).region}
+        runtime_dir = Path(__file__).resolve().parents[1] / "docker" / "eval_runtime"
+        cm = cluster.add_manifest("EvalRuntimeConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "gr00t-eval-runtime", "namespace": "training"},
+            "data": {file.name: file.read_text() for file in sorted(runtime_dir.glob("*.py"))},
+        })
+        cm.node.add_dependency(namespace)
+        self.dependencies.append(cm)
+        self.service_account = None
+        if self.run_id:
+            sa = cluster.add_service_account("EvalResultWriter", name="gr00t-eval-result-writer", namespace="training")
+            sa.node.add_dependency(namespace)
+            arn = f"arn:{Stack.of(scope).partition}:s3:::{bucket}"
+            sa.add_to_principal_policy(iam.PolicyStatement(
+                actions=["s3:GetObject", "s3:PutObject"], resources=[arn + "/rl-eval-results/*"]))
+            sa.add_to_principal_policy(iam.PolicyStatement(
+                actions=["s3:ListBucket"], resources=[arn],
+                conditions={"StringLike": {"s3:prefix": ["rl-eval-results/*"]}}))
+            self.service_account = sa.service_account_name
+            self.dependencies.append(sa)
+
+    def configure(self, manifest):
+        if not self.enabled:
+            return manifest
+        spec = manifest["spec"]
+        head = spec["headGroupSpec"]["template"]["spec"]
+        workers = [group["template"]["spec"] for group in spec["workerGroupSpecs"]]
+        if self.service_account:
+            head["serviceAccountName"] = self.service_account
+        for pod in [head, *workers]:
+            pod["volumes"].append({"name": "eval-runtime", "configMap": {"name": "gr00t-eval-runtime"}})
+            container = pod["containers"][0]
+            container["volumeMounts"].append({"name": "eval-runtime", "mountPath": "/opt/gr00t-eval", "readOnly": True})
+            env = container["env"]
+            if not {"RLINF_EXT_MODULE", "PYTHONPATH"}.issubset({item["name"] for item in env}):
+                raise ValueError("eval pods require RLINF_EXT_MODULE and PYTHONPATH")
+            for item in env:
+                if item["name"] == "RLINF_EXT_MODULE":
+                    item["value"] = "gr00t_eval_ext"
+                elif item["name"] == "PYTHONPATH":
+                    item["value"] = "/opt/gr00t-eval:" + item["value"]
+            if pod is head:
+                env[:] = [item for item in env if item["name"] not in self.env]
+                env.extend({"name": key, "value": value} for key, value in self.env.items())
+        return manifest
