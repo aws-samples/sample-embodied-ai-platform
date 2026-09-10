@@ -191,17 +191,20 @@ The following pins are required for synthesis, dry-run, and execution:
 | Environment variable | CDK context | Selection |
 |---|---|---|
 | `FSX_SUBNET_ID` | `fsx_subnet_id` | Private FSx/learner subnet; match the plan's reserved AZ when using a training plan |
-| `KUBERNETES_VERSION` | `kubernetes_version` | Supported minor: `1.31`–`1.35`; preserve the deployed version on updates |
+| `KUBERNETES_VERSION` | `kubernetes_version` | Use `1.35` for new clusters (minimum `1.34`); preserve the deployed minor on routine updates |
 | `HYPERPOD_AMI_ID` | `hyperpod_ami_id` | Regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
-The documented Isaac Sim 5.1 configuration used an AL2023 AMI with driver 580.
-The AMI guard checks that a pin is supplied; verify the driver and kubelet
-compatibility using the [HyperPod runbook](skills/deploy-hyperpod-eks-training/SKILL.md).
+The checkpoint sweep ran on EKS `1.35`, kubelet `1.35.2` and L40S driver
+`580.167.08` with an AL2023 HyperPod AMI. The AMI guard checks that a pin is supplied;
+verify its actual driver and kubelet using the
+[HyperPod runbook](skills/deploy-hyperpod-eks-training/SKILL.md).
+Upgrade existing clusters one minor at a time, aligning node images and add-ons
+at each step.
 
 ```bash
 export VPC_ID='<vpc-id>'
 export FSX_SUBNET_ID='<private-subnet-id>'
-export KUBERNETES_VERSION='<supported-minor>'
+export KUBERNETES_VERSION='1.35'  # New clusters; plan existing-cluster upgrades separately.
 export HYPERPOD_AMI_ID='<compatible-regional-ami-id>'
 export MODE=train NUM_ROLLOUT_WORKERS=8 ENVS_PER_WORKER=8
 # For a reserved learner:
@@ -369,10 +372,11 @@ The producer uses conditional S3 writes. The bucket remains linked to FSx, so
 external writes to `/mnt/fsx/rl-eval-results/` can still alter those objects; keep
 that directory reserved for evaluation results.
 
-Live validation covers a two-node HyperPod SFT-model sweep through stages 1–4 at
-N=8, including simulator execution, pod IAM authentication and S3 result checks.
-It used a controlled continuation after a controller fix. A fresh unattended run
-of the final controller and other evaluation profiles remain unverified.
+From a prepared EKS/FSx foundation, a two-node HyperPod checkpoint sweep completed
+stages 1–4 at N=8 and released compute automatically. Checks covered simulator
+execution, checkpoint configuration, pod IAM authentication and S3 results.
+A separate SIGTERM test verified cleanup after partial node allocation. These
+operational checks do not establish convergence or qualify other backend profiles.
 
 ## Monitor and retrieve results
 

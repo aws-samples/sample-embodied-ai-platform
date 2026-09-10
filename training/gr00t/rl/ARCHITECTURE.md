@@ -142,13 +142,16 @@ Three explicit inputs are required, including for the first infrastructure pass:
 | Context | Purpose |
 |---|---|
 | `fsx_subnet_id` | Pins FSx, learner, and default rollout placement; use the plan's AZ for a reserved learner |
-| `kubernetes_version` | Selects the control plane and matching kubectl layer; this stack supports `1.31`–`1.35` |
+| `kubernetes_version` | Selects the control plane and matching kubectl layer; use `1.35` for new clusters (minimum `1.34`) |
 | `hyperpod_ami_id` | Pins a regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
-The documented Isaac Sim 5.1 configuration used driver 580. Supplying an AMI ID
-does not verify its contents. Existing groups without an explicit `ImageId` need
-a separate migration assessment before adding a pin. Kubernetes and add-on
-upgrades also require their own plan.
+The checkpoint sweep ran on EKS `1.35` with kubelet `1.35.2` and L40S driver
+`580.167.08`. Supplying an AMI ID does not verify its contents.
+Existing groups without an explicit `ImageId` need a separate migration
+assessment before adding a pin. Kubernetes and add-on
+upgrades also require their own plan: advance one minor at a time and align
+node images, kubectl and add-ons at each step. The stack retains older minor
+versions for these staged upgrades.
 
 The HyperPod AMI supplies the driver, and the dependencies chart supplies its
 device plugins. The ordinary EKS GPU plugin must not be installed over the same
@@ -322,10 +325,15 @@ EKS/FSx remain. HyperPod refuses existing compute, and EKS refuses active traini
 or evaluation groups before acquiring lifecycle ownership. Keep the controller
 host available for the sweep and teardown.
 
-A two-node HyperPod SFT-model sweep completed stages 1–4 at N=8, validating
-simulator startup, stage propagation, pod IAM authentication and S3 results.
-The run used a controlled continuation after a host-controller fix. Fresh
-unattended execution of the final controller and other profiles remain unverified.
+A two-node HyperPod checkpoint sweep completed stages 1–4 at N=8 from a prepared
+EKS/FSx foundation. It verified simulator execution, stage propagation, pod IAM,
+S3 results and controller-driven compute release. A separate SIGTERM test
+verified release after partial node allocation. This scope does not establish
+convergence or qualify other backend profiles.
+
+Controller and watchdog serialize cleanup through a shared lock. A deadline
+message while the controller already owns that lock does not by itself indicate
+a cleanup failure; verify the released state and service APIs.
 
 Switching HyperPod from train to eval changes the head group from the training
 learner to a rollout-class instance. This requests a different capacity layout;

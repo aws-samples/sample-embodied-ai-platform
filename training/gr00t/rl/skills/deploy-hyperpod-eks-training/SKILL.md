@@ -7,9 +7,8 @@ description: Deploy and run GR00T N1.5 PPO RL post-training on SageMaker HyperPo
 
 Deploy and run PPO training for GR00T N1.5 on **SageMaker HyperPod with an EKS
 backend** (`compute_backend=hyperpod-eks`) using heterogeneous instance groups
-(p5.48xlarge learner + g6e.8xlarge rollout), backed by FSx for Lustre. This is
-the THIRD, additive compute backend alongside `batch-mnp`, `sagemaker`, and
-`eks`. The plain `eks` path is byte-for-byte untouched.
+(p5.48xlarge learner + g6e.8xlarge rollout), backed by FSx for Lustre. The
+`batch-mnp`, `sagemaker`, and plain `eks` backends are documented separately.
 
 > **STATUS — VALIDATED END TO END.** PPO training ran from an SFT base on a
 > `ml.p5.48xlarge` learner + a cross-AZ `ml.g6e.8xlarge` rollout fleet, wrote periodic
@@ -37,9 +36,9 @@ the THIRD, additive compute backend alongside `batch-mnp`, `sagemaker`, and
 >    0/1 — **and you have already given up the p5.** Probe capacity first (see
 >    `capacity-probe.sh`) and do not assume eval can reuse the fleet you are already
 >    holding.
-> 3. **An unattended eval burns GPUs forever.** RLinf's `only_eval` head runs once then
->    EXITS; KubeRay restarts it, so it re-runs the eval in a loop indefinitely. Capture
->    your metric, then **delete the RayCluster.**
+> 3. **Bound evaluation lifetime explicitly.** Use `eval-checkpoint.sh` for a bounded
+>    sweep and compute cleanup. A direct persistent RayCluster deployment can restart
+>    an exited evaluation head and repeat evaluation until explicitly stopped.
 > 4. **`--dry-run` cannot detect capacity.** `RunInstances`/`CreateFleet` `DryRun`
 >    validates permissions and parameters ONLY and never attempts a launch, so it can
 >    never surface `InsufficientInstanceCapacity`. Use `capacity-probe.sh`
@@ -62,7 +61,7 @@ into the doc):
 | `<repo>:<tag>` | ECR repo + image tag for the unified image | your ECR repo |
 | `<IMAGE_URI>` | Full ECR URI: `<AWS_ACCOUNT_ID>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>` | composed from the above |
 | `<FSX_SUBNET_ID>` | Required private subnet for FSx, learner and default rollout placement | Select in your VPC; match the plan's reserved AZ when using a training plan |
-| `<KUBERNETES_VERSION>` | Required EKS minor and matching kubectl layer | Choose `1.31`, `1.32`, `1.33`, `1.34`, or `1.35`; preserve the deployed minor on existing stacks |
+| `<KUBERNETES_VERSION>` | Required EKS minor and matching kubectl layer | Use `1.35` for new clusters (minimum `1.34`); preserve the deployed minor on routine updates and plan upgrades one minor at a time |
 | `<HYPERPOD_AMI_ID>` | Required regional HyperPod AMI compatible with that minor and the Isaac Sim image | Use the AMI-selection procedure below; the Isaac Sim 5.1 validation used driver 580 |
 | `<TRAINING_PLAN_ARN>` | (optional) SageMaker Flexible Training Plan ARN for the p5 learner | `aws sagemaker create-training-plan` (out-of-band); omit ⇒ on-demand learner |
 | `<FSX_ID>` | FSx for Lustre filesystem id (only for post-deploy inspection) | stack output `FsxFileSystemId` |
@@ -157,10 +156,11 @@ pods are Ready. `InService` alone does not release evaluation. Partial capacity
 is billable while waiting. Use `--capacity-wait` for the readiness window and
 `--max-total-runtime` for the overall deployment/wait/sweep deadline (default
 three hours); compute cleanup is separately bounded and retains EKS/FSx.
-A two-node HyperPod SFT sweep has completed stages 1–4 at N=8 with validated stage
-markers and S3 results. It used a controlled continuation after a host-controller
-fix; fresh unattended execution of the final controller and other profiles remain
-unverified.
+A two-node checkpoint sweep completed stages 1–4 at N=8 from a prepared EKS/FSx
+foundation on EKS `1.35`, kubelet `1.35.2` and L40S driver `580.167.08`. The controller
+verified stage markers and S3 results, then released compute. A separate SIGTERM
+test verified release after partial allocation. Convergence and other profiles
+are outside this qualification.
 
 > **Eval mode uses a different worker count.** In eval the head is a g6e eval-learner
 > that RUNS environments, so the Ray node count is `1 + NUM_ROLLOUT_WORKERS` and
@@ -481,22 +481,21 @@ then hit (nodes joined but stayed Unschedulable) — none is an attach failure:
    `/isaac-sim/kit/logs/Kit/Isaac-Sim/5.1/*.log` (grep `gpu.foundation.plugin` for the recommended-
    driver line + look for the native crash right after `rtx.scenedb.plugin` init).
 
-16. **FIX for #15 — pin an Isaac-Sim-compatible AL2023 HyperPod AMI (driver ≤580) via `image_id`.**
+16. **Pin and verify a compatible AL2023 HyperPod AMI via `image_id`.**
    The stack exposes a `hyperpod_ami_id` context (→ `ImageId` on both instance groups; deploy script:
-   `HYPERPOD_AMI_ID=…`). The known-good driver ceiling is **580** (the EKS-optimized `AL2023_NVIDIA`
-   path runs 580.159.03 and renders fine; 595 crashes). HyperPod publishes **versioned public base
-   AMIs** — an older AL2023 build predating the 595 bump ships driver **580.159.04** and is
-   Isaac-Sim-compatible while staying on AL2023 (closest match to the working eks path). **This is
-   repeatable for future users** — the procedure is generic, only the specific AMI id is ephemeral:
+   `HYPERPOD_AMI_ID=…`). Working configurations have used **580.159.04** and **580.167.08**;
+   the recorded 595 configurations crashed. These observations do not establish a universal
+   driver ceiling. Select a versioned HyperPod base AMI for the intended Kubernetes
+   minor and verify it with the unified container:
 
-   1. **Find a compatible base AMI.** List HyperPod EKS AMIs for your K8s version across regions:
-      `aws ec2 describe-images --region <R> --filters "Name=name,Values=*HyperPod*EKS*<k8s>*x86_64*Amazon Linux 2023*" --query "reverse(sort_by(Images,&CreationDate))[].[CreationDate,ImageId,Name]"`.
-      Older AL2023 datestamps are deregistered from some regions over time but often survive in others.
-      Confirm the driver is ≤580 by launching a cheap throwaway instance from it and reading
-      `modinfo nvidia`/`dkms status`/`rpm -qa | grep nvidia` (serial console via
-      `get-console-output --latest`), then terminate it. (The AL2 `2025080407` stock build is driver
-      **550** and is the AWS-*documented* one, if AL2 is acceptable instead of AL2023.)
-   2. **Get it into your region.** Direct cross-region `copy-image` of a HyperPod public AMI FAILS
+   1. **Find a compatible base AMI in your target region.**
+      `aws ec2 describe-images --region <region> --owners amazon --include-deprecated --filters "Name=name,Values=*HyperPod*EKS*<k8s>*x86_64*Amazon Linux 2023*" --query "reverse(sort_by(Images,&CreationDate))[].[CreationDate,ImageId,Name,DeprecationTime]"`.
+      Ordinary listings hide deprecated images that may still be available. Review that status
+      and the image's components before selection. Verify the actual kubelet and `nvidia-smi`
+      driver on a GPU node, then test the unified container. Release dates and names are not
+      sufficient to identify the exact driver patch.
+   2. **Copy only if needed.** A regional public AMI can be used directly. Direct cross-region
+      `copy-image` of a HyperPod public AMI can fail
       ("do not have permission to access the storage of this ami" — snapshots aren't copy-permitted).
       Workaround = HyperPod's supported "custom AMI from a base" flow: `run-instances` from the base
       AMI (any cheap type) → `create-image` (you now own the snapshots) → `copy-image` your owned AMI
@@ -505,18 +504,16 @@ then hit (nodes joined but stayed Unschedulable) — none is an attach failure:
       env for the deploy script). Both instance groups launch on that AMI → driver 580 → Isaac Sim
       renders.
 
-   **Caveat (durability):** specific AMI datestamps/ids get deprecated by AWS for CVEs, so a future
-   user must re-run step 1 to find a *currently-available* ≤580 AL2023 build — do not hardcode an id.
-   The durable facts are: driver ≤580 works / 595 crashes, and the launch→create-image→copy copy-perm
-   workaround. Longer term this goes away if Isaac Sim gains driver-595 support or HyperPod exposes a
+   **Image lifecycle:** AWS can deprecate or deregister older images. Re-run step 1
+   to find an available compatible AL2023 build; do not hardcode a historical ID.
+   Recheck the complete driver, kubelet and container combination; do not infer compatibility
+   from a branch number alone. The launch→create-image→copy flow addresses snapshot-copy permissions.
+   Longer term this changes if Isaac Sim gains driver-595 support or HyperPod exposes a
    driver/AMI choice on newer GPU families.
 
-   **Durable fallback (when no ≤580 AL2023 base is left in any region):** don't depend on an old base
-   surviving — instead build a custom AMI from the *current* AL2023 HyperPod base and replace its
-   driver: launch it, `dnf remove` the 595 `kmod-nvidia*`/`nvidia-driver*` packages and install the
-   580 branch (or `nvidia-ctk`-managed 580 dkms), rebuild the module, `create-image`, and pin that.
-   Or, if AL2 is acceptable, use the AWS-*documented* AL2 `2025080407` stock build (driver 550). Keep
-   the driver ≤580; that's the only hard requirement.
+   If no suitable base is available, build and test a custom AL2023 image that
+   retains the selected kubelet and supplies a compatible driver. Verify it with
+   the unified container after customization.
 
    **Status: VALIDATED.** With the driver-580 AL2023 AMI pinned, the full N=64 eval ran to completion
    on HyperPod (`eval/success_once=0.78125` over 64 trajectories, full 256-step episodes) — Isaac Sim
