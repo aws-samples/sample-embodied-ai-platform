@@ -369,8 +369,10 @@ The producer uses conditional S3 writes. The bucket remains linked to FSx, so
 external writes to `/mnt/fsx/rl-eval-results/` can still alter those objects; keep
 that directory reserved for evaluation results.
 
-The new result path has local runtime and synthesis checks; a full GPU sweep is
-still required before treating it as validated end to end.
+Live validation covers a two-node HyperPod SFT-model sweep through stages 1–4 at
+N=8, including simulator execution, pod IAM authentication and S3 result checks.
+It used a controlled continuation after a controller fix. A fresh unattended run
+of the final controller and other evaluation profiles remain unverified.
 
 ## Monitor and retrieve results
 

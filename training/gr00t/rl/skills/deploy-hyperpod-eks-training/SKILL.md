@@ -157,7 +157,10 @@ pods are Ready. `InService` alone does not release evaluation. Partial capacity
 is billable while waiting. Use `--capacity-wait` for the readiness window and
 `--max-total-runtime` for the overall deployment/wait/sweep deadline (default
 three hours); compute cleanup is separately bounded and retains EKS/FSx.
-Full GPU validation of this result path remains pending.
+A two-node HyperPod SFT sweep has completed stages 1–4 at N=8 with validated stage
+markers and S3 results. It used a controlled continuation after a host-controller
+fix; fresh unattended execution of the final controller and other profiles remain
+unverified.
 
 > **Eval mode uses a different worker count.** In eval the head is a g6e eval-learner
 > that RUNS environments, so the Ray node count is `1 + NUM_ROLLOUT_WORKERS` and

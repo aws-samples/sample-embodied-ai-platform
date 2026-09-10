@@ -211,7 +211,8 @@ class Monitor:
         result["observed_at"] = datetime.now(timezone.utc).isoformat()
         if self.evidence:
             (self.evidence / "readiness-latest.json").write_text(json.dumps({**result, "cluster": cluster, "service_nodes": service_nodes, "kubernetes_nodes": nodes}, indent=2))
-        counts = "; ".join(f"{name}: allocated {g['allocated']}/{g['target']}, GPU-ready nodes {len(g['usable'])}/{g['target']}" for name, g in result["groups"].items())
+        # CurrentCount can remain zero while provisioned instances bootstrap.
+        counts = "; ".join(f"{name}: CurrentCount {g['allocated']}/{g['target']}, GPU-ready nodes {len(g['usable'])}/{g['target']}" for name, g in result["groups"].items())
         print(f"HyperPod {result['status']}; {counts}", flush=True)
         return result
 

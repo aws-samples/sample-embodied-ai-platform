@@ -322,8 +322,10 @@ EKS/FSx remain. HyperPod refuses existing compute, and EKS refuses active traini
 or evaluation groups before acquiring lifecycle ownership. Keep the controller
 host available for the sweep and teardown.
 
-These changes have offline checks and source/API verification. Simulator startup,
-worker propagation and a full GPU stage sweep still need live validation.
+A two-node HyperPod SFT-model sweep completed stages 1–4 at N=8, validating
+simulator startup, stage propagation, pod IAM authentication and S3 results.
+The run used a controlled continuation after a host-controller fix. Fresh
+unattended execution of the final controller and other profiles remain unverified.
 
 Switching HyperPod from train to eval changes the head group from the training
 learner to a rollout-class instance. This requests a different capacity layout;
