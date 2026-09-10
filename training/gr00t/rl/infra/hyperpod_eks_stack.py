@@ -258,14 +258,14 @@ class HyperPodEKSStack(Stack):
                 ),
             ],
         )
-        ec2.CfnSecurityGroupIngress(
+        fsx_self_ingress_988 = ec2.CfnSecurityGroupIngress(
             self, "FsxSelfIngress988",
             group_id=fsx_sg.attr_group_id,
             ip_protocol="tcp", from_port=988, to_port=988,
             source_security_group_id=fsx_sg.attr_group_id,
             description="Lustre MGS/MGC (self)",
         )
-        ec2.CfnSecurityGroupIngress(
+        fsx_self_ingress_1018 = ec2.CfnSecurityGroupIngress(
             self, "FsxSelfIngress1018",
             group_id=fsx_sg.attr_group_id,
             ip_protocol="tcp", from_port=1018, to_port=1023,
@@ -372,6 +372,10 @@ class HyperPodEKSStack(Stack):
             security_group=fsx_security_group,
             removal_policy=RemovalPolicy.DESTROY,
         )
+        # FSx validates Lustre connectivity during creation. A reference to the
+        # security group does not wait for these separately declared rules.
+        # Keep them installed until after the filesystem has been deleted too.
+        lustre_fs.node.add_dependency(fsx_self_ingress_988, fsx_self_ingress_1018)
 
         fsx_dra = fsx.CfnDataRepositoryAssociation(
             self,

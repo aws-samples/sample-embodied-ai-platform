@@ -162,6 +162,12 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(control_planes[0]["Properties"]["Config"]["version"], "1.35")
                 filesystems = [r for r in resources if r["Type"] == "AWS::FSx::FileSystem"]
                 self.assertEqual(filesystems[0]["Properties"]["SubnetIds"], [SUBNET])
+                self.assertTrue(
+                    {"FsxSelfIngress988", "FsxSelfIngress1018"}.issubset(
+                        set(filesystems[0].get("DependsOn", []))
+                    ),
+                    "FSx creation must wait for its required self-ingress rules",
+                )
                 if clusters:
                     groups = clusters[0]["Properties"]["InstanceGroups"]
                     self.assertTrue(groups)
