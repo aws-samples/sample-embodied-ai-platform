@@ -83,6 +83,8 @@ HYPERPOD_CLUSTER_NAME="gr00t-rl-hyperpod"         # from hyperpod_eks_stack.py r
 ADMIN_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/gr00t-rl-hyperpod-eks-admin-${REGION}"
 
 # Required CDK context (MUST be provided by the operator — no safe defaults):
+# The three compute pins FSX_SUBNET_ID/KUBERNETES_VERSION/HYPERPOD_AMI_ID below
+# are required as well.
 VPC_ID="${VPC_ID:-}"
 S3_DATA_BUCKET="${S3_DATA_BUCKET:-}"
 IMAGE_URI="${IMAGE_URI:-}"
@@ -118,22 +120,15 @@ ENVS_PER_WORKER="${ENVS_PER_WORKER:-}"
 # subnet IDs to place ONLY the rollout fleet in another AZ when the FSx AZ is
 # g6e-capacity-dry; the learner + FSx remain in the FSx AZ and rollout reads FSx cross-AZ.
 ROLLOUT_SUBNET_IDS="${ROLLOUT_SUBNET_IDS:-}"
-# Pins FSx AND both HyperPod instance groups AND the UtilityNodes group to ONE
-# subnet, i.e. one AZ. Unset => the stack falls back to the first PRIVATE_WITH_EGRESS
-# subnet, whose identity depends on the cached VPC lookup order.
-# SET THIS whenever TRAINING_PLAN_ARN is set: a Flexible Training Plan reserves
-# capacity in a single AZ, so an instance group placed in any other AZ can never be
-# filled -- the cluster reports InService with the group at 0/N and emits no
-# FailureMessage, which is indistinguishable from ordinary capacity scarcity.
+# Required structural pins. Reuse them on every deploy, including both passes of
+# initial bring-up. The FSx/learner subnet must match a training plan's reserved AZ;
+# ROLLOUT_SUBNET_IDS can override only rollout placement.
 FSX_SUBNET_ID="${FSX_SUBNET_ID:-}"
-# EKS control-plane minor (1.31 default .. 1.35). Selects the cluster version AND the
-# matching kubectl Lambda layer. Bump this in step with any live control-plane upgrade:
-# AWS supports kubectl only within one minor, and the CDK path applies every Kubernetes
-# object -- and tears them down -- through that layer's kubectl.
+# Selects the control plane AND its kubectl Lambda layer. For an existing cluster,
+# preserve its deployed minor; handle upgrades as a separate operation.
 KUBERNETES_VERSION="${KUBERNETES_VERSION:-}"
-# Optional pinned HyperPod base AMI. The stock DLAMI ships a newer NVIDIA
-# driver that crashes Isaac Sim's RTX renderer; pin an AL2023 HyperPod AMI with driver
-# 580 for camera-based eval. Empty => stock/latest DLAMI.
+# Use a regional HyperPod AMI verified with that minor and the Isaac Sim image.
+# Presence of an AMI ID alone does not verify the driver or kubelet inside it.
 HYPERPOD_AMI_ID="${HYPERPOD_AMI_ID:-}"
 if [[ "$MODE" != "train" && "$MODE" != "eval" ]]; then
   echo "[FATAL] MODE=$MODE invalid — must be 'train' or 'eval'." >&2; exit 2
@@ -289,7 +284,17 @@ ok "CDK_/AWS_ region+account env vars are exported and consistent (${REGION})"
 [[ -n "$VPC_ID" ]]        || die "VPC_ID is empty. Export VPC_ID=<vpc-id> (a ${REGION} VPC whose private subnets have NAT egress)."
 [[ -n "$S3_DATA_BUCKET" ]] || die "S3_DATA_BUCKET is empty. Export S3_DATA_BUCKET=<bucket> (same region as FSx)."
 [[ -n "$IMAGE_URI" ]]     || die "IMAGE_URI is empty. Export IMAGE_URI=<account>.dkr.ecr.${REGION}.amazonaws.com/<repo>:<tag>."
-ok "Required CDK context present (VPC_ID / S3_DATA_BUCKET / IMAGE_URI)"
+[[ -n "${FSX_SUBNET_ID//[[:space:]]/}" ]] \
+  || die "FSX_SUBNET_ID is empty. Pin a private subnet in the VPC; match the training plan's AZ when using reserved capacity."
+[[ -n "${KUBERNETES_VERSION//[[:space:]]/}" ]] \
+  || die "KUBERNETES_VERSION is empty. Set the intended minor explicitly and reuse it on subsequent deploys."
+case "$KUBERNETES_VERSION" in
+  1.31|1.32|1.33|1.34|1.35) ;;
+  *) die "KUBERNETES_VERSION=$KUBERNETES_VERSION is unsupported. Choose 1.31, 1.32, 1.33, 1.34, or 1.35." ;;
+esac
+[[ -n "${HYPERPOD_AMI_ID//[[:space:]]/}" ]] \
+  || die "HYPERPOD_AMI_ID is empty. Pin a regional HyperPod AMI verified with the Kubernetes minor and Isaac Sim image."
+ok "Required CDK context present, including FSX_SUBNET_ID / KUBERNETES_VERSION / HYPERPOD_AMI_ID"
 if [[ -z "$TRAINING_PLAN_ARN" ]]; then
   warn "TRAINING_PLAN_ARN not set — learner will fall back to ON-DEMAND at deploy."
   warn "On-demand learner ALSO requires the p5 'for cluster usage' quota (${QUOTA_CODE_P5}) >= ${REQUIRED_P5_ONDEMAND}."
@@ -423,20 +428,14 @@ CDK_CONTEXT_ARGS=(
   --context "vpc_id=${VPC_ID}"
   --context "s3_data_bucket=${S3_DATA_BUCKET}"
   --context "image_uri=${IMAGE_URI}"
+  --context "fsx_subnet_id=${FSX_SUBNET_ID}"
+  --context "kubernetes_version=${KUBERNETES_VERSION}"
+  --context "hyperpod_ami_id=${HYPERPOD_AMI_ID}"
   --context "num_rollout_workers=${NUM_ROLLOUT_WORKERS}"
   --context "mode=${MODE}"
 )
 if [[ -n "$ROLLOUT_SUBNET_IDS" ]]; then
   CDK_CONTEXT_ARGS+=( --context "rollout_subnet_ids=${ROLLOUT_SUBNET_IDS}" )
-fi
-if [[ -n "$FSX_SUBNET_ID" ]]; then
-  CDK_CONTEXT_ARGS+=( --context "fsx_subnet_id=${FSX_SUBNET_ID}" )
-fi
-if [[ -n "$KUBERNETES_VERSION" ]]; then
-  CDK_CONTEXT_ARGS+=( --context "kubernetes_version=${KUBERNETES_VERSION}" )
-fi
-if [[ -n "$HYPERPOD_AMI_ID" ]]; then
-  CDK_CONTEXT_ARGS+=( --context "hyperpod_ami_id=${HYPERPOD_AMI_ID}" )
 fi
 if [[ "$MODE" == "eval" ]]; then
   # Eval: no p5 learner; head runs on a g6e eval-learner. Pass the model selector.

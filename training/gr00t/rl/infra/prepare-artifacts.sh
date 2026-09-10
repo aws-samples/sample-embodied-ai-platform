@@ -17,7 +17,9 @@
 #   owns the GR00T-RL-Pipeline CodeBuild project + the gr00t-rl-unified ECR repo.
 #   This script only TRIGGERS + VERIFIES that project; it does not create it.
 #     cdk deploy GR00TRLArtifactsStack --context compute_backend=<eks|hyperpod-eks> \
-#         --context s3_data_bucket=<bucket>
+#         --context artifacts_only=true --context s3_data_bucket=<bucket>
+#   Export matching AWS_REGION, AWS_DEFAULT_REGION, CDK_DEFAULT_REGION and
+#   CDK_DEFAULT_ACCOUNT before that command. No compute inputs are needed for it.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 #  INTERFACE (the CodeBuild pipeline this drives)
@@ -29,8 +31,8 @@
 #       - all         : both of the above
 #   * --stack (default GR00TRLArtifactsStack) is the OUTPUT-resolution stack
 #     (PipelineProject / DataBucketName / UnifiedECRUri live there).
-#   * --deploy-stack (default GR00TRLEKSStack) is the BACKEND stack that --deploy
-#     actually deploys with the resolved --context image_uri=<digest>.
+#   * --deploy-stack (default GR00TRLEKSStack) selects the EKS stack that --deploy
+#     deploys with the resolved --context image_uri=<digest>.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 #  PUBLIC-MIRROR RULE
@@ -43,8 +45,8 @@
 #   ./prepare-artifacts.sh --region <r> [--mode image|data|all] [--project <name>]
 #                          [--stack <name>] [--deploy-stack <name>] [--backend <eks|hyperpod-eks>]
 #                          [--bucket <s3-bucket>]
-#                          [--image-uri <uri>] [--deploy]
-#                          [-- <extra args forwarded verbatim to cdk deploy>]
+#                          [--image-uri <uri>] [--deploy (eks only)]
+#                          [-- <extra EKS args forwarded verbatim to cdk deploy>]
 #
 #   # Build image + stage data, verify, then print the deploy line (no deploy):
 #   ./prepare-artifacts.sh --region <r> --mode all
@@ -62,6 +64,9 @@
 #
 #   NOTE: image_uri and compute_backend are set by this wrapper — do NOT pass them
 #   as --context passthrough after --; the script rejects them.
+#   HyperPod: this wrapper prepares artifacts only. Use deploy-hyperpod-eks.sh
+#   with explicit compute pins for its two-phase bring-up; --deploy and trailing
+#   CDK arguments are rejected for that backend before starting CodeBuild.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -75,9 +80,8 @@ PROJECT="${PIPELINE_PROJECT:-GR00T-RL-Pipeline}"
 STACK="${ARTIFACTS_STACK_NAME:-GR00TRLArtifactsStack}"
 # DEPLOY target: the BACKEND stack that --deploy actually deploys.
 DEPLOY_STACK="${EKS_STACK_NAME:-GR00TRLEKSStack}"
-# Which EKS-family backend the emitted deploy line targets. Both consume the SAME
-# unified image and the SAME staged bucket, so this script serves either; only the
-# --context compute_backend value and the stack name differ.
+# Both EKS-family backends consume the same image and staged bucket. EKS supports
+# direct --deploy; HyperPod receives a handoff to its two-phase deploy runbook.
 COMPUTE_BACKEND="${COMPUTE_BACKEND:-eks}"
 BUCKET="${S3_DATA_BUCKET:-}"             # resolved from stack DataBucketName if empty
 ECR_REPO="${ECR_REPO:-gr00t-rl-unified}" # the unified image repo (interface-fixed)
@@ -95,7 +99,7 @@ ok()   { echo "    [OK]   $*"; }
 warn() { echo "    [WARN] $*"; }
 die()  { echo ""; echo "    [FATAL] $*" >&2; exit 1; }
 
-usage() { sed -n '2,63p' "$0"; }
+usage() { awk 'NR == 1 { next } /^set -euo pipefail/ { exit } { print }' "$0"; }
 
 # =============================================================================
 #  Arg parse (everything after a bare `--` is forwarded to cdk deploy)
@@ -138,6 +142,14 @@ case "$MODE" in
   all)   STAGE_MODE="all" ;;
   *)     die "--mode must be one of image|data|all (got '$MODE')." ;;
 esac
+case "$COMPUTE_BACKEND" in
+  eks|hyperpod-eks) ;;
+  *) die "--backend must be 'eks' or 'hyperpod-eks' (got '$COMPUTE_BACKEND')." ;;
+esac
+if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]] && \
+   [[ "$DEPLOY" -eq 1 || ${#PASSTHRU[@]} -gt 0 ]]; then
+  die "HyperPod artifacts are prepared without --deploy or trailing CDK arguments. Then export the compute pins and use deploy-hyperpod-eks.sh for two-phase bring-up."
+fi
 command -v aws  >/dev/null 2>&1 || die "aws CLI not found on PATH."
 command -v jq   >/dev/null 2>&1 || die "jq not found on PATH."
 
@@ -289,13 +301,20 @@ if [[ -z "$RESOLVED_IMAGE" ]]; then
   exit 0
 fi
 
-case "$COMPUTE_BACKEND" in
-  eks|hyperpod-eks) ;;
-  *) die "--backend must be 'eks' or 'hyperpod-eks' (got '$COMPUTE_BACKEND')." ;;
-esac
-# Pair the stack with the backend unless the operator pinned one explicitly.
-if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" && "$DEPLOY_STACK" == "GR00TRLEKSStack" ]]; then
-  DEPLOY_STACK="GR00TRLHyperPodEKSStack"
+say "artifacts verified. Resolved image_uri:"
+echo "    ${RESOLVED_IMAGE}"
+if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]]; then
+  say "next: initial HyperPod bring-up from training/gr00t/rl/infra"
+  printf '    export AWS_REGION=%q AWS_DEFAULT_REGION=%q CDK_DEFAULT_REGION=%q CDK_DEFAULT_ACCOUNT=%q\n' \
+    "$REGION" "$REGION" "$REGION" "$ACCOUNT_ID"
+  printf '    export IMAGE_URI=%q\n' "$RESOLVED_IMAGE"
+  [[ -z "$BUCKET" ]] || printf '    export S3_DATA_BUCKET=%q\n' "$BUCKET"
+  echo "    Export VPC_ID, S3_DATA_BUCKET, FSX_SUBNET_ID, KUBERNETES_VERSION, HYPERPOD_AMI_ID"
+  echo "    and ENVS_PER_WORKER for train mode as described in README.md."
+  echo "    ./deploy-hyperpod-eks.sh            # read-only preflight"
+  echo "    ./deploy-hyperpod-eks.sh --execute  # initial bring-up after preflight"
+  say "For an existing HyperPod cluster, follow the update instructions; do not rerun initial bring-up."
+  exit 0
 fi
 
 DEPLOY_CMD=(cdk deploy "$DEPLOY_STACK"
@@ -306,8 +325,6 @@ if [[ ${#PASSTHRU[@]} -gt 0 ]]; then
 fi
 DEPLOY_CMD+=(--require-approval never)
 
-say "artifacts verified. Resolved image_uri:"
-echo "    ${RESOLVED_IMAGE}"
 say "next: deploy the ${COMPUTE_BACKEND} backend ($DEPLOY_STACK) with the verified image:"
 echo "    ${DEPLOY_CMD[*]}"
 

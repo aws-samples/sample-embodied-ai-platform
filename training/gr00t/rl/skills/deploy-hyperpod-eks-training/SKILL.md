@@ -61,6 +61,9 @@ into the doc):
 | `<S3_DATA_BUCKET>` | S3 bucket in `<region>` with staged training data (DRA-linked to FSx) | you create/stage it |
 | `<repo>:<tag>` | ECR repo + image tag for the unified image | your ECR repo |
 | `<IMAGE_URI>` | Full ECR URI: `<AWS_ACCOUNT_ID>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>` | composed from the above |
+| `<FSX_SUBNET_ID>` | Required private subnet for FSx, learner, utility nodes and default rollout placement | Select in your VPC; match the plan's reserved AZ when using a training plan |
+| `<KUBERNETES_VERSION>` | Required EKS minor and matching kubectl layer | Choose `1.31`, `1.32`, `1.33`, `1.34`, or `1.35`; preserve the deployed minor on existing stacks |
+| `<HYPERPOD_AMI_ID>` | Required regional HyperPod AMI compatible with that minor and the Isaac Sim image | Use the AMI-selection procedure below; the Isaac Sim 5.1 validation used driver 580 |
 | `<TRAINING_PLAN_ARN>` | (optional) SageMaker Flexible Training Plan ARN for the p5 learner | `aws sagemaker create-training-plan` (out-of-band); omit ⇒ on-demand learner |
 | `<FSX_ID>` | FSx for Lustre filesystem id (only for post-deploy inspection) | stack output `FsxFileSystemId` |
 
@@ -100,13 +103,26 @@ The bring-up is codified as a FAIL-FAST, dry-run-by-default runbook script:
 **`training/gr00t/rl/infra/deploy-hyperpod-eks.sh`**. Read that script — it
 enforces the ordering below and guards every mutating command behind `--execute`.
 
-### 0. Export the region/account env vars (the us-east-1-default gotcha)
+### 0. Set the region and prepare artifacts
 
 ```bash
 export CDK_DEFAULT_REGION=<region> AWS_REGION=<region> \
        AWS_DEFAULT_REGION=<region> CDK_DEFAULT_ACCOUNT=<AWS_ACCOUNT_ID>
+export S3_DATA_BUCKET=<S3_DATA_BUCKET>
+
+# From the repository root. This first deployment needs no image or compute pins.
+cd training/gr00t/rl/infra
+cdk deploy GR00TRLArtifactsStack --context compute_backend=hyperpod-eks \
+    --context artifacts_only=true --context "s3_data_bucket=${S3_DATA_BUCKET}"
+./prepare-artifacts.sh --backend hyperpod-eks --region "$AWS_REGION" \
+    --bucket "$S3_DATA_BUCKET"
+
+# Use the resolved image digest from the artifact wrapper.
 export VPC_ID=<VPC_ID> S3_DATA_BUCKET=<S3_DATA_BUCKET> \
-       IMAGE_URI=<AWS_ACCOUNT_ID>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>
+       IMAGE_URI=<resolved-image-uri>
+export FSX_SUBNET_ID=<FSX_SUBNET_ID>
+export KUBERNETES_VERSION=<KUBERNETES_VERSION>
+export HYPERPOD_AMI_ID=<HYPERPOD_AMI_ID>
 export TRAINING_PLAN_ARN=<TRAINING_PLAN_ARN>   # optional; omit => on-demand learner
 export NUM_ROLLOUT_WORKERS=8
 # REQUIRED in train mode — the deploy script refuses to launch without it. Unset falls
@@ -114,6 +130,19 @@ export NUM_ROLLOUT_WORKERS=8
 # the VLM lm_head on the first inference. 8 is the validated value; >16 is rejected.
 export ENVS_PER_WORKER=8
 ```
+
+The three compute pins are required by the wrapper and direct CDK synthesis,
+including the infrastructure-only first pass. The AMI pin must be validated for
+its driver and kubelet; accepting a non-empty ID does not establish compatibility.
+Keep these variables exported for evaluation and preserve the corresponding
+contexts on every update and teardown. Before updating an existing stack, recover
+its deployed values rather than choosing new defaults.
+If the existing instance groups have no explicit `ImageId`, plan their migration
+separately: adding a pin changes the group configuration and must not be treated
+as a routine in-place update.
+The artifact wrapper's automatic `--deploy` and trailing CDK arguments are
+EKS-only. For HyperPod it prepares the image/data and prints the handoff to
+`deploy-hyperpod-eks.sh`.
 
 > **HyperPod eval also needs a persistent FSx helper pod.** `eval-checkpoint.sh
 > --backend hyperpod-eks` requires `FSX_HELPER_POD`: on this backend the success_stage
@@ -125,14 +154,14 @@ export ENVS_PER_WORKER=8
 
 > **Eval mode uses a different worker count.** In eval the head is a g6e eval-learner
 > that RUNS environments, so the Ray node count is `1 + NUM_ROLLOUT_WORKERS` and
-> `total_num_envs` must divide it. For the default N=64 use `NUM_ROLLOUT_WORKERS=7`
+> `total_num_envs` must be divisible by it. For the default N=64 use `NUM_ROLLOUT_WORKERS=7`
 > (8 nodes). `eval-checkpoint.sh` sets and validates this for you — see its
 > `HYPERPOD_NUM_ROLLOUT_WORKERS` knob.
 
 ### 1. Dry-run the deploy script (safe — no mutations)
 
 ```bash
-cd training/gr00t/rl/infra
+# Continue in training/gr00t/rl/infra.
 ./deploy-hyperpod-eks.sh          # read-only preflight + prints every mutating cmd
 ```
 Preflight aborts if: region mismatch, any required env var missing, either
@@ -171,12 +200,19 @@ AWS_REGION=<region> AWS_DEFAULT_REGION=<region> CDK_DEFAULT_REGION=<region> \
   --context vpc_id=<VPC_ID> \
   --context s3_data_bucket=<S3_DATA_BUCKET> \
   --context image_uri=<AWS_ACCOUNT_ID>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag> \
+  --context fsx_subnet_id=<FSX_SUBNET_ID> \
+  --context kubernetes_version=<KUBERNETES_VERSION> \
+  --context hyperpod_ami_id=<HYPERPOD_AMI_ID> \
+  --context create_hyperpod_cluster=false \
   --context num_rollout_workers=8 \
+  --context envs_per_worker=8 \
   --context training_plan_arn=<TRAINING_PLAN_ARN> \
   --require-approval never
 ```
 Required `--context`: `compute_backend=hyperpod-eks`, `vpc_id`, `s3_data_bucket`,
-`image_uri`. Optional overrides (with defaults):
+`image_uri`, `fsx_subnet_id`, `kubernetes_version`, and `hyperpod_ami_id`.
+The phase-1 command above deliberately omits the HyperPod cluster; use the deploy
+script to install the dependencies and perform phase 2. Optional overrides (with defaults):
 - `--context num_rollout_workers=8`
 - `--context learner_instance_type=ml.p5.48xlarge`
 - `--context rollout_instance_type=ml.g6e.8xlarge`
@@ -530,12 +566,22 @@ then hit (nodes joined but stayed Unschedulable) — none is an attach failure:
 
 ## Synth Recipe (verify the stack compiles)
 
+Run the offline regression suite from `training/gr00t/rl/infra` after installing
+`requirements.txt`. It uses synthetic VPC context and stubbed AWS commands:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 From `training/gr00t/rl/infra/` (all four region/account vars exported):
 ```bash
 export CDK_DEFAULT_REGION=<region> AWS_REGION=<region> \
        AWS_DEFAULT_REGION=<region> CDK_DEFAULT_ACCOUNT=<AWS_ACCOUNT_ID>
 cdk synth GR00TRLHyperPodEKSStack --context compute_backend=hyperpod-eks \
   --context vpc_id=<VPC_ID> --context s3_data_bucket=<S3_DATA_BUCKET> \
+  --context fsx_subnet_id=<FSX_SUBNET_ID> \
+  --context kubernetes_version=<KUBERNETES_VERSION> \
+  --context hyperpod_ami_id=<HYPERPOD_AMI_ID> \
   --context image_uri=<AWS_ACCOUNT_ID>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>
 # regression guard — the plain eks path must still synth:
 cdk synth GR00TRLEKSStack --context compute_backend=eks \

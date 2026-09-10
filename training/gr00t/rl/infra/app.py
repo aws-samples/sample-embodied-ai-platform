@@ -38,6 +38,9 @@ Deploy (cold-start network bootstrap — fresh account with no VPC):
   # read the VpcId output, then deploy the EKS backend with --context vpc_id=<VpcId>
 
 Context parameters:
+  artifacts_only        - Truthy (1/true/yes) selects ONLY GR00TRLArtifactsStack for
+                          eks or hyperpod-eks, even when image_uri is set. Use this
+                          to build/stage artifacts before supplying compute inputs.
   vpc_id                - Existing VPC ID (creates new if omitted for batch-mnp)
   efs_id                - Existing EFS file system ID (batch-mnp/sagemaker only)
   efs_sg_id             - EFS security group ID (batch-mnp/sagemaker only)
@@ -71,11 +74,15 @@ Context parameters:
   "kuberay_version"     - Optional string (EKS only). KubeRay operator Helm chart version. Default "1.1.0" is the validated version — a deploy without this flag synthesizes exactly the frozen 1.1.0 stack. Pass --context kuberay_version=1.2.0 for async node-recovery (which needs KubeRay >= 1.2.0). Omit the flag to fall back to 1.1.0; no in-place mutation of the validated stack.
   "rollout_subnet_ids"  - Optional string (EKS only). Default-off capacity-resilient rollout knob. Unset keeps the RolloutNodes node group on the single-AZ FSx subnet (byte-identical synth). Set to one or more comma-separated private subnet IDs to place the rollout fleet in a different AZ (chasing g6e capacity) while the learner and FSx stay in the FSx AZ. Applies to the RolloutNodes NG ONLY — the learner NG stays on the FSx subnet, and the eval-learner NG stays on the FSx subnet unless eval_learner_subnet_ids is also set. Reversible by omitting the flag; subnet IDs are supplied at deploy via --context and never committed.
   "eval_learner_subnet_ids" - Optional string (EKS only). Default-off capacity-resilient EVAL knob. Unset keeps the EvalLearnerNodes NG (which runs the eval head pod) on the single-AZ FSx subnet (byte-identical synth). Set to comma-separated private subnet IDs to place the eval-learner in another AZ when the FSx AZ is g6e-capacity-dry; FSx stays put and is read cross-AZ (the static CSI PV has no topology affinity). Pair with rollout_subnet_ids=<same subnet> so the eval head + rollout workers co-locate intra-AZ. Reversible by omitting; subnet IDs supplied at deploy via --context, never committed.
-  "kubernetes_version"  - Optional string (hyperpod-eks only). EKS control-plane minor: one of
-                          1.31 (default), 1.32, 1.33, 1.34, 1.35. Selects BOTH the cluster version
+  "hyperpod_ami_id"     - Required for hyperpod-eks compute. Pin a regional HyperPod AMI
+                          verified with the selected Kubernetes minor and Isaac Sim image.
+  "kubernetes_version"  - Required string (hyperpod-eks compute). EKS control-plane minor: one of
+                          1.31, 1.32, 1.33, 1.34, 1.35. Selects BOTH the cluster version
                           and the matching kubectl Lambda layer, which must stay within one minor
                           of the control plane or CDK manifest updates and TEARDOWN fail.
-  "fsx_subnet_id"       - Optional string (eks + hyperpod-eks). Pins the single-AZ FSx-Lustre filesystem (and the CB/on-demand learner NG that co-locates with it) to a SPECIFIC private subnet instead of the first PRIVATE_WITH_EGRESS subnet (index 0). Set it to the subnet in the AZ that actually holds g6e/H100 capacity so FSx and the learner land together. Unset keeps the historical select_subnets(...).subnets[0] default (byte-identical synth). Subnet ID supplied at deploy via --context, never committed.
+  "fsx_subnet_id"       - Required for hyperpod-eks compute; optional for eks. Pins FSx and
+                          its colocated nodes to a private subnet. For a training plan,
+                          choose the plan's AZ. Reuse the same pin on every redeploy.
 """
 import os
 import sys
@@ -198,6 +205,10 @@ if compute_backend in ("eks", "hyperpod-eks"):
         env=env,
     )
 
+_artifacts_only = str(
+    app.node.try_get_context("artifacts_only") or ""
+).lower() in ("1", "true", "yes")
+
 if compute_backend in ("batch-mnp", "sagemaker"):
     stack = RLBatchMNPStack(
         app,
@@ -209,33 +220,33 @@ if compute_backend in ("batch-mnp", "sagemaker"):
         num_rollout_nodes=int(app.node.try_get_context("num_rollout_nodes") or 4),
         env=env,
     )
-elif compute_backend == "eks" and not app.node.try_get_context("image_uri"):
+elif compute_backend in ("eks", "hyperpod-eks") and (
+    _artifacts_only or not app.node.try_get_context("image_uri")
+):
     # The EKS stack is a PURE consumer of a pre-built image — it requires an explicit,
     # verified image_uri (digest preferred) and never fabricates a floating :latest.
     # With no image_uri we do NOT silently skip: that could be mistaken for a complete
     # deployment (esp. `cdk deploy --all`). Phase-1 (deploy ONLY the artifacts stack,
     # before any image digest exists) must OPT IN explicitly with artifacts_only=true;
     # anything else fails closed with guidance.
-    _artifacts_only = str(
-        app.node.try_get_context("artifacts_only") or ""
-    ).lower() in ("1", "true", "yes")
+    # Explicit artifact preparation also skips compute when an old image remains
+    # in context. Both EKS-family backends use the same artifact pipeline.
     if _artifacts_only:
         print(
             "[app] artifacts_only=true — synthesizing GR00TRLArtifactsStack only "
-            "(phase-1: build the image + stage data before the EKS backend exists). "
-            "GR00TRLEKSStack is intentionally skipped.",
+            f"(compute_backend={compute_backend}; compute is skipped).",
             file=sys.stderr,
         )
     else:
         raise SystemExit(
-            "compute_backend=eks requires ONE of:\n"
+            f"compute_backend={compute_backend} requires ONE of:\n"
             "  --context image_uri=<acct>.dkr.ecr.<region>.amazonaws.com/"
-            "gr00t-rl-unified@sha256:<digest>   (deploy the EKS backend), OR\n"
+            "gr00t-rl-unified@sha256:<digest>   (deploy the compute backend), OR\n"
             "  --context artifacts_only=true   (phase-1: deploy GR00TRLArtifactsStack "
             "only, before the image exists).\n"
-            "Refusing to synth ambiguously (no ':latest' fallback). Normally you run "
-            "infra/prepare-artifacts.sh, which builds+verifies the image and deploys "
-            "the EKS stack with the resolved digest."
+            "Refusing to synth ambiguously (no ':latest' fallback). Run "
+            "infra/prepare-artifacts.sh to build and verify the image, then follow "
+            "the backend's deployment runbook with the resolved digest."
         )
 elif compute_backend == "eks":
     stack = EKSKubeRayStack(
@@ -310,9 +321,7 @@ elif compute_backend == "hyperpod-eks":
         # EKS control-plane minor. Bump IN STEP with a live cluster upgrade so the
         # kubectl Lambda layer stays within one minor of the control plane; otherwise
         # CDK manifest updates and teardown start failing against the upgraded cluster.
-        kubernetes_version=(
-            app.node.try_get_context("kubernetes_version") or "1.31"
-        ),
+        kubernetes_version=app.node.try_get_context("kubernetes_version"),
         learner_instance_type=(
             app.node.try_get_context("learner_instance_type") or "ml.p5.48xlarge"
         ),
@@ -339,9 +348,8 @@ elif compute_backend == "hyperpod-eks":
             (app.node.try_get_context("create_hyperpod_cluster") or "true").lower()
             != "false"
         ),
-        # Pin a HyperPod base AMI: the stock DLAMI ships a newer NVIDIA driver that
-        # crashes Isaac Sim's RTX renderer. Pass an AL2023 HyperPod AMI with driver 580
-        # (matching the working eks path) for camera-based eval. None => stock DLAMI.
+        # Require an explicit AMI verified with this Kubernetes minor and Isaac Sim
+        # image. The stack rejects an omitted pin instead of selecting a moving DLAMI.
         hyperpod_ami_id=app.node.try_get_context("hyperpod_ami_id"),
         mode=app.node.try_get_context("mode") or "train",
         eval_ckpt=app.node.try_get_context("eval_ckpt"),

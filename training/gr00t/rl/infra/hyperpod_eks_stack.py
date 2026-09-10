@@ -52,11 +52,14 @@ fleet is on-demand. A single reservation covering the whole heterogeneous cluste
 not achievable today — a documented limitation, not an oversight.
 
 Deploy — use ``deploy-hyperpod-eks.sh`` (it enforces the ordering above and is
-dry-run by default). The equivalent raw synth/deploy is:
-  cdk deploy --context compute_backend=hyperpod-eks \\
+dry-run by default). Inspect a configured template with:
+  cdk synth GR00TRLHyperPodEKSStack --context compute_backend=hyperpod-eks \\
     --context vpc_id=<your-vpc-id> \\
     --context s3_data_bucket=<your-s3-bucket> \\
     --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag> \\
+    --context fsx_subnet_id=<private-subnet-id> \\
+    --context kubernetes_version=<supported-minor> \\
+    --context hyperpod_ami_id=<compatible-regional-ami-id> \\
     --context training_plan_arn=<arn-of-flexible-training-plan-for-learner>
   # omit training_plan_arn => the learner falls back to on-demand.
 
@@ -139,13 +142,10 @@ class HyperPodEKSStack(Stack):
         image_uri: str,
         num_rollout_workers: int = 8,
         fsx_capacity_gib: int = 1200,
-        # Pins FSx + every instance group to ONE subnet/AZ. Mandatory when the learner
-        # draws on an AZ-scoped Flexible Training Plan (see region 4).
+        # Explicit structural pins are required even during the infrastructure-only
+        # deployment, so subsequent passes cannot silently change placement/version.
         fsx_subnet_id: str = None,
-        # EKS control-plane minor. Default "1.31" keeps synth byte-identical to the
-        # validated stack. Must be a key of KUBECTL_LAYERS so the kubectl Lambda layer
-        # tracks the control plane (see the map's comment).
-        kubernetes_version: str = "1.31",
+        kubernetes_version: str = None,
         learner_instance_type: str = "ml.p5.48xlarge",
         rollout_instance_type: str = "ml.g6e.8xlarge",
         # Non-HyperPod capacity for the FSx helper pod (region 4b). Created at
@@ -184,6 +184,25 @@ class HyperPodEKSStack(Stack):
                 "Pass --context image_uri=... (e.g. the pre-built training image)."
             )
 
+        for name, value in (
+            ("fsx_subnet_id", fsx_subnet_id),
+            ("kubernetes_version", kubernetes_version),
+            ("hyperpod_ami_id", hyperpod_ami_id),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"HyperPod compute requires --context {name}=... . "
+                    "Pin the private FSx subnet, Kubernetes minor, and a compatible "
+                    "regional AMI on every deploy, including create_hyperpod_cluster=false."
+                )
+        if kubernetes_version not in KUBECTL_LAYERS:
+            raise ValueError(
+                f"kubernetes_version={kubernetes_version!r} is not supported. "
+                f"Choose one of: {sorted(KUBECTL_LAYERS)}. Adding a newer minor means "
+                "adding its aws-cdk.lambda-layer-kubectl-vNN dependency as well."
+            )
+        k8s_version, k8s_layer_cls = KUBECTL_LAYERS[kubernetes_version]
+
         # ==============================================================
         # region 1. Import existing VPC and S3 data bucket  (mirrors eks region 1)
         # ==============================================================
@@ -206,14 +225,6 @@ class HyperPodEKSStack(Stack):
             assumed_by=iam.AccountRootPrincipal(),
             role_name=f"gr00t-rl-hyperpod-eks-admin-{Stack.of(self).region}",
         )
-
-        if kubernetes_version not in KUBECTL_LAYERS:
-            raise ValueError(
-                f"kubernetes_version={kubernetes_version!r} is not supported. "
-                f"Choose one of: {sorted(KUBECTL_LAYERS)}. Adding a newer minor means "
-                "adding its aws-cdk.lambda-layer-kubectl-vNN dependency as well."
-            )
-        k8s_version, k8s_layer_cls = KUBECTL_LAYERS[kubernetes_version]
 
         cluster = eks.Cluster(
             self,
@@ -353,22 +364,10 @@ class HyperPodEKSStack(Stack):
         # ==============================================================
         # region 4. FSx for Lustre filesystem + DRA  (mirrors eks region 4)
         # ==============================================================
-        # FSx is single-AZ — pick one private subnet and pin the HyperPod instance
-        # groups to it (a HyperPod job's nodes land in one AZ; AWS's HyperPod-on-EKS guidance).
-        # Default (fsx_subnet_id unset): first PRIVATE_WITH_EGRESS subnet, so the
-        # synthesized template is byte-identical to the historical default. Set
-        # fsx_subnet_id (--context) to pin FSx AND both instance groups AND the
-        # UtilityNodes group to a SPECIFIC subnet. This is REQUIRED, not cosmetic, when
-        # the learner draws on a Flexible Training Plan: an FTP reserves capacity in ONE
-        # AZ, so if index 0 resolves to a different AZ the instance group can never fill
-        # and the cluster sits InService at 0/1 with no FailureMessage. Index 0 depends
-        # on the cached VPC lookup order — do not rely on it.
-        if fsx_subnet_id:
-            fsx_subnet = ec2.Subnet.from_subnet_id(self, "FsxSubnet", fsx_subnet_id)
-        else:
-            fsx_subnet = vpc.select_subnets(
-                subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS
-            ).subnets[0]
+        # Pin FSx, the learner, utility nodes, and the default rollout placement.
+        # A rollout_subnet_ids override can place only rollout in another AZ.
+        # With a training plan, the FSx/learner subnet must match the reserved AZ.
+        fsx_subnet = ec2.Subnet.from_subnet_id(self, "FsxSubnet", fsx_subnet_id)
 
         fsx_security_group = ec2.SecurityGroup.from_security_group_id(
             self, "FsxSGImport", fsx_sg_id
@@ -873,11 +872,8 @@ class HyperPodEKSStack(Stack):
             head_node_role = "learner"
             head_training_plan_arn = training_plan_arn
 
-        # Optional pinned AMI (learned from a real deploy). The default HyperPod DLAMI
-        # ships NVIDIA driver 595.71.05, which crashes Isaac Sim 5.1's RTX renderer.
-        # Pin an AL2023 HyperPod base AMI with driver 580.159.04 (matches the working
-        # eks path) via hyperpod_ami_id so camera-based eval renders. None => stock
-        # (latest) DLAMI. Applied to BOTH groups so head + rollout run the same driver.
+        # The required AMI pin applies to BOTH groups, keeping the driver and
+        # kubelet configuration consistent across head and rollout.
         learner_group = sagemaker.CfnCluster.ClusterInstanceGroupProperty(
             instance_group_name=head_group_name,
             instance_type=head_instance_type,

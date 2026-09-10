@@ -18,6 +18,7 @@ goes back to being a pure consumer of `image_uri` + the staged bucket.
 Deploy this FIRST (before the backend stack), then drive it with
 infra/prepare-artifacts.sh:
   cdk deploy GR00TRLArtifactsStack --context compute_backend=eks \\
+    --context artifacts_only=true \\
     --context s3_data_bucket=<your-s3-bucket>
 
 There is intentionally NO auto-trigger custom resource here — triggering /

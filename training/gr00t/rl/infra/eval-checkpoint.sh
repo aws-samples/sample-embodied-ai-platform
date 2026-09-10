@@ -147,10 +147,10 @@ ACCOUNT_ID="${CDK_DEFAULT_ACCOUNT:-}"
 VPC_ID="${VPC_ID:-}"
 S3_DATA_BUCKET="${S3_DATA_BUCKET:-}"
 IMAGE_URI="${IMAGE_URI:-}"
-# Optional pinned Isaac-Sim-compatible HyperPod base AMI. Empty => the stock HyperPod
-# DLAMI. Some DLAMI NVIDIA driver revisions crash Isaac Sim's RTX renderer, so a
-# camera-based eval may need a pinned image. An AMI id is REGION-SPECIFIC — never copy
-# one between regions.
+# HyperPod compute pins. Required for dry-run and execution before any node scaling.
+# Reuse the deployed subnet/minor and an AMI verified with the Isaac Sim image.
+FSX_SUBNET_ID="${FSX_SUBNET_ID:-}"
+KUBERNETES_VERSION="${KUBERNETES_VERSION:-}"
 HYPERPOD_AMI_ID="${HYPERPOD_AMI_ID:-}"
 
 # Resource names (these are stack resource names, not secrets — same as the deploy script).
@@ -328,8 +328,10 @@ hyperpod-eks-backend env vars:
   FSX_HELPER_POD             REQUIRED with --execute: a PERSISTENT unified-image pod with
                              the same FSx mounted, NOT on the HyperPod capacity this
                              invocation creates and deletes.
-  HYPERPOD_AMI_ID            (optional) Pinned Isaac-Sim-compatible base AMI.
-                             Region-specific — never copy an AMI id across regions.
+  FSX_SUBNET_ID              REQUIRED: private FSx/learner subnet.
+  KUBERNETES_VERSION         REQUIRED: deployed EKS minor, 1.31–1.35.
+  HYPERPOD_AMI_ID            REQUIRED: regional AMI verified with the
+                             Kubernetes minor and Isaac Sim image.
   TEARDOWN_TIMEOUT           Seconds to wait for delete-cluster to COMPLETE (default
                              1800). On timeout the script exits 3 and warns that capacity
                              may still be billing — it never reports a false all-clear.
@@ -503,6 +505,17 @@ fi
 [[ "$EVAL_ACTOR_GBS" =~ ^[0-9]+$ && "$EVAL_ACTOR_GBS" -gt 0 ]] || die "EVAL_ACTOR_GBS must be a positive integer (got '$EVAL_ACTOR_GBS')."
 [[ "$EVAL_ACTOR_MBS" =~ ^[0-9]+$ && "$EVAL_ACTOR_MBS" -gt 0 ]] || die "EVAL_ACTOR_MBS must be a positive integer (got '$EVAL_ACTOR_MBS')."
 [[ -n "$REGION" ]] || die "no region — export AWS_REGION before invoking (no baked default)."
+
+if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]]; then
+  for _pin in FSX_SUBNET_ID KUBERNETES_VERSION HYPERPOD_AMI_ID; do
+    [[ -n "${!_pin//[[:space:]]/}" ]] \
+      || die "hyperpod-eks requires ${_pin} for dry-run and execution; reuse the compute pins before starting utility nodes."
+  done
+  case "$KUBERNETES_VERSION" in
+    1.31|1.32|1.33|1.34|1.35) ;;
+    *) die "KUBERNETES_VERSION=$KUBERNETES_VERSION is unsupported. Choose 1.31, 1.32, 1.33, 1.34, or 1.35." ;;
+  esac
+fi
 
 # STAGES validation: non-empty AND every token in 1..4 (an empty/whitespace --stages
 # would otherwise sweep zero stages and print a bogus "PASS"). Enforced for dry-run too.
@@ -1083,6 +1096,10 @@ launch_eval_eks() {
     --context "fsx_capacity_gib=${EKS_FSX_CAPACITY_GIB}"
     --context "kuberay_version=${EKS_KUBERAY_VERSION}"
   )
+  # Preserve the deployed FSx placement when the operator supplies its subnet pin.
+  if [[ -n "$FSX_SUBNET_ID" ]]; then
+    ctx+=( --context "fsx_subnet_id=${FSX_SUBNET_ID}" )
+  fi
   # actor.global_batch_size override. Passed ONLY when it differs from the task-yaml
   # default, so a stack deployed without the key is not churned by a no-op context.
   if [[ "$EVAL_ACTOR_GBS" != "2048" ]]; then
@@ -1163,7 +1180,8 @@ launch_eval() {
     # pre-check and then fail RLinf's assertion on the paid cluster.
     "EVAL_ACTOR_GBS=${EVAL_ACTOR_GBS}"
   )
-  [[ -n "$HYPERPOD_AMI_ID" ]] && envs+=( "HYPERPOD_AMI_ID=${HYPERPOD_AMI_ID}" )
+  envs+=( "FSX_SUBNET_ID=${FSX_SUBNET_ID}" "KUBERNETES_VERSION=${KUBERNETES_VERSION}"
+          "HYPERPOD_AMI_ID=${HYPERPOD_AMI_ID}" )
   if [[ -n "$EVAL_CKPT_VAL" ]]; then
     envs+=( "EVAL_CKPT=${EVAL_CKPT_VAL}" )
   else
