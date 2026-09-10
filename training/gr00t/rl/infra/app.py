@@ -38,6 +38,9 @@ Deploy (cold-start network bootstrap — fresh account with no VPC):
   # read the VpcId output, then deploy the EKS backend with --context vpc_id=<VpcId>
 
 Context parameters:
+  eval_start_gate_timeout - Optional positive seconds; requires mode=eval and eval_run_id.
+                          The eval controller sets this to gate model/simulator startup
+                          until the requested GPU fleet and Ray pods are Ready.
   artifacts_only        - Truthy (1/true/yes) selects ONLY GR00TRLArtifactsStack for
                           eks or hyperpod-eks, even when image_uri is set. Use this
                           to build/stage artifacts before supplying compute inputs.
@@ -287,6 +290,7 @@ elif compute_backend == "eks":
         eval_actor_gbs=app.node.try_get_context("eval_actor_gbs"),
         eval_success_stage=app.node.try_get_context("eval_success_stage"),
         eval_run_id=app.node.try_get_context("eval_run_id"),
+        eval_start_gate_timeout=app.node.try_get_context("eval_start_gate_timeout"),
         task_description=app.node.try_get_context("task_description"),
         eval_inject_noise=app.node.try_get_context("eval_inject_noise"),
         noise_level=app.node.try_get_context("noise_level"),
@@ -359,6 +363,7 @@ elif compute_backend == "hyperpod-eks":
         eval_actor_gbs=app.node.try_get_context("eval_actor_gbs"),
         eval_success_stage=app.node.try_get_context("eval_success_stage"),
         eval_run_id=app.node.try_get_context("eval_run_id"),
+        eval_start_gate_timeout=app.node.try_get_context("eval_start_gate_timeout"),
         task_description=app.node.try_get_context("task_description"),
         eval_inject_noise=app.node.try_get_context("eval_inject_noise"),
         noise_level=app.node.try_get_context("noise_level"),

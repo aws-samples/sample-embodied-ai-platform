@@ -153,6 +153,7 @@ class HyperPodEKSStack(Stack):
         eval_actor_gbs: str = None,
         eval_success_stage: str = None,
         eval_run_id: str = None,
+        eval_start_gate_timeout: str = None,
         task_description: str = None,
         eval_inject_noise: str = None,
         noise_level: str = None,
@@ -1008,6 +1009,7 @@ class HyperPodEKSStack(Stack):
 
         eval_runtime = EvalRuntime(
             self, cluster, training_ns, enabled=is_eval, stage=eval_success_stage,
+            gate_timeout=eval_start_gate_timeout,
             run_id=eval_run_id, bucket=s3_data_bucket, image=image_uri, backend="hyperpod-eks",
         )
         raycluster = cluster.add_manifest(

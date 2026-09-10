@@ -284,6 +284,17 @@ stages by updating the owned RayCluster's head environment and restarting its
 pods. Both backends use this flow. The head stays alive after completion so
 KubeRay does not repeatedly run a finished evaluation.
 
+A separate head-only ConfigMap carries one atomic `{run_id, stage}` start signal.
+The controller leaves it closed while HyperPod retries the active capacity
+request. Readiness requires the requested service instance counts, matching
+Kubernetes nodes with allocatable GPUs, and Ready Ray pods. Only then does the
+controller release that stage. Ray starts before the gate; model and simulator
+loading start after it. The gate closes before each stage transition.
+
+Deployment, capacity waiting and evaluation have separate time limits, all capped
+by one overall deadline. The watchdog uses the same limits. Partial allocations
+stay held during capacity waiting; EKS and storage also remain provisioned.
+
 The first-party driver calls `EmbodiedEvalRunner.evaluate()` and preserves native
 metric logging. It publishes a versioned JSON document directly to S3, containing
 the request identity, terminal status, metrics and completion time. Conditional

@@ -150,6 +150,13 @@ for a dry-run. The controller owns its newly created HyperPod compute, refuses a
 existing cluster, and arms a local teardown watchdog before deployment. Keep the
 same compute pins exported. The head's result-writer role is scoped to
 `rl-eval-results/*`; configure KMS key permissions separately when applicable.
+The controller holds the requested HyperPod fleet while continuous provisioning
+retries allocation. It reports actual instance counts and provisioning events,
+then opens the evaluation start gate only after the complete GPU fleet and Ray
+pods are Ready. `InService` alone does not release evaluation. Partial capacity
+is billable while waiting. Use `--capacity-wait` for the readiness window and
+`--max-total-runtime` for the overall deployment/wait/sweep deadline (default
+three hours); compute cleanup is separately bounded and retains EKS/FSx.
 Full GPU validation of this result path remains pending.
 
 > **Eval mode uses a different worker count.** In eval the head is a g6e eval-learner

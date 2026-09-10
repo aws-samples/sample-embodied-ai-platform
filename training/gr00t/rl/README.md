@@ -319,6 +319,8 @@ Use `--backend eks` for managed node groups, `--model-path` for a base/SFT model
 or `--stages "3 4"` for a subset. The command previews the run; add `--execute`
 after reviewing the deployment inputs. Install `infra/requirements.txt` in the
 Python environment used by `python3`; the caller also needs ECR DescribeImages access.
+Execution checks CDK CLI/library compatibility before deployment. HyperPod also
+requires an AWS CLI v2 with the cluster event APIs and continuous-provisioning inputs.
 
 The controller resolves the ECR image to a digest before deployment. Each stage
 receives an explicit success threshold, checked against the simulator’s applied
@@ -328,11 +330,28 @@ checks its run, stage, checkpoint, image and observed episode count before
 reporting the success rate and Wilson interval. Shared task files stay unchanged.
 The runtime is supplied through a ConfigMap, so this change needs no image rebuild.
 
+HyperPod keeps its requested fleet active while continuous provisioning retries
+allocation. The controller waits for all requested nodes to register usable GPUs
+in Kubernetes and for the Ray pods to become Ready, then starts evaluation
+automatically. An `InService` status alone is insufficient. Provisioning errors
+are printed and saved in the local run directory. This is an active capacity
+request: partial allocations remain held and incur charges while waiting.
+
 The controller deploys once, restarts its Ray pods between stages, and attempts
 compute cleanup on completion, error or timeout. A separate local watchdog starts
-before deployment. `--max-runtime` bounds each stage (including the initial deploy);
-`TEARDOWN_TIMEOUT` bounds cleanup. Results remain in S3 and the printed local run
-directory. Keep the controller host running; its watchdog cannot survive host loss.
+before deployment. The limits are seconds:
+
+| Option | Default | Bounds |
+|---|---:|---|
+| `--setup-timeout` | 5400 | Deployment |
+| `--capacity-wait` | 3600 | GPU and Ray readiness before each stage |
+| `--max-runtime` | 10800 | Evaluation per stage |
+| `--max-total-runtime` | 10800 | Deployment, waiting and all stages combined |
+
+The overall limit always wins; starting another stage never extends it.
+`TEARDOWN_TIMEOUT` separately bounds compute cleanup. Results remain in S3 and the
+printed local run directory. Keep the controller host running; its watchdog
+cannot survive host loss.
 
 HyperPod execution requires the subnet, Kubernetes and AMI pins above and refuses
 an existing HyperPod cluster. EKS execution requires an existing idle stack, checks Kubernetes access and refuses

@@ -193,6 +193,11 @@ class StageTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        for name in ('tool_preflight','wait_for_capacity','set_start_gate'):
+            patcher=patch.object(controller,name)
+            patcher.start();self.addCleanup(patcher.stop)
+
     def settings(self, extra=(), **env):
         return controller.settings(['--backend', 'eks', '--model-path', '/mnt/fsx/models/example', *extra], env=env)
 

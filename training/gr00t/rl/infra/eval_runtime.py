@@ -1,15 +1,19 @@
 """Eval-only pod configuration and S3 permissions for both EKS backends."""
 from pathlib import Path
 import re
+import json
 from aws_cdk import Stack, aws_iam as iam
 
 
 class EvalRuntime:
-    def __init__(self, scope, cluster, namespace, *, enabled, stage, run_id, bucket, image, backend):
+    def __init__(self, scope, cluster, namespace, *, enabled, stage, run_id, bucket, image, backend, gate_timeout=None):
         self.dependencies = []
         self.enabled = enabled
         self.stage = str(stage or "4")
         self.run_id = run_id or ""
+        self.gate_timeout = int(gate_timeout or 0)
+        if self.gate_timeout < 0 or (self.gate_timeout and (not enabled or not self.run_id)):
+            raise ValueError("eval_start_gate_timeout requires mode=eval and eval_run_id")
         if self.stage not in ("1", "2", "3", "4"):
             raise ValueError("eval_success_stage must be 1, 2, 3 or 4")
         if self.run_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", self.run_id):
@@ -30,6 +34,16 @@ class EvalRuntime:
         })
         cm.node.add_dependency(namespace)
         self.dependencies.append(cm)
+        if self.gate_timeout:
+            gate = cluster.add_manifest("EvalStartGateConfigMap", {
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "gr00t-eval-start", "namespace": "training"},
+                "data": {"request.json": json.dumps({"run_id": self.run_id, "stage": None})},
+            })
+            gate.node.add_dependency(namespace)
+            self.dependencies.append(gate)
+            self.env.update(EVAL_START_GATE_PATH="/opt/gr00t-eval-start/request.json",
+                            EVAL_START_GATE_TIMEOUT=str(self.gate_timeout))
         self.service_account = None
         if self.run_id:
             sa = cluster.add_service_account("EvalResultWriter", name="gr00t-eval-result-writer", namespace="training")
@@ -51,6 +65,9 @@ class EvalRuntime:
         workers = [group["template"]["spec"] for group in spec["workerGroupSpecs"]]
         if self.service_account:
             head["serviceAccountName"] = self.service_account
+        if self.gate_timeout:
+            head["volumes"].append({"name": "eval-start", "configMap": {"name": "gr00t-eval-start"}})
+            head["containers"][0]["volumeMounts"].append({"name": "eval-start", "mountPath": "/opt/gr00t-eval-start", "readOnly": True})
         for pod in [head, *workers]:
             pod["volumes"].append({"name": "eval-runtime", "configMap": {"name": "gr00t-eval-runtime"}})
             container = pod["containers"][0]

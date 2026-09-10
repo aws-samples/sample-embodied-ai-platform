@@ -73,6 +73,14 @@ export EMBODIED_PATH="${FSX_MOUNT}/third_party/embodied-ai-platform"
 
 if [ "${MODE:-train}" = "eval" ] && [ -n "${EVAL_RUN_ID:-}" ]; then
     export CONFIG_NAME="${CONFIG_NAME:-isaaclab_ppo_gr00t_assemble_trocar}"
+    if [ -n "${EVAL_START_GATE_PATH:-}" ]; then
+        # Waiting for allocation is not an evaluation attempt. Install the failure
+        # publisher only after this request's start signal arrives.
+        /isaac-sim/python.sh /opt/gr00t-eval/eval_gate.py \
+            --request-file "$EVAL_START_GATE_PATH" --run-id "$EVAL_RUN_ID" \
+            --stage "${EVAL_SUCCESS_STAGE:-4}" \
+            --timeout "${EVAL_START_GATE_TIMEOUT:?Set EVAL_START_GATE_TIMEOUT when EVAL_START_GATE_PATH is set}"
+    fi
     eval_exit() {
         local rc=$?
         trap - EXIT

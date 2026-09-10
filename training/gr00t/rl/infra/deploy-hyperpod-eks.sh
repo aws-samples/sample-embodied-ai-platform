@@ -221,16 +221,6 @@ run() {
   fi
 }
 
-# run_sh(): same guard for a shell string (pipes/redirects). Use sparingly.
-run_sh() {
-  if [[ "$EXECUTE" -eq 1 ]]; then
-    echo "    RUN >> $1"
-    bash -c "$1"
-  else
-    echo "    DRY-RUN >> $1"
-  fi
-}
-
 # =============================================================================
 #  Banner
 # =============================================================================
@@ -303,10 +293,15 @@ else
 fi
 
 # 1d. Required CLIs present.
-for bin in aws cdk kubectl helm git jq; do
+for bin in aws cdk kubectl helm git jq python3; do
   command -v "$bin" >/dev/null 2>&1 || die "Required CLI '$bin' not found on PATH."
 done
-ok "Required CLIs present (aws, cdk, kubectl, helm, git, jq)"
+ok "Required CLIs present (aws, cdk, kubectl, helm, git, jq, python3)"
+if [[ "$EXECUTE" -eq 1 ]]; then
+  python3 "${SCRIPT_DIR}/runbook_preflight.py" --hyperpod
+else
+  echo "    DRY-RUN >> python3 ${SCRIPT_DIR}/runbook_preflight.py --hyperpod"
+fi
 
 # 1e. Caller identity matches the target account.
 CALLER_ACCT="$(aws sts get-caller-identity --query Account --output text 2>/dev/null || true)"
@@ -348,25 +343,23 @@ else
   ok "Skipping p5 'for cluster usage' quota check — learner uses training plan (reserved-capacity quota, ample at 256)."
 fi
 
-# 1g. If the EKS cluster already exists (redeploy), confirm it is ACTIVE and that
-#     the standard add-ons are present. On a first deploy the cluster does not yet
-#     exist — cdk deploy (STEP 3) creates it, so a 'not found' here is expected.
-say "STEP 1g — EKS cluster / add-on preflight (skipped if cluster not yet created)"
-if aws eks describe-cluster --name "$EKS_CLUSTER_NAME" --region "$REGION" >/dev/null 2>&1; then
-  STATUS="$(aws eks describe-cluster --name "$EKS_CLUSTER_NAME" --region "$REGION" --query 'cluster.status' --output text)"
-  [[ "$STATUS" == "ACTIVE" ]] || die "EKS cluster $EKS_CLUSTER_NAME exists but status=$STATUS (need ACTIVE)."
-  ok "EKS cluster $EKS_CLUSTER_NAME is ACTIVE"
-  # VPC CNI (vpc-cni / aws-node) + CoreDNS are standard EKS add-ons and remain
-  # REQUIRED on the HyperPod path (the HyperPod dependencies chart docs — not HyperPod-managed).
-  for addon in vpc-cni coredns; do
-    if aws eks describe-addon --cluster-name "$EKS_CLUSTER_NAME" --addon-name "$addon" --region "$REGION" >/dev/null 2>&1; then
-      ok "EKS add-on present: $addon"
-    else
-      warn "EKS add-on '$addon' not reported via describe-addon — verify aws-node/CoreDNS pods are Running in kube-system."
-    fi
-  done
+# 1g. Initial bring-up requires confirmed HyperPod absence. An existing EKS
+#     foundation must be ACTIVE; only an explicit not-found permits creation.
+say "STEP 1g — HyperPod absence and EKS status preflight"
+if [[ "$EXECUTE" -eq 1 ]]; then
+  _hp_status="$(python3 "${SCRIPT_DIR}/hyperpod_readiness.py" --region "$REGION" \
+    --cluster-name "$HYPERPOD_CLUSTER_NAME" --workers "$NUM_ROLLOUT_WORKERS" --hyperpod-state)"
+  [[ "$_hp_status" == "ABSENT" ]] || die "HyperPod cluster already exists ($_hp_status). This two-pass runbook is for initial bring-up only."
+  # Only ResourceNotFoundException means absent; permissions/network errors fail closed.
+  STATUS="$(python3 "${SCRIPT_DIR}/hyperpod_readiness.py" --region "$REGION" \
+    --eks-name "$EKS_CLUSTER_NAME" --workers "$NUM_ROLLOUT_WORKERS" --eks-state)"
+  case "$STATUS" in
+    ABSENT) ok "EKS cluster not created yet." ;;
+    ACTIVE) ok "EKS cluster is ACTIVE." ;;
+    *) die "EKS cluster status=$STATUS; require ACTIVE or confirmed absence." ;;
+  esac
 else
-  ok "EKS cluster $EKS_CLUSTER_NAME not found yet — will be created by cdk deploy (STEP 3). This is normal for a first deploy."
+  echo "    DRY-RUN >> verify EKS status; only explicit not-found permits initial creation"
 fi
 
 echo ""
@@ -441,6 +434,7 @@ if [[ "$MODE" == "eval" ]]; then
   # This placement assigns one GPU rank per node. Preserve its single-GPU profile.
   CDK_CONTEXT_ARGS+=( --context "rollout_instance_type=ml.g6e.8xlarge" )
   CDK_CONTEXT_ARGS+=( --context "eval_success_stage=${EVAL_SUCCESS_STAGE:-4}" )
+  [[ -n "${EVAL_START_GATE_TIMEOUT:-}" ]] && CDK_CONTEXT_ARGS+=( --context "eval_start_gate_timeout=${EVAL_START_GATE_TIMEOUT}" )
   [[ -n "${EVAL_RUN_ID:-}" ]] && CDK_CONTEXT_ARGS+=( --context "eval_run_id=${EVAL_RUN_ID}" )
   [[ -n "${EVAL_ACTOR_GBS:-}" ]] && CDK_CONTEXT_ARGS+=( --context "eval_actor_gbs=${EVAL_ACTOR_GBS}" )
   # Eval: no p5 learner; head runs on a g6e eval-learner. Pass the model selector.
@@ -459,7 +453,7 @@ else
 fi
 
 # NOTE: run from the infra dir so cdk finds cdk.json / app.py.
-run_sh "cd '${SCRIPT_DIR}' && cdk deploy ${STACK_NAME} ${CDK_CONTEXT_ARGS[*]} --context create_hyperpod_cluster=false --require-approval never"
+( cd "$SCRIPT_DIR" && run cdk deploy "$STACK_NAME" "${CDK_CONTEXT_ARGS[@]}" --context create_hyperpod_cluster=false --require-approval never )
 
 # =============================================================================
 #  STEP 4 — Configure kubectl + install the HyperPod Helm chart
@@ -532,54 +526,25 @@ say "STEP 7 — cdk deploy PHASE 2: add HyperPod CfnCluster (create_hyperpod_clu
 echo "    Adds the SageMaker HyperPod CfnCluster + instance groups. The EKS orchestrator"
 echo "    now has the deps chart, so the cluster stabilizes instead of failing"
 echo "    'missing required dependencies'. ~depends on node provisioning."
-run_sh "cd '${SCRIPT_DIR}' && cdk deploy ${STACK_NAME} ${CDK_CONTEXT_ARGS[*]} --context create_hyperpod_cluster=true --require-approval never"
+( cd "$SCRIPT_DIR" && run cdk deploy "$STACK_NAME" "${CDK_CONTEXT_ARGS[@]}" --context create_hyperpod_cluster=true --require-approval never )
 
-# =============================================================================
-#  STEP 8 — Post-deploy verification (read-only)
-# =============================================================================
-say "STEP 8 — Post-deploy verification"
-echo "    Run these checks (read-only) once HyperPod nodes finish joining (~min):"
-echo ""
-echo "    # 7a. HyperPod cluster InService"
-echo "    aws sagemaker describe-cluster --cluster-name ${HYPERPOD_CLUSTER_NAME} \\"
-echo "        --region ${REGION} --query 'ClusterStatus'"
-echo ""
-echo "    # 7b. HyperPod nodes joined EKS with sagemaker.amazonaws.com/* labels"
-echo "    kubectl get nodes -L sagemaker.amazonaws.com/node-health-status,node-role"
-if [[ "$MODE" == "eval" ]]; then
-  echo "    #   expect: node-role=eval-learner (1) and node-role=rollout (${NUM_ROLLOUT_WORKERS}), all g6e,"
-  echo "    #           node-health-status=Schedulable (NO p5 learner in eval mode)"
+# Report actual readiness, not just acceptance by CloudFormation. The evaluation
+# controller performs the bounded wait and owns teardown when invoked through it.
+say "STEP 8 — GPU readiness"
+if [[ "$EXECUTE" -eq 1 && "${HYPERPOD_DEFER_READINESS:-0}" != "1" ]]; then
+  _ready_rc=0
+  python3 "${SCRIPT_DIR}/hyperpod_readiness.py" --region "$REGION" --mode "$MODE" \
+    --workers "$NUM_ROLLOUT_WORKERS" --image-id "$HYPERPOD_AMI_ID" || _ready_rc=$?
+  case "$_ready_rc" in
+    0) ok "Requested GPU nodes are allocated and usable by Kubernetes." ;;
+    2) warn "Infrastructure deployed; GPU readiness is pending. Continuous provisioning is still acquiring capacity."
+       echo "    Use eval-checkpoint.sh for bounded waiting, automatic evaluation start and compute cleanup." ;;
+    *) die "Could not verify readiness. Resources remain deployed; inspect the API error and release capacity if abandoning the run." ;;
+  esac
+elif [[ "$EXECUTE" -eq 1 ]]; then
+  ok "Infrastructure deployed; the evaluation controller will verify capacity and release its start gate."
 else
-  echo "    #   expect: nodes labeled node-role=learner (1) and node-role=rollout (${NUM_ROLLOUT_WORKERS}),"
-  echo "    #           node-health-status=Schedulable"
+  echo "    DRY-RUN >> report actual HyperPod counts, provisioning events, and Kubernetes GPU readiness"
 fi
-echo ""
-echo "    # 7c. HyperPod Helm chart landed (immutable aws-hyperpod ns + plugins)"
-echo "    kubectl get ns aws-hyperpod"
-echo "    kubectl get pods -n kube-system | grep -Ei 'device-plugin|efa|health|training-operator'"
-echo ""
-echo "    # 7d. KubeRay operator >= 1.2.0"
-echo "    kubectl get deploy -n ${KUBERAY_NAMESPACE} kuberay-operator -o jsonpath='{.spec.template.spec.containers[0].image}'; echo"
-echo ""
-echo "    # 7e. RayCluster pods scheduled onto the right nodes (nodeSelector node-role)"
-echo "    kubectl get pods -n training -o wide"
-echo "    kubectl get raycluster -n training gr00t-rl-training"
-echo ""
-echo "    # 7f. FSx PVC bound + mount works"
-echo "    kubectl get pvc -n training fsx-training-pvc"
-echo "    HEAD=\$(kubectl get pods -n training -l ray-role=head -o name | head -1)"
-echo "    kubectl exec -n training \"\$HEAD\" -- ls /mnt/fsx/third_party/"
-echo ""
-echo "    # 7g. GPUs visible on the learner (driver from DLAMI, plugin from HyperPod chart)"
-echo "    kubectl exec -n training \"\$HEAD\" -- nvidia-smi"
-
-# =============================================================================
-#  Done
-# =============================================================================
-say "Runbook complete."
-if [[ "$EXECUTE" -eq 1 ]]; then
-  ok "EXECUTE mode finished. Verify the STEP 8 checks, then monitor training."
-else
-  echo "    DRY-RUN finished — no resources were created. Re-run with --execute to deploy."
-fi
+say "Infrastructure runbook finished. GPU readiness is a separate checked state."
 echo "    Temp workdir: ${WORKDIR} (contains the cloned HyperPod chart)."

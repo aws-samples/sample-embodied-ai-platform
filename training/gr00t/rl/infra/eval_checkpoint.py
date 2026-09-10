@@ -38,7 +38,10 @@ def settings(argv=None, env=None):
     payload.add_argument("--model-path")
     parser.add_argument("--n", type=positive, default=64)
     parser.add_argument("--stages", default="1 2 3 4")
-    parser.add_argument("--max-runtime", type=positive, default=positive(env.get("MAX_RUNTIME", "10800")), help="Seconds per stage, including initial deploy")
+    parser.add_argument("--max-runtime", type=positive, default=positive(env.get("MAX_RUNTIME", "10800")), help="Maximum evaluation seconds per stage, bounded by --max-total-runtime")
+    parser.add_argument("--capacity-wait", type=positive, default=positive(env.get("CAPACITY_WAIT", "3600")), help="Seconds to wait for the complete GPU fleet and ready Ray pods")
+    parser.add_argument("--setup-timeout", type=positive, default=positive(env.get("SETUP_TIMEOUT", "5400")), help="Maximum seconds for deployment")
+    parser.add_argument("--max-total-runtime", type=positive, default=positive(env.get("MAX_TOTAL_RUNTIME", "10800")), help="Overall seconds for setup, capacity acquisition and evaluation; cleanup is separately bounded")
     parser.add_argument("--ref", default="100,93.75,85.9,78.1", help="Four reference percentages; reported with Wilson intervals")
     parser.add_argument("--execute", action="store_true")
     a = parser.parse_args(argv)
@@ -146,7 +149,8 @@ def hp_state(sm):
 def deploy_command(a):
     stage = a.stages[0]
     overrides = dict(AWS_REGION=a.region, AWS_DEFAULT_REGION=a.region, CDK_DEFAULT_REGION=a.region,
-                     MODE="eval", IMAGE_URI=a.image, CONFIG_NAME=a.config, EVAL_TOTAL_ENVS=str(a.n),
+                     MODE="eval", IMAGE_URI=a.image, CONFIG_NAME=a.config,
+                     EVAL_START_GATE_TIMEOUT=str(a.max_total_runtime), HYPERPOD_DEFER_READINESS="1", EVAL_TOTAL_ENVS=str(a.n),
                      EVAL_ACTOR_GBS=str(a.gbs), EVAL_SUCCESS_STAGE=str(stage), EVAL_RUN_ID=a.run_id,
                      NUM_ROLLOUT_WORKERS=str(a.workers), PPO_MODE="sync")
     if hasattr(a, "kubeconfig"):
@@ -161,6 +165,7 @@ def deploy_command(a):
                    fsx_capacity_gib=a.env.get("EKS_FSX_CAPACITY_GIB", "1200"),
                    kuberay_version=a.env.get("EKS_KUBERAY_VERSION", "1.1.0"),
                    eval_actor_gbs=a.gbs, eval_success_stage=stage, eval_run_id=a.run_id,
+                   eval_start_gate_timeout=a.max_total_runtime,
                    capacity_reservation_id=a.env.get("CAPACITY_RESERVATION_ID", ""))
     context["eval_ckpt"] = a.path if a.kind == "checkpoint" else ""
     context["model_path"] = a.path if a.kind == "model" else a.env.get("MODEL_PATH", "")
@@ -369,6 +374,7 @@ def watchdog(state_path):
 
 
 def transition(a, stage, deadline, state_path):
+    set_start_gate(a, None, deadline, state_path)
     raw = command(a, kube(a, "get", "raycluster", RAY_CLUSTER, "-o", "json"), deadline, capture=True)
     manifest = json.loads(raw)
     path = "/spec/headGroupSpec/template/spec/containers/0/env"
@@ -405,6 +411,82 @@ def retry_transient(operation, deadline):
         time.sleep(5)
 
 
+def tool_preflight(a):
+    # cdk.json synthesizes with python3 from PATH, which can differ from the
+    # interpreter used to invoke this controller directly.
+    subprocess.run(["python3", str(INFRA / "runbook_preflight.py"),
+                    *(["--hyperpod"] if a.backend == "hyperpod-eks" else [])],
+                   env=a.env, check=True, timeout=150)
+
+
+def set_phase(state_path, phase, timeout, overall_deadline):
+    deadline = min(overall_deadline, time.monotonic() + timeout)
+    if deadline <= time.monotonic():
+        raise TimeoutError("overall evaluation deadline reached")
+    state = json.loads(state_path.read_text())
+    state.update(phase=phase, deadline=min(state["hard_deadline"], time.time() + deadline - time.monotonic()))
+    save_state(state_path, state)
+    print(f"Phase: {phase}; up to {int(deadline-time.monotonic())}s remaining in this phase", flush=True)
+    return deadline
+
+
+def set_start_gate(a, stage, deadline, state_path):
+    raw = command(a, kube(a, "get", "configmap", "gr00t-eval-start", "-o", "json"), deadline, capture=True)
+    current = json.loads(raw)["data"]["request.json"]
+    if json.loads(current).get("run_id") != a.run_id:
+        raise RuntimeError("start gate belongs to another evaluation request")
+    update = json.dumps({"run_id": a.run_id, "stage": stage})
+    patch = [{"op": "test", "path": "/data/request.json", "value": current},
+             {"op": "replace", "path": "/data/request.json", "value": update}]
+    command(a, kube(a, "patch", "configmap", "gr00t-eval-start", "--type=json", "-p", json.dumps(patch)), deadline, state_path=state_path)
+
+
+def ready_ray_pods(document, a, stage):
+    ready = {"head": 0, "worker": 0}
+    for pod in document.get("items", []):
+        if pod.get("metadata", {}).get("deletionTimestamp") or pod.get("status", {}).get("phase") != "Running":
+            continue
+        if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in pod.get("status", {}).get("conditions", [])):
+            continue
+        role = pod.get("metadata", {}).get("labels", {}).get("ray-role")
+        if role not in ready:
+            continue
+        containers = pod.get("spec", {}).get("containers", [])
+        if not containers or containers[0].get("image") != a.image:
+            continue
+        if role == "head":
+            env = {v["name"]: v.get("value") for v in containers[0].get("env", [])}
+            if env.get("EVAL_RUN_ID") != a.run_id or env.get("EVAL_SUCCESS_STAGE") != str(stage):
+                continue
+        ready[role] += 1
+    return ready["head"] == 1 and ready["worker"] == a.workers, ready
+
+
+def wait_for_capacity(a, aws, stage, deadline, directory, state_path):
+    from hyperpod_readiness import Monitor, TransientApiError, run_json
+    if a.backend == "hyperpod-eks":
+        monitor = Monitor(region=a.region, cluster_name=HP_CLUSTER, eks_name=a.cluster, kubeconfig=a.kubeconfig,
+                          expected={"eval-learner": 1, "rollout": a.workers}, image_id=a.env["HYPERPOD_AMI_ID"],
+                          evidence=directory / "capacity")
+        monitor.wait(deadline)
+    # Ray starts before the head's evaluation gate. Requiring Ready pods therefore
+    # tests scheduling/image pull/GCS without starting the simulator on a partial fleet.
+    while time.monotonic() < deadline:
+        try:
+            pods = run_json(kube(a, "get", "pods", "-l", f"ray.io/cluster={RAY_CLUSTER}", "-o", "json"),
+                            timeout=deadline-time.monotonic(), environment=a.env)
+        except TransientApiError as exc:
+            print(f"Ray readiness API retry: {exc}", flush=True)
+            time.sleep(min(10, max(0, deadline-time.monotonic())))
+            continue
+        is_ready, counts = ready_ray_pods(pods, a, stage)
+        print(f"Ray pods ready: head {counts['head']}/1, workers {counts['worker']}/{a.workers}", flush=True)
+        if is_ready:
+            return
+        time.sleep(min(10, max(0, deadline-time.monotonic())))
+    raise TimeoutError("GPU/Ray readiness deadline reached; evaluation was not started")
+
+
 def report(a, results):
     print("Stage | Successes | Rate | Wilson 95% CI | Configured ref | Ref above CI?")
     short = []
@@ -422,6 +504,7 @@ def report(a, results):
 
 
 def execute(a):
+    tool_preflight(a)
     aws = clients(a)
     if aws["sts"].get_caller_identity()["Account"] != a.account:
         raise RuntimeError("AWS identity does not match CDK_DEFAULT_ACCOUNT")
@@ -455,11 +538,11 @@ def execute(a):
             aws["s3"].head_object(Bucket=a.bucket, Key=key, ExpectedBucketOwner=a.account)
         elif not aws["s3"].list_objects_v2(Bucket=a.bucket, Prefix=key+"/", MaxKeys=1, ExpectedBucketOwner=a.account).get("Contents"):
             raise RuntimeError("model prefix is empty")
-    if input(f"Type 'eval-checkpoint' to confirm {len(a.stages)} stages on {a.workers+1} nodes, up to {a.max_runtime*len(a.stages)}s plus cleanup: ") != "eval-checkpoint":
+    if input(f"Type 'eval-checkpoint' to confirm {len(a.stages)} stages on {a.workers+1} nodes, overall limit {a.max_total_runtime}s (capacity wait up to {a.capacity_wait}s) plus cleanup: ") != "eval-checkpoint":
         raise RuntimeError("confirmation mismatch")
     state_path = directory / "state.json"
-    state = dict(pid=os.getpid(), child_pgid=None, released=False,
-                 deadline=time.time()+a.max_runtime, hard_deadline=time.time()+a.max_runtime*len(a.stages), settings={**vars(a), "env": {k: v for k, v in a.env.items() if k.startswith("EKS_")}})
+    state = dict(pid=os.getpid(), child_pgid=None, released=False, phase="setup",
+                 deadline=time.time()+min(a.setup_timeout, a.max_total_runtime), hard_deadline=time.time()+a.max_total_runtime, settings={**vars(a), "env": {k: v for k, v in a.env.items() if k.startswith("EKS_")}})
     save_state(state_path, state)
     with (directory / "watchdog.log").open("w") as log:
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watchdog", str(state_path)],
@@ -469,8 +552,9 @@ def execute(a):
         raise InterruptedError(f"received signal {signum}")
     old_handlers = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
     results = []
+    overall_deadline = time.monotonic() + max(0, state["hard_deadline"]-time.time())
     try:
-        deadline = time.monotonic() + a.max_runtime
+        deadline = set_phase(state_path, "setup", a.setup_timeout, overall_deadline)
         # CDK/deploy operate only after the watchdog and finally cleanup are armed.
         command(a, deploy_command(a), deadline, state_path=state_path)
         command(a, kubeconfig_command(a, aws), deadline, state_path=state_path)
@@ -480,11 +564,13 @@ def execute(a):
             for name, desired in nodegroups(a, aws):
                 resize(a, aws, name, desired, deadline)
         for index, stage in enumerate(a.stages):
+            deadline = set_phase(state_path, f"stage-{stage}:capacity", a.capacity_wait, overall_deadline)
             if index:
-                deadline = time.monotonic() + a.max_runtime
-                state = json.loads(state_path.read_text()); state["deadline"] = time.time() + a.max_runtime
-                save_state(state_path, state)
                 transition(a, stage, deadline, state_path)
+            wait_for_capacity(a, aws, stage, deadline, directory, state_path)
+            deadline = set_phase(state_path, f"stage-{stage}:evaluation", a.max_runtime, overall_deadline)
+            set_start_gate(a, stage, deadline, state_path)
+            print(f"Starting stage {stage} on the acquired fleet", flush=True)
             req = expected(a, stage)
             print(f"Waiting for s3://{a.bucket}/{contract.key_for(req)}", flush=True)
             while time.monotonic() < deadline:
@@ -523,7 +609,9 @@ def main(argv=None):
         command(a, deploy_command(a), 0)
         for stage in a.stages:
             print(f"Stage {stage}: explicit success_stage={stage}; poll s3://{a.bucket or '<S3_DATA_BUCKET>'}/{contract.key_for(expected(a, stage))}")
-        print("After each completed stage: update the owned RayCluster stage and restart its pods.")
+        print(f"Wait up to {a.capacity_wait}s for actual capacity and Ready Ray pods; then release the evaluation gate automatically.")
+        print(f"Overall deadline: {a.max_total_runtime}s across deployment, waiting and all stages; partial nodes remain allocated while waiting.")
+        print("After each completed stage: close the start gate, update stage, restart Ray pods, and reopen only when ready.")
         print("Finally: delete owned HyperPod cluster and confirm absence." if a.backend == "hyperpod-eks" else "Finally: scale eval/rollout nodegroups to zero and verify instance termination.")
         print("EKS control plane, FSx and other persistent stack resources are retained.")
 
