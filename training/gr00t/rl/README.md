@@ -345,7 +345,8 @@ before deployment. The limits are seconds:
 
 The overall limit always wins; starting another stage never extends it.
 `TEARDOWN_TIMEOUT` defaults to 3600 seconds for standard EKS and 1800 for
-HyperPod. It bounds compute cleanup from its first attempt;
+HyperPod. Cleanup requests begin immediately; this budget covers confirmation
+of release from the first cleanup attempt;
 retries and watchdog takeover share that deadline. During cleanup, the work
 deadline no longer raises an alarm. An exit-zero execution means every requested
 stage completed and compute release was verified. `--ref "100,93.75,85.9,78.1"`
@@ -372,13 +373,14 @@ The producer uses conditional S3 writes. The bucket remains linked to FSx, so
 external writes to `/mnt/fsx/rl-eval-results/` can still alter those objects; keep
 that directory reserved for evaluation results.
 
-Operational checks covered the following two-node L40S profiles at N=8:
+Separate operational checks covered the following two-node L40S profiles at N=8:
 
 | Backend | Observed platform | Coverage |
 |---|---|---|
 | Standard EKS | Kubernetes 1.35, kubelet 1.35.7, driver 580.178.04 | Fresh EKS/FSx foundation, checkpoint stages 1–4, S3/IRSA/logging, allocated-node cancellation and verified compute release |
 | HyperPod EKS | Kubernetes 1.35, kubelet 1.35.2, driver 580.167.08 | Checkpoint stages 1–4 from a prepared foundation, S3/IRSA, partial-allocation cancellation and verified compute release |
 
+The HyperPod row records the earlier prepared-foundation qualification.
 These checks use a prepared image and staged bucket. They qualify the operational
 workflow, not convergence or other fleet profiles. Standard EKS used the explicit
 node release `1.35.7-20260903`; recheck availability and compatibility when choosing
