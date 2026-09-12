@@ -78,6 +78,14 @@ class SageMakerTests(unittest.TestCase):
         self.assertEqual(payload["Environment"]["RAY_memory_usage_threshold"], "0.99")
         self.assertNotIn("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", payload["Environment"])
         self.assertNotIn("SM_JOB_NAME", payload["Environment"])
+        self.assertNotIn("MODEL_PATH", payload["Environment"])
+        args.model_path = "/mnt/fsx/models/example-sft"
+        submit.validate_args(args)
+        self.assertEqual(submit.build_payload(args)["Environment"]["MODEL_PATH"], args.model_path)
+        args.model_path = "relative/model"
+        with self.assertRaisesRegex(ValueError, "model-path"):
+            submit.validate_args(args)
+        args.model_path = None
         args.job_name = "-invalid-name"
         with self.assertRaisesRegex(ValueError, "job-name"):
             submit.validate_args(args)
@@ -137,12 +145,15 @@ class SageMakerTests(unittest.TestCase):
             with patch.object(runtime, 'Path', side_effect=local_path), patch.object(runtime.signal, 'signal'), \
                  patch.object(runtime, 'resolve_host', return_value='127.0.0.1'), \
                  patch.object(runtime.subprocess, 'run') as run_command, patch.object(runtime.subprocess, 'Popen', return_value=child), \
-                 patch.dict(os.environ, {'NUM_ROLLOUT_WORKERS': '2', 'TRAINING_JOB_NAME': 'example-job', 'GR00T_RUNTIME_SECONDS': '30'}):
+                 patch.dict(os.environ, {'NUM_ROLLOUT_WORKERS': '2', 'TRAINING_JOB_NAME': 'example-job',
+                                         'GR00T_RUNTIME_SECONDS': '30', 'LEARNER_GPUS': '4'}):
                 self.assertEqual(runtime.main(), 7)
             self.assertEqual((root / 'mnt/fsx').resolve(), channel)
             self.assertEqual(json.loads((channel / 'rl-training/status/example-job/terminal.json').read_text())['exit_code'], 7)
             self.assertIn('status 7', (root / 'opt/ml/output/failure').read_text())
             self.assertEqual(run_command.call_count, 2)  # Ray start and stop
+            self.assertIn("--num-gpus=4", run_command.call_args_list[0].args[0])
+            self.assertNotIn("--num-gpus=8", run_command.call_args_list[0].args[0])
 
     def test_startup_failure_is_reported_without_shared_filesystem(self):
         with tempfile.TemporaryDirectory() as directory:

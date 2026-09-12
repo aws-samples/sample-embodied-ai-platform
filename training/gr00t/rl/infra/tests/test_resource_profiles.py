@@ -103,7 +103,7 @@ class ResourceProfileTests(unittest.TestCase):
             trainer.parent.mkdir(parents=True)
             trainer.write_text('import os,pathlib\np=pathlib.Path(os.environ["CALLS"]);p.write_text(p.read_text()+"call\\n" if p.exists() else "call\\n")\nraise SystemExit(int(os.environ["TRAINER_EXIT"]))\n')
             python = root / "python.sh"
-            python.write_text('#!/bin/bash\nif [[ "$1" == "-c" && "$2" == "import ray;"* ]]; then echo 3; else exec ' + sys.executable + ' "$@"; fi\n')
+            python.write_text('#!/bin/bash\nif [[ "${FAIL_RESULT_WRITE:-0}" == "1" && "$1" == "-" && "$2" == *"/rl-training/results/"* ]]; then exit 71; elif [[ "$1" == "-c" && "$2" == "import ray;"* ]]; then echo 3; else exec ' + sys.executable + ' "$@"; fi\n')
             python.chmod(0o755)
             nvidia = root / "nvidia-smi"
             nvidia.write_text('#!/bin/sh\nexec sleep 60\n'); nvidia.chmod(0o755)
@@ -111,21 +111,30 @@ class ResourceProfileTests(unittest.TestCase):
             text = (ROOT / "docker/entrypoint-eks.sh").read_text()
             text = text.replace('/isaac-sim/python.sh', str(python)).replace('FSX_MOUNT="/mnt/fsx"', f'FSX_MOUNT="{fsx}"').replace('/tmp/rlinf_config_eks', str(root / 'config-copy'))
             script.write_text(text)
-            for exit_code in (0, 7):
-                run_id = f"test-{exit_code}"
-                calls = root / f"calls-{exit_code}"
+            for exit_code, failed_write in ((0, False), (7, False), (0, True)):
+                run_id = f"test-{exit_code}-{int(failed_write)}"
+                calls = root / f"calls-{run_id}"
                 env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], NODE_ROLE='learner',
                            NUM_ROLLOUT_WORKERS='2', LEARNER_GPUS='4', MICRO_BATCH_SIZE='8', ENVS_PER_WORKER='2',
-                           TRAIN_RUN_ID=run_id, TRAIN_HOLD_AFTER_EXIT='true', TRAINER_EXIT=str(exit_code), CALLS=str(calls), PPO_MODE='sync')
+                           TRAIN_RUN_ID=run_id, TRAIN_HOLD_AFTER_EXIT='true', TRAINER_EXIT=str(exit_code), CALLS=str(calls),
+                           PPO_MODE='sync', FAIL_RESULT_WRITE=str(int(failed_write)))
                 with (root / f'log-{exit_code}').open('w') as log:
                     proc = subprocess.Popen(['bash', str(script)], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 try:
                     deadline = time.monotonic() + 20
                     result = fsx / f'rl-training/results/isaaclab_ppo_gr00t_assemble_trocar_eks_train/{run_id}/training-result.json'
                     while not result.exists() and proc.poll() is None and time.monotonic() < deadline:
+                        if failed_write and "Training finished" in (root / f'log-{exit_code}').read_text():
+                            break
                         time.sleep(.1)
-                    self.assertTrue(result.exists(), (root / f'log-{exit_code}').read_text())
-                    self.assertEqual(json.loads(result.read_text())['exit_code'], exit_code)
+                    log_text = (root / f'log-{exit_code}').read_text()
+                    self.assertIn(f"TRAINING_PROCESS_EXIT {exit_code}", log_text)
+                    if failed_write:
+                        self.assertFalse(result.exists())
+                        self.assertIn("ERROR: training terminal result could not be written", log_text)
+                    else:
+                        self.assertTrue(result.exists(), log_text)
+                        self.assertEqual(json.loads(result.read_text())['exit_code'], exit_code)
                     self.assertIsNone(proc.poll(), 'Head must remain alive until external cleanup')
                     self.assertEqual(calls.read_text(), 'call\n')
                 finally:

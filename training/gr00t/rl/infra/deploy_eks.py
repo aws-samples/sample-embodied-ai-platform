@@ -74,7 +74,7 @@ def settings(argv=None, environment=None):
     context.update(compute_backend="eks", eks_stack_name=stack, eks_cluster_name=cluster,
                    kubernetes_version=minor, node_ami_release=release, kuberay_version=operator,
                    mode=mode, provision_nodes=str(args.provision_nodes).lower())
-    profile = resource_profiles.profile(context.get("resource_profile", "full"))
+    profile = resource_profiles.profile(context.get("resource_profile", "full"), context.get("learner_instance_type"))
     context.setdefault("num_rollout_workers", str(profile.rollout_workers)); context.setdefault("fsx_capacity_gib", "1200")
     if int(context["num_rollout_workers"]) < 1:
         raise ValueError("num_rollout_workers must be positive")
@@ -105,6 +105,9 @@ def main(argv=None):
            for service in ("sts", "eks", "ec2", "fsx", "autoscaling", "cloudformation", "ecr")}
     if aws["sts"].get_caller_identity()["Account"] != a.account:
         raise RuntimeError("AWS identity differs from CDK_DEFAULT_ACCOUNT")
+    shape = eks_preflight.training_shape(a.context, aws["ec2"])
+    if shape:
+        print(f"EC2 training shape verified: {shape['InstanceType']} (capacity not established)")
     from eval_checkpoint import pin_image
     a.image = pin_image(a, aws["ecr"])
     a.context["image_uri"] = a.image

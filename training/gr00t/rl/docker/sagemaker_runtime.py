@@ -135,7 +135,10 @@ def run():
         current_ip = resolve_host(config["current_host"])
         args = [f"--node-ip-address={current_ip}", "--disable-usage-stats"]
         if role == "learner":
-            args += ["--head", "--port=6379", "--num-gpus=8"]
+            learner_gpus = int(os.environ.get("LEARNER_GPUS", "8"))
+            if learner_gpus < 1:
+                raise ValueError("LEARNER_GPUS must be positive")
+            args += ["--head", "--port=6379", f"--num-gpus={learner_gpus}"]
         else:
             address = resolve_host(head)
             end = min(time.monotonic() + 600, deadline)

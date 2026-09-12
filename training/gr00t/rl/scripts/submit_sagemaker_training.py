@@ -38,6 +38,7 @@ def build_payload(args):
             "MAX_EPOCHS": str(args.max_epochs), "SAVE_INTERVAL": str(args.save_interval),
             "GR00T_RUNTIME_SECONDS": str(args.max_runtime_seconds),
             "NCCL_IB_DISABLE": "1", "RAY_memory_usage_threshold": "0.99",
+            **({"MODEL_PATH": args.model_path} if args.model_path else {}),
         },
         "InputDataConfig": [{
             "ChannelName": "training",
@@ -63,6 +64,7 @@ def parser():
     p.add_argument("--max-runtime-seconds", type=int, default=7200)
     p.add_argument("--volume-size", type=int, default=200)
     p.add_argument("--config-name", default="isaaclab_ppo_gr00t_assemble_trocar")
+    p.add_argument("--model-path", help="Starting model directory inside the mounted FSx filesystem")
     p.add_argument("--execute", action="store_true", help="Submit the displayed job (billable)")
     return p
 
@@ -100,6 +102,8 @@ def validate_args(args):
         raise ValueError("--job-name must be 1..63 alphanumeric/hyphen characters and start/end with alphanumeric")
     if not args.fsx_directory.startswith("/") or not args.s3_output.startswith("s3://"):
         raise ValueError("Use an absolute FSx directory and s3:// output URI")
+    if args.model_path and not args.model_path.startswith("/mnt/fsx/"):
+        raise ValueError("--model-path must be a directory under /mnt/fsx/")
 
 
 def main():

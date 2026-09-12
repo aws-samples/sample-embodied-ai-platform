@@ -1,21 +1,16 @@
 #!/usr/bin/env bash
 #
-# stage-s3-eks.sh — fail-closed S3 staging for the EKS/FSx-Lustre backend.
+# stage-s3-eks.sh — S3 staging for the shared FSx inputs.
 #
-# Populates the S3 data bucket that the EKS stack's FSx-Lustre DRA lazily imports
+# Populates the S3 data bucket that each backend's FSx-Lustre DRA lazily imports
 # from. It clones the pinned third-party repos, APPLIES the RLinf _broadcast patch
 # (patches/RLinf-649e7579-broadcast-raise.patch) to the RLinf checkout, downloads
 # the RL model, clones the pinned i4h-workflows tree (and overlays our custom RL
 # config) into the layout entrypoint-eks.sh expects, and uploads everything to
 # s3://$S3_DATA_BUCKET/{third_party,models,workflows}/.
 #
-# Stage shared FSx inputs for the supported compute backends.
-#   1. It FAILS CLOSED. The EFS buildspec masks checkout failures with `|| true`; this
-#      script does NOT — a failed clone/checkout/patch aborts the run non-zero so a
-#      half-staged bucket can never silently ship.
-#   2. It APPLIES the _broadcast patch (the EFS buildspec historically did not). The
-#      RLinf pin stays at 649e7579; the patch is applied at stage time (see the patch
-#      header + the deploy-eks-training SKILL "Stage Data to S3 (EKS)" step).
+# A failed clone, checkout or patch aborts staging. The RLinf pin remains
+# 649e7579; the _broadcast patch is applied before upload.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 #  SAFETY MODEL — READ THIS FIRST
@@ -182,8 +177,7 @@ if [[ "$EXECUTE" -eq 1 ]]; then
 fi
 
 # =============================================================================
-#  clone_at(): fail-closed clone + checkout at an exact SHA. Unlike the EFS
-#  buildspec, NO `|| true` — a failed clone/checkout aborts the run non-zero.
+#  clone_at(): clone + checkout at an exact SHA; either failure aborts staging.
 #  Uses a treeless partial clone (--filter=blob:none) so any SHA is checkout-able
 #  ("shallow-ish": full commit graph, blobs fetched lazily) without a full history.
 # =============================================================================

@@ -6,8 +6,33 @@ from pathlib import Path
 
 from botocore.exceptions import ClientError
 import platform_config as config
+import resource_profiles
 
 CRDS = ("rayclusters.ray.io", "rayjobs.ray.io", "rayservices.ray.io")
+
+
+def training_shape(context, ec2):
+    """Check hardware against the training pod before any deployment request."""
+    if context["mode"] != "train":
+        return
+    profile = resource_profiles.profile(
+        context.get("resource_profile", "full"), context.get("learner_instance_type"))
+    instance_type = context.get("learner_instance_type") or profile.learner_instance_type
+    rows = ec2.describe_instance_types(InstanceTypes=[instance_type])["InstanceTypes"]
+    if len(rows) != 1 or rows[0]["InstanceType"] != instance_type:
+        raise RuntimeError("EC2 did not return the requested learner instance type")
+    actual = rows[0]
+    gpus = sum(gpu["Count"] for gpu in actual.get("GpuInfo", {}).get("Gpus", []))
+    if gpus != profile.learner_gpus:
+        raise RuntimeError(
+            f"{instance_type} has {gpus} GPUs; resource_profile="
+            f"{context.get('resource_profile', 'full')} requires {profile.learner_gpus}. "
+            "Select a matching training profile before deployment."
+        )
+    if (actual["VCpuInfo"]["DefaultVCpus"] < int(profile.cpu_request)
+            or actual["MemoryInfo"]["SizeInMiB"] < int(profile.memory_request.removesuffix("Gi")) * 1024):
+        raise RuntimeError(f"{instance_type} cannot fit the training pod's CPU/memory requests")
+    return actual
 
 
 def optional(client, operation, missing, **kwargs):

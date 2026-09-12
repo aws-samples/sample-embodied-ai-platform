@@ -29,9 +29,9 @@ that fit those requests; the configured worker does not fit a `g6e.4xlarge`.
 - AWS credentials with permissions to deploy the stacks, and sufficient GPU
   quotas for the chosen fleet. EKS uses EC2 quotas; HyperPod uses separate
   SageMaker cluster-usage quotas. Quota does not guarantee capacity.
-- For EKS and HyperPod, a VPC with private subnets in at least two availability
-  zones and outbound access through NAT. Choose subnets that support the required
-  services and instance types.
+- A VPC with private subnets and outbound access through NAT. EKS and HyperPod
+  require subnets in at least two availability zones. Choose subnets that support
+  the required services and instance types.
 - An S3 data bucket in the same region as ECR, the VPC, and FSx.
 
 For G-family EKS nodes, check **Running On-Demand G and VT instances**
@@ -227,6 +227,9 @@ Prepare the same image and S3 data with `--backend sagemaker`, then deploy its
 storage and execution role:
 
 ```bash
+export VPC_ID='<vpc-id>'
+export FSX_SUBNET_ID='<private-subnet-id>'
+
 cdk deploy GR00TRLSageMakerStack --context compute_backend=sagemaker \
   --context "vpc_id=$VPC_ID" --context "fsx_subnet_id=$FSX_SUBNET_ID" \
   --context "s3_data_bucket=$S3_DATA_BUCKET" --context "image_uri=$IMAGE_URI"
@@ -239,6 +242,9 @@ The submission command previews a direct `CreateTrainingJob` request. Add
 four `ml.g6e.8xlarge` rollout hosts, a two-iteration training limit, and a two-hour
 runtime limit. These are SageMaker Training quotas, separate from HyperPod.
 Use `describe-training-job` and `stop-training-job` to monitor or stop the job.
+The submission script supports this fixed instance layout; other learner shapes
+need a separate qualification. Add `--model-path /mnt/fsx/models/<model-directory>`
+to select an SFT starting point instead of the staged RL snapshot.
 
 The container reads SageMaker's resource configuration to assign hosts and form
 Ray, then runs the shared PPO entrypoint. FSx is mounted as the `training` channel
@@ -285,6 +291,9 @@ when training from SFT rather than the staged RL snapshot.
 
 The default learner is an on-demand `g6e.48xlarge`. To use a p5 Capacity Block,
 supply both `learner_instance_type=p5.48xlarge` and `capacity_reservation_id`.
+Before deployment, the wrapper checks the selected learner's GPU count, CPU and
+memory against the profile using EC2 `DescribeInstanceTypes`. This checks fit;
+only a real allocation establishes capacity.
 
 ### Small PPO smoke profile
 
@@ -463,6 +472,17 @@ outlive the compute stack. Set `enable_cloudwatch_logs=false` to disable it.
 See [Monitoring and recovery](ARCHITECTURE.md#monitoring-and-recovery) for metric
 interpretation and checkpoint recovery.
 
+For a named training run, `../scripts/auto-recover.sh` monitors the active run and
+resumes from a checkpoint after a trainer failure or repeated collective errors.
+Use `train_run_id` as shown above: the monitor requires `TRAIN_HOLD_AFTER_EXIT=true`
+and an explicit run identity. `RUN_DIR` can select an existing run when that
+reporting mode is already enabled. The monitor stops on success, including when
+the filesystem result write fails, and refuses evaluation pods.
+`MAX_RECOVERIES` and `MAX_MONITOR_SECONDS` bound the monitor.
+Keep the separate fleet teardown deadline: this monitor does not release AWS
+capacity. Its recovery decisions and Kubernetes requests have local regression
+coverage; the revised monitor has not had a live recovery qualification.
+
 ## Teardown
 
 Verify checkpoint export to S3 before deleting FSx. Preserve the image and
@@ -562,7 +582,8 @@ EKS and HyperPod write to FSx; the DRA exports files to the matching S3 keys.
 Classic SageMaker uses the same `/mnt/fsx/rl-training/results/` layout.
 
 ```text
-/mnt/fsx/rl-training/results/<config>_<backend>_<mode>/<timestamp>/
+/mnt/fsx/rl-training/results/<config>_<backend>_<mode>/<run-id-or-timestamp>/
+├── training-result.json                # bounded training completion
 ├── tensorboard/events.out.tfevents.*
 ├── video/eval/                         # when enabled
 └── gr00t_assemble_trocar/checkpoints/global_step_N/

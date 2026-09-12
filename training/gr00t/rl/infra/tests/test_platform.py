@@ -143,6 +143,32 @@ if __name__=="__main__":
     unittest.main()
 
 class DeployInputTests(unittest.TestCase):
+    def test_training_shape_rejects_wrong_gpu_width_before_deployment(self):
+        ec2 = Mock()
+        instance = {"InstanceType": "g6.24xlarge", "GpuInfo": {"Gpus": [{"Count": 4}]},
+                    "VCpuInfo": {"DefaultVCpus": 96}, "MemoryInfo": {"SizeInMiB": 384 * 1024}}
+        ec2.describe_instance_types.return_value = {"InstanceTypes": [instance]}
+        context = {"mode": "train", "learner_instance_type": "g6.24xlarge"}
+        with self.assertRaisesRegex(RuntimeError, "has 4 GPUs.*requires 8"):
+            eks_preflight.training_shape(context, ec2)
+        context["resource_profile"] = "small-node"
+        self.assertEqual(eks_preflight.training_shape(context, ec2), instance)
+        instance["InstanceType"] = "g6e.12xlarge"
+        self.assertEqual(eks_preflight.training_shape(
+            {"mode": "train", "resource_profile": "small-node", "learner_instance_type": ""}, ec2), instance)
+        ec2.describe_instance_types.assert_called_with(InstanceTypes=["g6e.12xlarge"])
+        instance["InstanceType"] = "g6.24xlarge"
+        instance["MemoryInfo"]["SizeInMiB"] = 128 * 1024
+        with self.assertRaisesRegex(RuntimeError, "CPU/memory"):
+            eks_preflight.training_shape(context, ec2)
+        instance.update(InstanceType="p5.48xlarge", GpuInfo={"Gpus": [{"Count": 8}]},
+                        MemoryInfo={"SizeInMiB": 2048 * 1024})
+        self.assertEqual(eks_preflight.training_shape(
+            {"mode": "train", "learner_instance_type": "p5.48xlarge"}, ec2), instance)
+        ec2.reset_mock()
+        self.assertIsNone(eks_preflight.training_shape({"mode": "eval"}, ec2))
+        ec2.describe_instance_types.assert_not_called()
+
     def test_foundation_passthrough_preserves_pins_and_defaults_idle(self):
         import deploy_eks
         env=dict(AWS_REGION="us-east-2",CDK_DEFAULT_ACCOUNT="123456789012",

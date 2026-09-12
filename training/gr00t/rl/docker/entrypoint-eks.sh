@@ -200,6 +200,8 @@ if [ "${MODE:-train}" = "train" ]; then
                 local rc=$?
                 trap - EXIT
                 if [ -n "${DMON_PID:-}" ]; then kill "$DMON_PID" 2>/dev/null || true; fi
+                # Report completion before FSx I/O, which can fail or block.
+                echo "TRAINING_PROCESS_EXIT ${rc}"
                 if /isaac-sim/python.sh - "$LOG_DIR" "$rc" "${TRAIN_RUN_ID:-}" <<'PYRESULT'
 import json, os, pathlib, sys
 log, code, run_id = sys.argv[1:]
