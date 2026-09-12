@@ -97,5 +97,6 @@ existing owner and design a separate integration instead of adopting them.
 
 To update the packaged version, run `python3 vendor-kuberay-crds.py --version <version>`,
 review the resolved upstream commit and regenerated archive/provenance, update
-`platform-versions.json`, and test both backends. The archive includes the
+`platform-versions.json`, and test both backends. The ZIP contains a chart directory with `Chart.yaml` at its root, as required
+by CDK's Helm provider; it is not a Helm `.tgz` package. It includes the
 upstream license. Its recorded checksum is checked during synthesis.

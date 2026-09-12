@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Build the versioned CRD companion chart from an immutable upstream commit."""
 import argparse
-import gzip
 import hashlib
 import io
 import json
 import re
-import tarfile
+import zipfile
 import urllib.request
 from pathlib import Path
 
@@ -40,15 +39,16 @@ def main():
         contents["definitions/" + name] = data
         contents["templates/" + name] = ('{{ .Files.Get "definitions/' + name + '" }}\n').encode()
         sources.append({"file": name, "url": url, "sha256": hashlib.sha256(data).hexdigest()})
-    tar_buffer = io.BytesIO()
-    with tarfile.open(fileobj=tar_buffer, mode="w") as archive:
+    # CDK's chartAsset provider extracts a ZIP and passes its root to Helm.
+    # Chart.yaml must be at that root, not inside an extra chart directory.
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(contents.items()):
-            member = tarfile.TarInfo("kuberay-crds/" + name)
-            member.size = len(data)
-            member.mode = 0o644
-            archive.addfile(member, io.BytesIO(data))
-    compressed = gzip.compress(tar_buffer.getvalue(), mtime=0)
-    destination = Path(__file__).resolve().parent / "assets" / f"kuberay-crds-{args.version}.tgz"
+            member = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            member.external_attr = 0o100644 << 16
+            archive.writestr(member, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    compressed = buffer.getvalue()
+    destination = Path(__file__).resolve().parent / "assets" / f"kuberay-crds-{args.version}.zip"
     destination.parent.mkdir(exist_ok=True)
     destination.write_bytes(compressed)
     destination.with_suffix(".json").write_text(json.dumps({

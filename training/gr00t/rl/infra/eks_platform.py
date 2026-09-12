@@ -1,6 +1,7 @@
 """CDK resources shared by the standard EKS and HyperPod EKS backends."""
 import hashlib
 import json
+import zipfile
 from pathlib import Path
 
 from aws_cdk import aws_eks as eks, aws_s3_assets as assets
@@ -46,10 +47,13 @@ def kuberay(scope, cluster, version=None, dependencies=()):
     """
     version = config.kuberay_version(version)
     directory = Path(__file__).resolve().parent / "assets"
-    archive = directory / f"kuberay-crds-{version}.tgz"
+    archive = directory / f"kuberay-crds-{version}.zip"
     provenance = json.loads(archive.with_suffix(".json").read_text())
     if provenance["version"] != version or hashlib.sha256(archive.read_bytes()).hexdigest() != provenance["archive_sha256"]:
         raise ValueError("KubeRay CRD package does not match its recorded version/checksum")
+    with zipfile.ZipFile(archive) as chart:
+        if "Chart.yaml" not in chart.namelist():
+            raise ValueError("CDK chart assets require Chart.yaml at the ZIP root")
     crds = cluster.add_helm_chart(
         "KubeRayCRDs", release="kuberay-crds", namespace="kuberay-system",
         create_namespace=True,

@@ -2,7 +2,7 @@
   "version": "1.2.2",
   "upstream_commit": "0ea404b84e45b7b8822b071c7c02b2afb3bb3eae",
   "license": "Apache-2.0",
-  "archive_sha256": "4c87362224b80501eae1577cfd1f12658abb871f82a6e09190bb65c30dfccf21",
+  "archive_sha256": "1be1aba2e0b44b0f64e9d645d742e9948a2c78bf10a3fd36cf5d593c0aff0050",
   "sources": [
     {
       "file": "ray.io_rayclusters.yaml",

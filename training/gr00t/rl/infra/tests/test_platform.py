@@ -6,6 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
+import tempfile
+import zipfile
+import types
+import os
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -69,19 +73,35 @@ class PlatformTests(unittest.TestCase):
 
     def test_crd_archive_preserves_upstream_definitions_and_renders(self):
         root=config.INFRA/"assets"
-        archive=root/f"kuberay-crds-{config.KUBERAY_VERSION}.tgz"
+        archive=root/f"kuberay-crds-{config.KUBERAY_VERSION}.zip"
         record=json.loads(archive.with_suffix(".json").read_text())
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),record["archive_sha256"])
-        with tarfile.open(archive) as package:
-            self.assertFalse(any(name.startswith("kuberay-crds/crds/") for name in package.getnames()))
+        with zipfile.ZipFile(archive) as package:
+            self.assertIn("Chart.yaml",package.namelist())
+            self.assertFalse(any(name.startswith("crds/") for name in package.namelist()))
             for item in record["sources"]:
-                data=package.extractfile("kuberay-crds/definitions/"+item["file"]).read()
+                data=package.read("definitions/"+item["file"])
                 self.assertEqual(hashlib.sha256(data).hexdigest(),item["sha256"])
-        if shutil.which("helm"):
-            proc=subprocess.run(["helm","template","kuberay-crds",str(archive),"--namespace","kuberay-system"],
-                                text=True,capture_output=True,timeout=30)
-            self.assertEqual(proc.returncode,0,proc.stderr)
-            self.assertEqual(proc.stdout.count("kind: CustomResourceDefinition"),3)
+        # Exercise the installed CDK consumer. Helm accepts tgz directly, but
+        # CDK chartAsset requires a ZIP directory and rejected tgz in AWS.
+        import aws_cdk
+        package=next((Path(aws_cdk.__file__).parent/"_jsii").glob("*.tgz"))
+        with tarfile.open(package) as wheel:
+            source=wheel.extractfile("package/custom-resource-handlers/dist/aws-eks/kubectl-handler/helm/__init__.py").read()
+        provider=types.ModuleType("installed_cdk_helm")
+        with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,{"TEST_OUTDIR":directory}):
+            exec(compile(source,"installed_cdk_helm.py","exec"),provider.__dict__)
+            def download(args):
+                self.assertEqual(args[:3],["aws","s3","cp"])
+                shutil.copyfile(archive,args[-1])
+            with patch.object(provider.subprocess,"check_call",side_effect=download):
+                extracted=provider.get_chart_asset_from_url("s3://example/chart.zip")
+            self.assertTrue((Path(extracted)/"Chart.yaml").is_file())
+            if shutil.which("helm"):
+                proc=subprocess.run(["helm","template","kuberay-crds",extracted,"--namespace","kuberay-system"],
+                                    text=True,capture_output=True,timeout=30)
+                self.assertEqual(proc.returncode,0,proc.stderr)
+                self.assertEqual(proc.stdout.count("kind: CustomResourceDefinition"),3)
 
     def test_legacy_crds_are_not_silently_adopted(self):
         document={"items":[{"metadata":{"name":"rayclusters.ray.io"}}]}
