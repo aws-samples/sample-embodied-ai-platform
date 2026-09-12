@@ -6,7 +6,8 @@ simulation rollout. The [README](README.md) contains deployment commands.
 
 ## End-to-end workflow
 
-Numbers show execution order. Image building and data staging can run in parallel.
+Numbers show execution order. The preparation pipeline builds the image, then
+stages data when run in `all` mode. Image-only and data-only modes are also available.
 The two EKS backends share training and evaluation; classic SageMaker uses its own
 job lifecycle with the same image and staged data.
 
@@ -14,10 +15,10 @@ job lifecycle with the same image and staged data.
 flowchart TB
     Network["0. Create network if needed"] --> Artifacts["1. Deploy artifacts stack"]
     Artifacts --> Build["2a. Build unified image"]
-    Artifacts --> Stage["2b. Stage code and models in S3"]
-    Build --> Verify["3. Verify image digest and staging marker"]
-    Stage --> Verify
-    Verify --> Foundation["4. Deploy selected backend foundation"]
+    Build --> Stage["2b. Stage code and models in S3"]
+    Build -->|"image digest"| Verify["3. Verify image digest and staging marker"]
+    Stage -->|"staging marker"| Verify
+    Verify -->|"image URI and bucket"| Foundation["4. Deploy selected backend foundation"]
     Foundation --> EKS["5a. EKS managed node groups"]
     Foundation --> HP["5b. Install HyperPod dependencies then create instance groups"]
     Foundation --> SM["5c. Submit SageMaker Training job"]
@@ -26,7 +27,7 @@ flowchart TB
     SM --> Ready
     Ready --> Train["7. PPO rollout and policy updates"]
     Train --> Checkpoint["8. Save checkpoint to FSx and verify S3 export"]
-    Checkpoint --> Eval["9. Evaluate checkpoint on EKS or HyperPod"]
+    Checkpoint -->|"S3 checkpoint"| Eval["9. Evaluate checkpoint on EKS or HyperPod"]
     Eval --> Results["10. Verify results and release compute"]
     Results --> Storage["11. Verify cleanup and retire owned foundation when finished"]
 ```
