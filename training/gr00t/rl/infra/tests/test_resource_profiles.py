@@ -57,6 +57,24 @@ class ResourceProfileTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("PPO global batch", proc.stderr)
 
+    def test_async_config_does_not_use_synchronous_rollout_epoch(self):
+        script = (ROOT / "docker/entrypoint-eks.sh").read_text().split("<<'PYCONFIG'\n", 1)[1].split("\nPYCONFIG", 1)[0]
+        source = ROOT / "workflows/simulation/rl/rlinf_ext/config/isaaclab_ppo_gr00t_assemble_trocar.yaml"
+        config = yaml.safe_load(source.read_text())
+        config["algorithm"].pop("rollout_epoch")
+        config["algorithm"]["loss_type"] = "decoupled_actor_critic"
+        config["algorithm"]["rollout_store_size_per_rank"] = 2
+        config["env"]["train"]["rollout_epoch"] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "async.yaml"
+            path.write_text(yaml.safe_dump(config))
+            proc = subprocess.run([sys.executable, "-", str(path), "8", "8", "64", "128"], input=script, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            actual = yaml.safe_load(path.read_text())
+            self.assertEqual(actual["env"]["train"]["rollout_epoch"], 1)
+            self.assertNotIn("rollout_epoch", actual["algorithm"])
+            self.assertEqual(actual["cluster"]["component_placement"], {"actor": "0-7", "env,rollout": "8-15"})
+
     def test_bounded_training_success_and_failure_publish_once_and_wait(self):
         import signal
         import time

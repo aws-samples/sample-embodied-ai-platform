@@ -252,9 +252,14 @@ if min(gpus, workers, envs, micro) < 1:
 with open(path) as source:
     cfg = yaml.safe_load(source)
 global_batch = int(cfg["actor"]["global_batch_size"])
-samples = envs * int(cfg["algorithm"]["rollout_epoch"]) * int(cfg["env"]["train"]["max_steps_per_rollout_epoch"])
-if global_batch % (micro * gpus) or samples % global_batch:
-    raise ValueError("PPO global batch must divide rollout samples and be divisible by micro batch times learner GPUs")
+if global_batch % (micro * gpus):
+    raise ValueError("PPO global batch must be divisible by micro batch times learner GPUs")
+# Async PPO consumes a continuous trajectory store. Its per-update sample count
+# is not determined by the synchronous algorithm.rollout_epoch setting.
+if cfg["algorithm"].get("loss_type") != "decoupled_actor_critic":
+    samples = envs * int(cfg["algorithm"]["rollout_epoch"]) * int(cfg["env"]["train"]["max_steps_per_rollout_epoch"])
+    if samples % global_batch:
+        raise ValueError("PPO global batch must divide synchronous rollout samples")
 cfg["cluster"]["num_nodes"] = workers + 1
 cfg["cluster"]["component_placement"] = {
     "actor": f"0-{gpus - 1}" if gpus > 1 else "0",
