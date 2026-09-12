@@ -94,7 +94,10 @@ verify export before deleting the filesystem.
 ## Lifecycle and troubleshooting
 
 The controller reports setup, capacity, runtime verification, evaluation and
-cleanup separately. Cleanup has one shared deadline and a process lock. Exit 0
+cleanup separately. Standard EKS defaults to a 3600-second cleanup budget,
+overridable with `TEARDOWN_TIMEOUT`; managed termination and system-pod disruption
+budgets can keep instances alive after desired counts become zero. Cleanup has
+one shared deadline and a process lock. Exit 0
 requires all requested stages and verified compute release. Reference comparison
 is optional and does not define operational success or convergence.
 

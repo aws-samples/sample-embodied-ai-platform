@@ -94,7 +94,10 @@ def settings(argv=None, env=None):
     a.instance = env.get("EKS_ROLLOUT_INSTANCE_TYPE", "g6e.8xlarge")
     if a.backend == "eks" and a.instance not in ("g6e.8xlarge", "g6e.16xlarge"):
         raise ValueError("EKS_ROLLOUT_INSTANCE_TYPE must be a single-GPU g6e.8xlarge or g6e.16xlarge for this profile")
-    a.teardown_timeout = positive(env.get("TEARDOWN_TIMEOUT", "1800"))
+    # Managed EKS termination hooks can hold the last node while system-pod
+    # disruption budgets block eviction; leave time for EC2 shutdown afterward.
+    default_teardown = "3600" if a.backend == "eks" else "1800"
+    a.teardown_timeout = positive(env.get("TEARDOWN_TIMEOUT", default_teardown))
     a.run_id = "eval-" + uuid.uuid4().hex
     a.kind = "checkpoint" if a.ckpt else "model"
     a.source = a.ckpt or a.model_path

@@ -110,6 +110,10 @@ their custom resources. The companion package includes source hashes and license
 `deploy-eks.sh` creates an idle foundation by default. The evaluation controller
 updates it with the requested configuration before scaling its node groups.
 Cleanup scales them back to zero and checks actual Auto Scaling instances.
+System-pod disruption budgets can delay the last managed node's termination;
+standard EKS therefore defaults to a one-hour cleanup budget, separately from
+the work limit. HyperPod defaults to 30 minutes. Explicit `TEARDOWN_TIMEOUT`
+values override either default without resetting an active cleanup deadline.
 Control-plane and FSx charges continue until the foundation is destroyed.
 
 ## HyperPod on EKS

@@ -113,6 +113,14 @@ os._exit(17)
             self.assertFalse(controller.expire_cleanup(path))
             signal.assert_not_called()
 
+    def test_cleanup_defaults_leave_managed_node_termination_margin(self):
+        eks_args=["--backend","eks","--model-path","/mnt/fsx/models/example"]
+        self.assertEqual(controller.settings(eks_args,env={}).teardown_timeout,3600)
+        self.assertEqual(controller.settings(eks_args,env={"TEARDOWN_TIMEOUT":"1800"}).teardown_timeout,1800)
+        hp_args=["--backend","hyperpod-eks","--model-path","/mnt/fsx/models/example"]
+        hp_env={"FSX_SUBNET_ID":"example", "KUBERNETES_VERSION":"1.35", "HYPERPOD_AMI_ID":"example"}
+        self.assertEqual(controller.settings(hp_args,env=hp_env).teardown_timeout,1800)
+
     def test_reference_comparison_is_optional_and_not_execution_verdict(self):
         import contextlib,io
         a=SimpleNamespace(n=8,stages=[1],refs=[])
