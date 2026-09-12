@@ -324,7 +324,9 @@ fi
 
 
 say "next: deploy the ${COMPUTE_BACKEND} backend ($DEPLOY_STACK) with the verified image:"
-printf '    %q ' "${DEPLOY_CMD[@]}"
+printf '    %q ' env "AWS_REGION=$REGION" "AWS_DEFAULT_REGION=$REGION" \
+  "CDK_DEFAULT_REGION=$REGION" "CDK_DEFAULT_ACCOUNT=$ACCOUNT_ID" \
+  "S3_DATA_BUCKET=$BUCKET" "${DEPLOY_CMD[@]}"
 printf '\n'
 
 if [[ "$DEPLOY" -eq 1 ]]; then
