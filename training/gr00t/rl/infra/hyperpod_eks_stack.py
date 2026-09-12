@@ -1,7 +1,7 @@
 """SageMaker HyperPod-on-EKS CDK stack for GR00T RL heterogeneous training.
 
 This is the THIRD, ADDITIVE compute backend (`compute_backend=hyperpod-eks`),
-alongside `batch-mnp`, `sagemaker`, and `eks`. It is a DELTA from
+alongside `sagemaker` and `eks`. It is a DELTA from
 `EKSKubeRayStack` (eks_kuberay_stack.py), but is a fully independent stack:
 by design it NEVER imports EKSKubeRayStack, so the
 existing `eks` flow stays byte-for-byte untouched. Construct duplication is the

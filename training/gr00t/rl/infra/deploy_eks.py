@@ -11,12 +11,14 @@ from types import SimpleNamespace
 import boto3
 from botocore.config import Config
 import eks_preflight
+import resource_profiles
 import platform_config as config
 
 INFRA = Path(__file__).resolve().parent
 
 
 ENV_CONTEXT = {
+    "RESOURCE_PROFILE": "resource_profile", "TRAIN_RUN_ID": "train_run_id",
     "VPC_ID": "vpc_id", "S3_DATA_BUCKET": "s3_data_bucket", "IMAGE_URI": "image_uri",
     "FSX_SUBNET_ID": "fsx_subnet_id", "EKS_FSX_CAPACITY_GIB": "fsx_capacity_gib",
     "EKS_NODE_AMI_RELEASE": "node_ami_release", "KUBERNETES_VERSION": "kubernetes_version",
@@ -72,7 +74,8 @@ def settings(argv=None, environment=None):
     context.update(compute_backend="eks", eks_stack_name=stack, eks_cluster_name=cluster,
                    kubernetes_version=minor, node_ami_release=release, kuberay_version=operator,
                    mode=mode, provision_nodes=str(args.provision_nodes).lower())
-    context.setdefault("num_rollout_workers", "4"); context.setdefault("fsx_capacity_gib", "1200")
+    profile = resource_profiles.profile(context.get("resource_profile", "full"))
+    context.setdefault("num_rollout_workers", str(profile.rollout_workers)); context.setdefault("fsx_capacity_gib", "1200")
     if int(context["num_rollout_workers"]) < 1:
         raise ValueError("num_rollout_workers must be positive")
     for variable,key in ENV_CONTEXT.items():

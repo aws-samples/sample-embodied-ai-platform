@@ -189,9 +189,38 @@ if [ "${MODE:-train}" = "train" ]; then
             # is set by the CDK RayCluster env; defaults to eks.
             # Distinguishes backend and train vs eval at a glance (was ..._eks/,
             # which collided across modes).
-            LOG_DIR="${FSX_MOUNT}/rl-training/results/${CONFIG_NAME}_${COMPUTE_BACKEND:-eks}_train/$(date +'%Y%m%d-%H%M%S')"
+            LOG_DIR="${FSX_MOUNT}/rl-training/results/${CONFIG_NAME}_${COMPUTE_BACKEND:-eks}_train/${TRAIN_RUN_ID:-$(date +'%Y%m%d-%H%M%S')}"
         fi
         TOTAL_ENVS=$((NUM_EXPECTED_WORKERS * ENVS_PER_WORKER))
+
+        if [ "${TRAIN_HOLD_AFTER_EXIT:-false}" = "true" ]; then
+            # A RayCluster is long-lived: exiting normally would restart the head
+            # and repeat this bounded training run. Publish once, then await teardown.
+            train_exit() {
+                local rc=$?
+                trap - EXIT
+                if [ -n "${DMON_PID:-}" ]; then kill "$DMON_PID" 2>/dev/null || true; fi
+                if /isaac-sim/python.sh - "$LOG_DIR" "$rc" "${TRAIN_RUN_ID:-}" <<'PYRESULT'
+import json, os, pathlib, sys
+log, code, run_id = sys.argv[1:]
+root = pathlib.Path(log)
+root.mkdir(parents=True, exist_ok=True)
+result = {"run_id": run_id or root.name, "exit_code": int(code), "log_dir": log}
+pending = root / "training-result.tmp"
+pending.write_text(json.dumps(result))
+os.replace(pending, root / "training-result.json")
+print("TRAINING_RESULT " + json.dumps(result), flush=True)
+PYRESULT
+                then
+                    :
+                else
+                    echo "ERROR: training terminal result could not be written" >&2
+                fi
+                echo "Training finished (exit ${rc}); waiting for compute teardown."
+                sleep infinity
+            }
+            trap train_exit EXIT
+        fi
 
         # Wait for config to be available on FSx (DRA lazy-loads from S3)
         CONFIG_SRC="${FSX_MOUNT}/workflows/rheo/scripts/simulation/rl/rlinf_ext/config"
@@ -208,24 +237,32 @@ if [ "${MODE:-train}" = "train" ]; then
         # Copy config to /tmp and modify for EKS topology (avoids mutating shared FSx)
         cp -r "${CONFIG_SRC}" "${EXT_CONFIG_PATH}"
 
-        # Handle both config formats:
-        # Format A (multi-node): actor: 0-3 / env,rollout: 4-7 / num_nodes: 2
-        # Format B (single-node): actor,env,rollout: all / num_nodes: 1
-        # Rollout GPU indices: 8 learner GPUs (0-7) + N rollout GPUs (8 to 8+N-1)
-        ROLLOUT_END=$((7 + NUM_EXPECTED_WORKERS))
+        # Resolve the heterogeneous rank map from the actual learner GPU count.
+        # Assign the mapping directly so an unfamiliar upstream layout cannot silently
+        # retain stale ranks. Validate PPO divisibility before starting a simulator.
+        LEARNER_GPUS="${LEARNER_GPUS:-8}"
         CFG_FILE="${EXT_CONFIG_PATH}/${CONFIG_NAME}.yaml"
-        if grep -q "actor,env,rollout: all" "$CFG_FILE"; then
-            # Format B: replace colocated placement with heterogeneous EKS topology
-            sed -i "s/num_nodes: 1/num_nodes: ${TOTAL_EXPECTED}/" "$CFG_FILE"
-            sed -i "s/actor,env,rollout: all/actor: 0-7/" "$CFG_FILE"
-            sed -i "/actor: 0-7/a\\      env,rollout: 8-${ROLLOUT_END}" "$CFG_FILE"
-        else
-            # Format A: adjust existing split placement for 8-GPU learner
-            sed -i 's/actor: 0-3/actor: 0-7/' "$CFG_FILE"
-            sed -i "s/env,rollout: 4-7/env,rollout: 8-${ROLLOUT_END}/" "$CFG_FILE"
-            sed -i "s/num_nodes: 2/num_nodes: ${TOTAL_EXPECTED}/" "$CFG_FILE"
-        fi
-
+        /isaac-sim/python.sh - "$CFG_FILE" "$LEARNER_GPUS" "$NUM_EXPECTED_WORKERS" "$TOTAL_ENVS" "$MICRO_BATCH_SIZE" <<'PYCONFIG'
+import sys
+import yaml
+path, gpus, workers, envs, micro = sys.argv[1:]
+gpus, workers, envs, micro = map(int, (gpus, workers, envs, micro))
+if min(gpus, workers, envs, micro) < 1:
+    raise ValueError("GPU, worker, environment and micro-batch counts must be positive")
+with open(path) as source:
+    cfg = yaml.safe_load(source)
+global_batch = int(cfg["actor"]["global_batch_size"])
+samples = envs * int(cfg["algorithm"]["rollout_epoch"]) * int(cfg["env"]["train"]["max_steps_per_rollout_epoch"])
+if global_batch % (micro * gpus) or samples % global_batch:
+    raise ValueError("PPO global batch must divide rollout samples and be divisible by micro batch times learner GPUs")
+cfg["cluster"]["num_nodes"] = workers + 1
+cfg["cluster"]["component_placement"] = {
+    "actor": f"0-{gpus - 1}" if gpus > 1 else "0",
+    "env,rollout": f"{gpus}-{gpus + workers - 1}" if workers > 1 else str(gpus),
+}
+with open(path, "w") as output:
+    yaml.safe_dump(cfg, output, sort_keys=False)
+PYCONFIG
 
         # Start GPU monitoring in background (logs to FSx for post-run analysis)
         GPU_LOG_DIR="${LOG_DIR}/gpu_metrics"
@@ -276,6 +313,7 @@ if [ "${MODE:-train}" = "train" ]; then
 
         # Cleanup GPU monitoring
         kill $DMON_PID 2>/dev/null || true
+        unset DMON_PID
     else
         # ==============================================================
         # Section 7 (inlined): Fallback for non-learner in train mode

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """CDK app for GR00T RL post-training infrastructure.
 
-Deploy (Batch MNP - default):
-  cd training/gr00t/rl/infra
-  cdk deploy --context compute_backend=batch-mnp --context num_rollout_nodes=4
-
 Deploy (SageMaker heterogeneous):
-  cdk deploy --context compute_backend=sagemaker --context num_rollout_nodes=4
+  cdk deploy GR00TRLSageMakerStack --context compute_backend=sagemaker \
+    --context vpc_id=<vpc> --context fsx_subnet_id=<subnet> \
+    --context s3_data_bucket=<bucket> --context image_uri=<verified-digest>
 
 Deploy (EKS + KubeRay):
   cdk deploy --context compute_backend=eks \\
@@ -51,19 +49,19 @@ Context parameters:
                           The eval controller sets this to gate model/simulator startup
                           until the requested GPU fleet and Ray pods are Ready.
   artifacts_only        - Truthy (1/true/yes) selects ONLY GR00TRLArtifactsStack for
-                          eks or hyperpod-eks, even when image_uri is set. Use this
+                          eks, hyperpod-eks or sagemaker, even when image_uri is set. Use this
                           to build/stage artifacts before supplying compute inputs.
-  vpc_id                - Existing VPC ID (creates new if omitted for batch-mnp)
-  efs_id                - Existing EFS file system ID (batch-mnp/sagemaker only)
-  efs_sg_id             - EFS security group ID (batch-mnp/sagemaker only)
-  s3_data_bucket        - S3 bucket name with staged training data (EKS only, DRA-linked to FSx)
-  fsx_capacity_gib      - FSx for Lustre capacity in GiB (EKS only, default: 1200)
+  vpc_id                - Existing VPC ID
+  s3_data_bucket        - S3 bucket with staged training data (all three backends, linked to FSx)
+  fsx_capacity_gib      - FSx for Lustre capacity in GiB (default: 1200)
   image_uri             - Pre-built ECR URI for the unified image (required for EKS). Normally the wrapper-resolved @sha256 digest built by the GR00T-RL-Pipeline CodeBuild project (GR00TRLArtifactsStack) and handed over by infra/prepare-artifacts.sh; or a bring-your-own image from scripts/build_unified_and_push.sh. There is no in-stack CodeBuild auto-trigger.
-  num_rollout_nodes     - Number of rollout child nodes for batch-mnp/sagemaker (default: 4)
+  ecr_repository_name   - Artifacts repository name (default gr00t-rl-unified).
+                          Use a distinct name when a retained repository already exists;
+                          export the same ECR_REPO when running prepare-artifacts.sh.
   num_rollout_workers   - Number of rollout worker pods for eks (default: 4)
   learner_instance_type - EC2 instance type for learner node group (default: g6e.48xlarge)
   rollout_instance_type - EC2 instance type for rollout node group (default: g6e.8xlarge — the rollout worker pod requests 24 vCPU / 200 GiB, which does NOT fit g6e.4xlarge's 16 vCPU / 128 GiB)
-  compute_backend       - "batch-mnp" (default), "sagemaker", "eks", "hyperpod-eks", or "network"
+  compute_backend       - "eks" (default), "hyperpod-eks", "sagemaker", or "network"
   create_network        - Truthy (1/true/yes) to select the cold-start network bootstrap
                           (equivalent to compute_backend=network). Mutually exclusive with an
                           explicit non-network compute_backend. Deploys ONLY GR00TRLNetworkStack.
@@ -73,6 +71,8 @@ Context parameters:
                           Pick AZs with EKS eligibility + FSx-Lustre support + g6e capacity.
   network_nat_gateways  - NAT gateway count for the bootstrap VPC (network only, default: 1;
                           set 2 for one-NAT-per-AZ resilience)
+  resource_profile      - Standard EKS training: full (default) or small-node. Small uses
+                          four L40S learner GPUs, two rollout nodes, one PPO step and save interval one.
   max_epochs            - EKS train only. Bound the run to N global_steps (default: entrypoint's 1000). The default save interval is two; this limits steps, not resource lifetime.
   "mode"                - "train" (default) or "eval" — routes the EKS backend to training or standalone eval
   "eval_ckpt"           - Full path to actor checkpoint (.pt) for mode=eval; ignored for mode=train
@@ -103,19 +103,20 @@ Context parameters:
                           1.31, 1.32, 1.33, 1.34, 1.35. Selects BOTH the cluster version
                           and the matching kubectl Lambda layer, which must stay within one minor
                           of the control plane or CDK manifest updates and TEARDOWN fail.
-  "fsx_subnet_id"       - Required for hyperpod-eks compute; optional for eks. Pins FSx and
+  "fsx_subnet_id"       - Required for hyperpod-eks and sagemaker compute; optional for eks. Pins FSx and
                           its colocated nodes to a private subnet. For a training plan,
                           choose the plan's AZ. Reuse the same pin on every redeploy.
 """
 import os
 import sys
 import aws_cdk as cdk
-from mnp_batch_stack import RLBatchMNPStack
+from sagemaker_training_stack import SageMakerTrainingStack
 from eks_kuberay_stack import EKSKubeRayStack
 from artifacts_stack import GR00TRLArtifactsStack
 from network_stack import GR00TRLNetworkStack
 from hyperpod_eks_stack import HyperPodEKSStack
 import platform_config
+import resource_profiles
 
 app = cdk.App()
 if os.environ.get("DEPLOYMENT_OWNER"):
@@ -164,7 +165,9 @@ env = cdk.Environment(
 )
 
 _raw_backend = app.node.try_get_context("compute_backend")
-compute_backend = _raw_backend or "batch-mnp"
+compute_backend = _raw_backend or "eks"
+if compute_backend == "batch-mnp":
+    raise SystemExit("AWS Batch has been removed. Choose eks, hyperpod-eks or sagemaker.")
 
 # ===================================================================================
 # NETWORK SELECTOR — resolved FIRST, before ANY backend/artifacts routing.
@@ -222,12 +225,13 @@ if _create_network or compute_backend == "network":
 # Both EKS-family backends need it: hyperpod-eks consumes the SAME unified image and the
 # SAME staged bucket as eks. Gating this on "eks" alone left a hyperpod-eks operator with
 # no way to build the image or stage the data.
-if compute_backend in ("eks", "hyperpod-eks"):
+if compute_backend in ("eks", "hyperpod-eks", "sagemaker"):
     GR00TRLArtifactsStack(
         app,
         "GR00TRLArtifactsStack",
         s3_data_bucket=app.node.try_get_context("s3_data_bucket"),
         image_tag=app.node.try_get_context("image_tag") or "latest",
+        ecr_repository_name=app.node.try_get_context("ecr_repository_name") or "gr00t-rl-unified",
         env=env,
     )
 
@@ -235,18 +239,7 @@ _artifacts_only = str(
     app.node.try_get_context("artifacts_only") or ""
 ).lower() in ("1", "true", "yes")
 
-if compute_backend in ("batch-mnp", "sagemaker"):
-    stack = RLBatchMNPStack(
-        app,
-        "GR00TRLBatchStack",
-        vpc_id=app.node.try_get_context("vpc_id"),
-        efs_id=app.node.try_get_context("efs_id"),
-        efs_sg_id=app.node.try_get_context("efs_sg_id"),
-        image_uri=app.node.try_get_context("image_uri"),
-        num_rollout_nodes=int(app.node.try_get_context("num_rollout_nodes") or 4),
-        env=env,
-    )
-elif compute_backend in ("eks", "hyperpod-eks") and (
+if compute_backend in ("eks", "hyperpod-eks", "sagemaker") and (
     _artifacts_only or not app.node.try_get_context("image_uri")
 ):
     # The EKS stack is a PURE consumer of a pre-built image — it requires an explicit,
@@ -274,10 +267,24 @@ elif compute_backend in ("eks", "hyperpod-eks") and (
             "infra/prepare-artifacts.sh to build and verify the image, then follow "
             "the backend's deployment runbook with the resolved digest."
         )
+elif compute_backend == "sagemaker":
+    stack = SageMakerTrainingStack(
+        app, "GR00TRLSageMakerStack",
+        fsx_capacity_gib=int(app.node.try_get_context("fsx_capacity_gib") or 1200),
+        vpc_id=app.node.try_get_context("vpc_id"),
+        s3_data_bucket=app.node.try_get_context("s3_data_bucket"),
+        image_uri=app.node.try_get_context("image_uri"),
+        fsx_subnet_id=app.node.try_get_context("fsx_subnet_id"),
+        env=env,
+    )
 elif compute_backend == "eks":
+    resource_profile = app.node.try_get_context("resource_profile") or "full"
+    profile = resource_profiles.profile(resource_profile)
     stack = EKSKubeRayStack(
         app,
         app.node.try_get_context("eks_stack_name") or "GR00TRLEKSStack",
+        resource_profile=resource_profile,
+        train_run_id=app.node.try_get_context("train_run_id"),
         cluster_name=app.node.try_get_context("eks_cluster_name") or "gr00t-rl-eks",
         kubernetes_version=app.node.try_get_context("kubernetes_version") or platform_config.DEFAULT_KUBERNETES_VERSION,
         node_ami_release=app.node.try_get_context("node_ami_release"),
@@ -286,13 +293,13 @@ elif compute_backend == "eks":
         s3_data_bucket=app.node.try_get_context("s3_data_bucket"),
         image_uri=app.node.try_get_context("image_uri"),
         num_rollout_workers=int(
-            app.node.try_get_context("num_rollout_workers") or 4
+            app.node.try_get_context("num_rollout_workers") or profile.rollout_workers
         ),
         fsx_capacity_gib=int(
             app.node.try_get_context("fsx_capacity_gib") or 1200
         ),
         learner_instance_type=(
-            app.node.try_get_context("learner_instance_type") or "g6e.48xlarge"
+            app.node.try_get_context("learner_instance_type") or profile.learner_instance_type
         ),
         rollout_instance_type=(
             app.node.try_get_context("rollout_instance_type") or "g6e.8xlarge"
@@ -416,7 +423,7 @@ elif compute_backend == "hyperpod-eks":
 else:
     raise ValueError(
         f"Unknown compute_backend: {compute_backend}. "
-        "Supported: 'batch-mnp', 'sagemaker', 'eks', 'hyperpod-eks', 'network'"
+        "Supported: 'sagemaker', 'eks', 'hyperpod-eks', 'network'"
     )
 
 app.synth()

@@ -35,6 +35,7 @@ from constructs import Construct
 from eval_runtime import EvalRuntime
 import eks_platform
 import platform_config
+import resource_profiles
 
 
 class EKSKubeRayStack(Stack):
@@ -83,6 +84,8 @@ class EKSKubeRayStack(Stack):
         node_ami_release: str = None,
         cluster_name: str = "gr00t-rl-eks",
         provision_nodes: bool = True,
+        resource_profile: str = "full",
+        train_run_id: str = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -93,6 +96,23 @@ class EKSKubeRayStack(Stack):
         if mode not in ("train", "eval"):
             raise ValueError(f"Unknown mode: {mode}. Expected 'train' or 'eval'.")
         is_eval = mode == "eval"
+
+        if train_run_id:
+            import re
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", train_run_id):
+                raise ValueError("train_run_id must be a safe identifier of at most 80 characters")
+        profile = resource_profiles.profile(resource_profile)
+        if resource_profile == "small-node":
+            if is_eval:
+                raise ValueError("small-node is a PPO training profile; use full for the separate evaluation fleet")
+            if learner_instance_type != profile.learner_instance_type or num_rollout_workers != 2:
+                raise ValueError("small-node requires g6e.12xlarge and two rollout workers")
+            if capacity_reservation_id:
+                raise ValueError("small-node uses on-demand G instances, not a capacity reservation")
+            envs_per_worker = envs_per_worker or "2"
+            max_epochs = max_epochs or "1"
+            if int(envs_per_worker) < 1 or int(max_epochs) < 1:
+                raise ValueError("small-node envs_per_worker and max_epochs must be positive")
 
         # Effective container image. This stack only CONSUMES an image; it never
         # builds one (that is GR00TRLArtifactsStack's job). image_uri is REQUIRED and
@@ -614,17 +634,17 @@ class EKSKubeRayStack(Stack):
         # manifest literal. A future third mode (e.g., train-with-eval) is a
         # one-branch addition here, not six sprinkled ternaries.
         train_head_pod = {
-            "num_gpus": "8",
+            "num_gpus": str(profile.learner_gpus),
             "node_role": "learner",
             "requests": {
-                "cpu": "90",
-                "memory": "600Gi",
-                "nvidia.com/gpu": "8",
+                "cpu": profile.cpu_request,
+                "memory": profile.memory_request,
+                "nvidia.com/gpu": str(profile.learner_gpus),
             },
             # No memory limit for training — matches the training head pod's resources.
             "limits": {
-                "cpu": "192",
-                "nvidia.com/gpu": "8",
+                "cpu": profile.cpu_limit,
+                "nvidia.com/gpu": str(profile.learner_gpus),
             },
             "num_rollout_workers_env_value": str(num_rollout_workers),
             # Additive + reversible (mirrors the eval_head_pod train
@@ -643,6 +663,13 @@ class EKSKubeRayStack(Stack):
             # All unset => extra_env is empty and the train head env is
             # byte-identical to historical behavior.
             "extra_env": [
+                *([{"name": "TRAIN_RUN_ID", "value": train_run_id},
+                   {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if train_run_id and resource_profile == "full" else []),
+                *([{"name": "TRAIN_RUN_ID", "value": train_run_id}] if train_run_id and resource_profile == "small-node" else []),
+                *([{"name": "LEARNER_GPUS", "value": "4"},
+                   {"name": "MICRO_BATCH_SIZE", "value": "8"},
+                   {"name": "SAVE_INTERVAL", "value": "1"},
+                   {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if resource_profile == "small-node" else []),
                 *([{"name": "MODEL_PATH", "value": model_path}] if model_path else []),
                 *([{"name": "VAL_CHECK_INTERVAL", "value": str(val_check_interval)}] if val_check_interval else []),
                 *([{"name": "ENVS_PER_WORKER", "value": str(envs_per_worker)}] if envs_per_worker else []),
@@ -800,7 +827,7 @@ class EKSKubeRayStack(Stack):
                                         "name": "dshm",
                                         "emptyDir": {
                                             "medium": "Memory",
-                                            "sizeLimit": "128Gi",
+                                            "sizeLimit": profile.shm,
                                         },
                                     },
                                     {

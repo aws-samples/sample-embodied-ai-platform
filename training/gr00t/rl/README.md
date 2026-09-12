@@ -13,8 +13,7 @@ the system design, training flow, and trade-offs.
 |---|---|---|---|
 | EKS + KubeRay | `eks` | Separate learner and rollout node groups | Reference workflow below |
 | SageMaker HyperPod on EKS | `hyperpod-eks` | HyperPod instance groups joined to EKS | Managed node recovery and reserved learner capacity |
-| AWS Batch MNP | `batch-mnp` | Homogeneous multi-node job | Short experiments; previous runs encountered head-node RAM limits |
-| SageMaker Training | `sagemaker` | Batch service-job submission to SageMaker Training | Alternative implementation in [`mnp_batch_stack.py`](infra/mnp_batch_stack.py); not covered by this quick start |
+| SageMaker Training | `sagemaker` | Direct `CreateTrainingJob` with heterogeneous instance groups | Shared image and FSx inputs; separate job lifecycle |
 
 The EKS training defaults are one `g6e.48xlarge` learner and four `g6e.8xlarge`
 rollout nodes. HyperPod defaults to one `ml.p5.48xlarge` learner and eight
@@ -126,7 +125,7 @@ from `training/gr00t/rl`, then use its image digest with the staging workflow.
 
 ## Deploy
 
-Use the matching backend workflow. Batch has its own build and staging projects.
+Use the matching backend workflow. All three consume the shared image and staged data.
 
 ### EKS and KubeRay
 
@@ -222,22 +221,38 @@ Groups created without an explicit `ImageId` need a separate migration plan.
 `prepare-artifacts.sh` prepares HyperPod artifacts and hands off to this runbook.
 Its automatic `--deploy` and trailing CDK arguments are EKS-only.
 
-### Batch MNP and SageMaker Training
+### Classic SageMaker Training
 
-Batch MNP uses `GR00TRLBatchStack` and EFS. Follow the
-[Batch runbook](skills/deploy-batch-training/SKILL.md) to deploy, wait for image
-building and EFS staging to finish, then submit the job:
+Prepare the same image and S3 data with `--backend sagemaker`, then deploy its
+storage and execution role:
 
 ```bash
-cdk deploy GR00TRLBatchStack --context compute_backend=batch-mnp
-aws codebuild start-build --project-name GR00T-RL-Stage-EFS --region "$AWS_REGION"
-# After the image and GR00T-RL-Stage-EFS builds complete:
-../scripts/submit_training.sh --region "$AWS_REGION"
+cdk deploy GR00TRLSageMakerStack --context compute_backend=sagemaker \
+  --context "vpc_id=$VPC_ID" --context "fsx_subnet_id=$FSX_SUBNET_ID" \
+  --context "s3_data_bucket=$S3_DATA_BUCKET" --context "image_uri=$IMAGE_URI"
+python ../scripts/submit_sagemaker_training.py --region "$AWS_REGION" \
+  --from-stack GR00TRLSageMakerStack
 ```
 
-The `sagemaker` selector uses the alternative service-job path in
-[`mnp_batch_stack.py`](infra/mnp_batch_stack.py), including FSx for its VPC
-configuration. It does not use the EKS deployment procedure.
+The submission command previews a direct `CreateTrainingJob` request. Add
+`--execute` to launch it. The default job has one `ml.g6e.48xlarge` learner,
+four `ml.g6e.8xlarge` rollout hosts, a two-iteration training limit, and a two-hour
+runtime limit. These are SageMaker Training quotas, separate from HyperPod.
+Use `describe-training-job` and `stop-training-job` to monitor or stop the job.
+
+The container reads SageMaker's resource configuration to assign hosts and form
+Ray, then runs the shared PPO entrypoint. FSx is mounted as the `training` channel
+and exposed at `/mnt/fsx`. Checkpoints export to the shared S3 bucket through the
+DRA. Filesystems linked to the same bucket share its namespace and import each
+other's writes; use separate buckets for independent datasets or experiments.
+Stopping a job retains this foundation. Deleting its stack removes FSx, so
+verify checkpoint exports first. This direct submission path has local
+request-shape and runtime-contract checks; it has not yet had a live training qualification.
+
+For the first SageMaker qualification, check the logged `/dev/shm` size and Ray
+object-store placement. SageMaker does not expose the EKS shared-memory mount
+setting in `CreateTrainingJob`. Rebuild the image after changing the shared
+entrypoint: SageMaker uses the baked copy; EKS supplies it through a ConfigMap.
 
 ## Train and evaluate
 
@@ -268,6 +283,28 @@ when training from SFT rather than the staged RL snapshot.
 
 The default learner is an on-demand `g6e.48xlarge`. To use a p5 Capacity Block,
 supply both `learner_instance_type=p5.48xlarge` and `capacity_reservation_id`.
+
+### Small PPO smoke profile
+
+Use a four-L40S learner and two rollout nodes to exercise one PPO iteration and
+save `global_step_1`:
+
+```bash
+./deploy-eks.sh --execute --provision-nodes \
+  --context resource_profile=small-node --context mode=train \
+  --context "train_run_id=ppo-smoke-$(date -u +%Y%m%d-%H%M%S)" \
+  --context "model_path=/mnt/fsx/models/<matching-SFT-model-directory>"
+```
+
+The profile selects `g6e.12xlarge`, four learner ranks, micro-batch size 8,
+two environments per rollout worker, and save interval 1. PPO rollout/update
+counts and episode limits retain the configured algorithm. Use a separate hard
+teardown deadline and verify the checkpoint's S3 export before releasing training
+capacity. Evaluate it with the normal one-GPU-per-node evaluation fleet; unset
+`RESOURCE_PROFILE` or select `full` for that deployment. The head writes `training-result.json` into its run directory and waits for
+teardown after either success or failure. This prevents an automatic container
+restart from repeating training. The smaller profile is for training only and
+does not establish policy convergence.
 
 ### Checkpoint evaluation
 
@@ -509,7 +546,7 @@ complete runtime settings.
 ## Training outputs
 
 EKS and HyperPod write to FSx; the DRA exports files to the matching S3 keys.
-Batch MNP uses `/mnt/efs/rl-training/results/`.
+Classic SageMaker uses the same `/mnt/fsx/rl-training/results/` layout.
 
 ```text
 /mnt/fsx/rl-training/results/<config>_<backend>_<mode>/<timestamp>/
@@ -529,7 +566,7 @@ Batch MNP uses `/mnt/efs/rl-training/results/`.
 | [`infra/artifacts_stack.py`](infra/artifacts_stack.py) | Persistent image/staging pipeline |
 | [`infra/stage-s3-eks.sh`](infra/stage-s3-eks.sh) | Dependency pins, patch application, and S3 staging |
 | [`infra/eval-checkpoint.sh`](infra/eval-checkpoint.sh) | Evaluation lifecycle and per-stage metrics |
-| [`skills/`](skills/) | Detailed [EKS](skills/deploy-eks-training/SKILL.md), [HyperPod](skills/deploy-hyperpod-eks-training/SKILL.md), and [Batch](skills/deploy-batch-training/SKILL.md) runbooks |
+| [`skills/`](skills/) | Detailed [EKS](skills/deploy-eks-training/SKILL.md) and [HyperPod](skills/deploy-hyperpod-eks-training/SKILL.md) runbooks |
 
 The repository supplies a configuration overlay. Staging clones the complete
 pinned upstream workflow tree before applying it; its simulation, policy,

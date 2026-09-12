@@ -50,6 +50,7 @@ class GR00TRLArtifactsStack(Stack):
         construct_id: str,
         s3_data_bucket: str,
         image_tag: str = "latest",
+        ecr_repository_name: str = "gr00t-rl-unified",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -62,7 +63,7 @@ class GR00TRLArtifactsStack(Stack):
         repo = ecr.Repository(
             self,
             "UnifiedECR",
-            repository_name="gr00t-rl-unified",
+            repository_name=ecr_repository_name,
             removal_policy=RemovalPolicy.RETAIN,
             image_scan_on_push=True,
             lifecycle_rules=[ecr.LifecycleRule(max_image_count=10, rule_priority=1)],
@@ -127,7 +128,7 @@ class GR00TRLArtifactsStack(Stack):
                     value=Stack.of(self).region
                 ),
                 "ECR_REPOSITORY_NAME": codebuild.BuildEnvironmentVariable(
-                    value="gr00t-rl-unified"
+                    value=repo.repository_name
                 ),
                 "IMAGE_TAG": codebuild.BuildEnvironmentVariable(value=image_tag),
             },

@@ -1,5 +1,5 @@
 # Unified GR00T RL Training Container
-# Used for batch-mnp backend where all nodes must run the same image.
+# Shared by standard EKS, HyperPod EKS and direct SageMaker Training.
 # Contains: Isaac Sim + RLinf + GR00T + Ray + torch 2.8 + flash-attn
 # Based on the i4h-workflows Rheo Dockerfile (workflows/rheo/docker/Dockerfile.x86)
 #
@@ -107,7 +107,7 @@ RUN /isaac-sim/python.sh -m pip install --no-cache-dir awscli boto3
 
 WORKDIR /workspace
 
-COPY entrypoint.sh /workspace/entrypoint.sh
+COPY entrypoint.sh entrypoint-eks.sh sagemaker_runtime.py /workspace/
 RUN chmod +x /workspace/entrypoint.sh
 
 ENTRYPOINT ["/workspace/entrypoint.sh"]

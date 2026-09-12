@@ -9,8 +9,7 @@
 # config) into the layout entrypoint-eks.sh expects, and uploads everything to
 # s3://$S3_DATA_BUCKET/{third_party,models,workflows}/.
 #
-# This is the EKS sibling of docker/buildspec-stage-efs.yml (the Batch/EFS CodeBuild
-# path). It differs in two deliberate ways:
+# Stage shared FSx inputs for the supported compute backends.
 #   1. It FAILS CLOSED. The EFS buildspec masks checkout failures with `|| true`; this
 #      script does NOT — a failed clone/checkout/patch aborts the run non-zero so a
 #      half-staged bucket can never silently ship.
@@ -42,7 +41,7 @@
 set -euo pipefail
 
 # =============================================================================
-#  Pinned versions (mirror docker/buildspec-stage-efs.yml EXACTLY)
+#  Pinned versions for shared data staging
 # =============================================================================
 # Full 40-char SHAs (not short refs) so the checkout is unambiguous + repeatable.
 RLINF_SHA="649e7579775997ade74efff33a7c23e90c61e60a"

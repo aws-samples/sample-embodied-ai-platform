@@ -6,9 +6,7 @@
 # (gr00t-rl-unified), then prints the exact `--context image_uri=<repo>@sha256:<digest>`
 # line to hand to `cdk deploy` (or to prepare-artifacts.sh's bring-your-own path).
 #
-# This REPLACES an obsolete two-image self-build script, which queried a non-existent
-# GR00TRLBatchStack (outputs LearnerECR/RolloutECR) and built two now-defunct images
-# (learner + rollout). The heterogeneous EKS backend uses ONE unified image.
+# All supported backends use this image for learner and rollout processes.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 #  PUBLIC-MIRROR RULE

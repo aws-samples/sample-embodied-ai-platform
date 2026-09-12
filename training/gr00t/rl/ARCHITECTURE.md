@@ -4,17 +4,46 @@ The platform runs GR00T N1.5 post-training with RLinf and Isaac Sim. It separate
 image/data preparation from compute, and separates policy learning from
 simulation rollout. The [README](README.md) contains deployment commands.
 
+## End-to-end workflow
+
+Numbers show execution order. Image building and data staging can run in parallel.
+The two EKS backends share training and evaluation; classic SageMaker uses its own
+job lifecycle with the same image and staged data.
+
+```mermaid
+flowchart TB
+    Network["0. Create network if needed"] --> Artifacts["1. Deploy artifacts stack"]
+    Artifacts --> Build["2a. Build unified image"]
+    Artifacts --> Stage["2b. Stage code and models in S3"]
+    Build --> Verify["3. Verify image digest and staging marker"]
+    Stage --> Verify
+    Verify --> Foundation["4. Deploy selected backend foundation"]
+    Foundation --> EKS["5a. EKS managed node groups"]
+    Foundation --> HP["5b. Install HyperPod dependencies then create instance groups"]
+    Foundation --> SM["5c. Submit SageMaker Training job"]
+    EKS --> Ready["6. Verify GPU hosts, Ray and FSx"]
+    HP --> Ready
+    SM --> Ready
+    Ready --> Train["7. PPO rollout and policy updates"]
+    Train --> Checkpoint["8. Save checkpoint to FSx and verify S3 export"]
+    Checkpoint --> Eval["9. Evaluate checkpoint on EKS or HyperPod"]
+    Eval --> Results["10. Verify results and release compute"]
+    Results --> Storage["11. Verify cleanup and retire owned foundation when finished"]
+```
+
+Keep the VPC, artifacts and any intentionally retained storage separate from the
+run's compute lifecycle. Training-step limits do not themselves delete EKS nodes.
+
 ## System overview
 
-All four backends use the unified container. Their provisioning and storage paths
+All three backends use the unified container. Their provisioning and storage paths
 differ:
 
 | Backend | Provisioning | Runtime / storage |
 |---|---|---|
 | `eks` | EKS managed node groups | KubeRay; FSx for Lustre linked to S3 |
 | `hyperpod-eks` | HyperPod instance groups joined to EKS | KubeRay; FSx for Lustre linked to S3 |
-| `batch-mnp` | Homogeneous AWS Batch multi-node job | Batch entrypoint; EFS |
-| `sagemaker` | Batch service-job path to SageMaker Training | Alternative implementation with FSx in VPC mode |
+| `sagemaker` | Direct SageMaker Training job with instance groups | SageMaker host discovery forms Ray; shared FSx/S3 inputs |
 
 EKS is the reference workflow. Its default training fleet is one
 `g6e.48xlarge` learner and four `g6e.8xlarge` rollout nodes. A p5 learner can

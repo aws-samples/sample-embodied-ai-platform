@@ -12,7 +12,7 @@
 #   The standalone GR00TRLArtifactsStack MUST be deployed BEFORE running this — it
 #   owns the GR00T-RL-Pipeline CodeBuild project + the gr00t-rl-unified ECR repo.
 #   This script only TRIGGERS + VERIFIES that project; it does not create it.
-#     cdk deploy GR00TRLArtifactsStack --context compute_backend=<eks|hyperpod-eks> \
+#     cdk deploy GR00TRLArtifactsStack --context compute_backend=<eks|hyperpod-eks|sagemaker> \
 #         --context artifacts_only=true --context s3_data_bucket=<bucket>
 #   Export matching AWS_REGION, AWS_DEFAULT_REGION, CDK_DEFAULT_REGION and
 #   CDK_DEFAULT_ACCOUNT before that command. No compute inputs are needed for it.
@@ -39,7 +39,7 @@
 #
 # Usage:
 #   ./prepare-artifacts.sh --region <r> [--mode image|data|all] [--project <name>]
-#                          [--stack <name>] [--deploy-stack <name>] [--backend <eks|hyperpod-eks>]
+#                          [--stack <name>] [--deploy-stack <name>] [--backend <eks|hyperpod-eks|sagemaker>]
 #                          [--bucket <s3-bucket>]
 #                          [--image-uri <uri>] [--deploy (eks only)]
 #                          [-- <extra arguments for deploy-eks.sh>]
@@ -140,12 +140,16 @@ case "$MODE" in
   *)     die "--mode must be one of image|data|all (got '$MODE')." ;;
 esac
 case "$COMPUTE_BACKEND" in
-  eks|hyperpod-eks) ;;
-  *) die "--backend must be 'eks' or 'hyperpod-eks' (got '$COMPUTE_BACKEND')." ;;
+  eks|hyperpod-eks|sagemaker) ;;
+  *) die "--backend must be 'eks', 'hyperpod-eks' or 'sagemaker' (got '$COMPUTE_BACKEND')." ;;
 esac
 if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]] && \
    [[ "$DEPLOY" -eq 1 || ${#PASSTHRU[@]} -gt 0 ]]; then
   die "HyperPod artifacts are prepared without --deploy or trailing CDK arguments. Then export the compute pins and use deploy-hyperpod-eks.sh for two-phase bring-up."
+fi
+if [[ "$COMPUTE_BACKEND" == "sagemaker" ]] && \
+   [[ "$DEPLOY" -eq 1 || ${#PASSTHRU[@]} -gt 0 ]]; then
+  die "SageMaker artifacts are prepared without --deploy or trailing CDK arguments. Deploy GR00TRLSageMakerStack separately, then preview submit_sagemaker_training.py."
 fi
 command -v aws  >/dev/null 2>&1 || die "aws CLI not found on PATH."
 command -v jq   >/dev/null 2>&1 || die "jq not found on PATH."
@@ -311,6 +315,14 @@ if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]]; then
   echo "    ./deploy-hyperpod-eks.sh            # read-only preflight"
   echo "    ./deploy-hyperpod-eks.sh --execute  # initial bring-up after preflight"
   say "For an existing HyperPod cluster, follow the update instructions; do not rerun initial bring-up."
+  exit 0
+fi
+
+if [[ "$COMPUTE_BACKEND" == "sagemaker" ]]; then
+  say "next: deploy GR00TRLSageMakerStack with compute_backend=sagemaker"
+  printf '    image_uri=%q s3_data_bucket=%q\n' "$RESOLVED_IMAGE" "$BUCKET"
+  echo "    Supply vpc_id and fsx_subnet_id as described in README.md."
+  echo "    Then preview scripts/submit_sagemaker_training.py --from-stack GR00TRLSageMakerStack."
   exit 0
 fi
 
