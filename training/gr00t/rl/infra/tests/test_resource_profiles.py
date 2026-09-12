@@ -32,6 +32,20 @@ class ResourceProfileTests(unittest.TestCase):
             self.assertEqual(env[key], value)
         self.assertEqual(ray["spec"]["workerGroupSpecs"][0]["replicas"], 2)
 
+    def test_small_l4_learner_keeps_four_ranks_and_reduces_micro_batch(self):
+        proc, templates, missing = run_app(compute_context("eks", resource_profile="small-node", learner_instance_type="g6.24xlarge"))
+        self.assertEqual(proc.returncode, 0, proc.stderr); self.assertFalse(missing)
+        resources = templates["GR00TRLEKSStack"]["Resources"]
+        learner = next(r["Properties"] for r in resources.values() if r["Type"] == "AWS::EKS::Nodegroup" and r["Properties"]["Labels"]["node-role"] == "learner")
+        self.assertEqual(learner["InstanceTypes"], ["g6.24xlarge"])
+        _, _, ray = next(row for row in documents(resources) if row[2]["kind"] == "RayCluster")
+        head = ray["spec"]["headGroupSpec"]
+        self.assertEqual(head["rayStartParams"]["num-gpus"], "4")
+        env = {e["name"]: e.get("value") for e in head["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["MICRO_BATCH_SIZE"], "4")
+        self.assertEqual(env["LEARNER_GPUS"], "4")
+        self.assertEqual(ray["spec"]["workerGroupSpecs"][0]["replicas"], 2)
+
     def test_rejects_incompatible_profile_overrides(self):
         for overrides in ({"resource_profile": "typo"}, {"resource_profile": "small-node", "mode": "eval"},
                           {"resource_profile": "small-node", "num_rollout_workers": "4"},

@@ -101,12 +101,12 @@ class EKSKubeRayStack(Stack):
             import re
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", train_run_id):
                 raise ValueError("train_run_id must be a safe identifier of at most 80 characters")
-        profile = resource_profiles.profile(resource_profile)
+        profile = resource_profiles.profile(resource_profile, learner_instance_type)
         if resource_profile == "small-node":
             if is_eval:
                 raise ValueError("small-node is a PPO training profile; use full for the separate evaluation fleet")
             if learner_instance_type != profile.learner_instance_type or num_rollout_workers != 2:
-                raise ValueError("small-node requires g6e.12xlarge and two rollout workers")
+                raise ValueError("small-node requires its selected four-GPU learner and two rollout workers")
             if capacity_reservation_id:
                 raise ValueError("small-node uses on-demand G instances, not a capacity reservation")
             envs_per_worker = envs_per_worker or "2"
@@ -667,7 +667,7 @@ class EKSKubeRayStack(Stack):
                    {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if train_run_id and resource_profile == "full" else []),
                 *([{"name": "TRAIN_RUN_ID", "value": train_run_id}] if train_run_id and resource_profile == "small-node" else []),
                 *([{"name": "LEARNER_GPUS", "value": "4"},
-                   {"name": "MICRO_BATCH_SIZE", "value": "8"},
+                   {"name": "MICRO_BATCH_SIZE", "value": str(profile.micro_batch_size)},
                    {"name": "SAVE_INTERVAL", "value": "1"},
                    {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if resource_profile == "small-node" else []),
                 *([{"name": "MODEL_PATH", "value": model_path}] if model_path else []),

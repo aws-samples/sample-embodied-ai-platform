@@ -296,9 +296,12 @@ save `global_step_1`:
   --context "model_path=/mnt/fsx/models/<matching-SFT-model-directory>"
 ```
 
-The profile selects `g6e.12xlarge`, four learner ranks, micro-batch size 8,
+The default profile selects `g6e.12xlarge`, four learner ranks, micro-batch size 8,
 two environments per rollout worker, and save interval 1. PPO rollout/update
-counts and episode limits retain the configured algorithm. Use a separate hard
+counts and episode limits retain the configured algorithm. If L40S capacity is
+unavailable, `--context learner_instance_type=g6.24xlarge` selects four L4 GPUs
+and micro-batch size 4; rollout nodes remain `g6e.8xlarge`. Verify actual capacity
+for the chosen type and AZ before relying on it. Use a separate hard
 teardown deadline and verify the checkpoint's S3 export before releasing training
 capacity. Evaluate it with the normal one-GPU-per-node evaluation fleet; unset
 `RESOURCE_PROFILE` or select `full` for that deployment. The head writes `training-result.json` into its run directory and waits for
