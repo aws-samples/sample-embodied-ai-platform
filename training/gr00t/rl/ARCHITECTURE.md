@@ -87,6 +87,31 @@ CodeBuild runs an immutable source asset captured by CDK. After changing local
 dependency pins, patches, or workflows, redeploy the artifacts stack before
 rerunning staging.
 
+## Platform versions
+
+Both EKS backends use the same version declarations. `infra/platform-versions.json`
+pins Kubernetes `1.35`, KubeRay `1.2.2`, EKS add-ons and the standard-EKS GPU plugin.
+`docker/runtime-versions.json` pins Ray `2.47.0` for the image and RayCluster specs,
+and records driver branch `580` for runtime checks. Matching a branch is a
+precondition, not proof that every driver patch works with Isaac Sim.
+
+The kubectl Lambda layer follows the selected Kubernetes minor. Standard EKS
+requires an explicit NVIDIA node AMI release; HyperPod requires a regional AMI ID.
+Add-on versions are explicit CloudFormation properties, so changing a minor also
+changes the applicable add-on pins. The deployment preflight checks availability;
+runtime qualification checks the actual node and container versions.
+
+KubeRay's CRDs are bundled unchanged from upstream in a companion Helm chart.
+CDK installs that chart before the operator, whose built-in CRD installation is
+skipped. Both now have an explicit lifecycle. Existing unowned CRDs require an
+[inspected migration](infra/EKS-UPGRADES.md), because deleting CRDs also removes
+their custom resources. The companion package includes source hashes and license.
+
+`deploy-eks.sh` creates an idle foundation by default. The evaluation controller
+updates it with the requested configuration before scaling its node groups.
+Cleanup scales them back to zero and checks actual Auto Scaling instances.
+Control-plane and FSx charges continue until the foundation is destroyed.
+
 ## HyperPod on EKS
 
 HyperPod replaces the EKS managed GPU node groups with SageMaker-managed instance
@@ -129,7 +154,7 @@ The HyperPod dependencies must exist before the cluster is created. After stagin
 `on_create.sh` in S3, the script uses two passes:
 
 1. **Infrastructure** (`create_hyperpod_cluster=false`): create EKS, FSx, operators,
-   and Kubernetes resources, then install the HyperPod dependencies and update KubeRay.
+   and Kubernetes resources, then install the HyperPod dependencies.
 2. **Compute** (`create_hyperpod_cluster=true`): add the HyperPod cluster and instance groups.
 
 This sequence is for initial creation. Running its first pass against an existing
@@ -155,8 +180,8 @@ versions for these staged upgrades.
 
 The HyperPod AMI supplies the driver, and the dependencies chart supplies its
 device plugins. The ordinary EKS GPU plugin must not be installed over the same
-HyperPod nodes. KubeRay is upgraded by the script to support pod replacement;
-node replacement alone does not restore PPO training state.
+HyperPod nodes. CDK manages the matched KubeRay operator and CRDs for both backends.
+Node replacement alone does not restore PPO training state.
 
 ## Training
 
@@ -233,8 +258,8 @@ collective paths. It would not change the single-node layout of the learner.
 
 Standalone evaluation loads actor weights and runs inference without constructing
 the FSDP trainer. The head and workers all run environments on rollout-class GPUs.
-A training learner is unnecessary unless explicitly retained through a separate
-capacity configuration.
+Evaluation uses only the eval head and rollout groups. The managed-node workflow
+rejects a training Capacity Block reservation in eval mode.
 
 ```mermaid
 sequenceDiagram
@@ -376,11 +401,11 @@ sequenceDiagram
 `SAVE_INTERVAL`. This adds work to the running cluster. Standalone evaluation
 uses a different deployment mode.
 
-The sweep's default reference row is `100 / 93.75 / 85.9 / 78.1` for stages 1–4,
-from the documented 64-episode evaluation of the reference RL checkpoint.
-Keep model revision, stage, reset settings, episode count, and configuration
-with each result. Confidence intervals describe sampling uncertainty; a
-PASS/CONTINUE comparison is not a guarantee of convergence.
+Reference comparisons are opt-in with `--ref`. Keep model revision, stage,
+reset settings, episode count and configuration with each result. Confidence
+intervals describe sampling uncertainty; they do not establish convergence.
+Operational success requires all requested stages and verified compute release,
+independently of the optional reference comparison.
 
 ### Checkpoints and failures
 

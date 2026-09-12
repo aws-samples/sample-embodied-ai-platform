@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
+import platform_config
 
 INFRA = Path(__file__).resolve().parent
 sys.path.insert(0, str(INFRA.parent / "docker" / "eval_runtime"))
@@ -40,37 +41,48 @@ def settings(argv=None, env=None):
     parser.add_argument("--stages", default="1 2 3 4")
     parser.add_argument("--max-runtime", type=positive, default=positive(env.get("MAX_RUNTIME", "10800")), help="Maximum evaluation seconds per stage, bounded by --max-total-runtime")
     parser.add_argument("--capacity-wait", type=positive, default=positive(env.get("CAPACITY_WAIT", "3600")), help="Seconds to wait for the complete GPU fleet and ready Ray pods")
+    parser.add_argument("--verify-timeout", type=positive, default=positive(env.get("VERIFY_TIMEOUT", "900")), help="Seconds for first-stage node and runtime checks, within the overall limit")
     parser.add_argument("--setup-timeout", type=positive, default=positive(env.get("SETUP_TIMEOUT", "5400")), help="Maximum seconds for deployment")
     parser.add_argument("--max-total-runtime", type=positive, default=positive(env.get("MAX_TOTAL_RUNTIME", "10800")), help="Overall seconds for setup, capacity acquisition and evaluation; cleanup is separately bounded")
-    parser.add_argument("--ref", default="100,93.75,85.9,78.1", help="Four reference percentages; reported with Wilson intervals")
+    parser.add_argument("--ref", default=None, help="Optional four reference percentages; comparison does not determine execution success")
     parser.add_argument("--execute", action="store_true")
     a = parser.parse_args(argv)
     a.env = env
-    a.region = env.get("AWS_REGION", "us-east-2")
+    a.region = platform_config.region(env, required=a.execute)
     a.account = env.get("CDK_DEFAULT_ACCOUNT", "")
     a.bucket = env.get("S3_DATA_BUCKET", "")
     a.image = env.get("IMAGE_URI", "")
     a.config = env.get("CONFIG_NAME", "isaaclab_ppo_gr00t_assemble_trocar")
     if a.config != "isaaclab_ppo_gr00t_assemble_trocar":
         raise ValueError("this profile requires CONFIG_NAME=isaaclab_ppo_gr00t_assemble_trocar")
-    a.cluster = "gr00t-rl-eks" if a.backend == "eks" else "gr00t-rl-hyperpod-eks"
-    a.stack = "GR00TRLEKSStack" if a.backend == "eks" else "GR00TRLHyperPodEKSStack"
-    # These names are fixed in the corresponding CDK stacks. Reject desynchronized overrides.
-    for name, value in (("EKS_CLUSTER_NAME", "gr00t-rl-eks"), ("EKS_STACK_NAME", "GR00TRLEKSStack"), ("K8S_NAMESPACE", "training"), ("FSX_MOUNT", "/mnt/fsx")):
+    if a.backend == "eks":
+        a.stack, a.cluster = platform_config.deployment_names(
+            env.get("EKS_STACK_NAME", "GR00TRLEKSStack"),
+            env.get("EKS_CLUSTER_NAME", "gr00t-rl-eks"))
+    else:
+        a.cluster, a.stack = "gr00t-rl-hyperpod-eks", "GR00TRLHyperPodEKSStack"
+        if env.get("EKS_CLUSTER_NAME", "gr00t-rl-eks") != "gr00t-rl-eks" or env.get("EKS_STACK_NAME", "GR00TRLEKSStack") != "GR00TRLEKSStack":
+            raise ValueError("EKS_CLUSTER_NAME/EKS_STACK_NAME overrides apply only to --backend eks")
+    for name, value in (("K8S_NAMESPACE", "training"), ("FSX_MOUNT", "/mnt/fsx")):
         if env.get(name, value) != value:
             raise ValueError(f"{name} must match the CDK stack's {value}")
     a.stages = [int(s) for s in a.stages.split()]
     if not a.stages or any(s not in range(1, 5) for s in a.stages) or len(set(a.stages)) != len(a.stages):
         raise ValueError("--stages must contain distinct stages in 1..4")
-    a.refs = [float(x) for x in a.ref.split(",")]
-    if len(a.refs) != 4 or any(not math.isfinite(x) or not 0 <= x <= 100 for x in a.refs):
+    a.refs = [float(x) for x in a.ref.split(",")] if a.ref else []
+    if a.ref and (len(a.refs) != 4 or any(not math.isfinite(x) or not 0 <= x <= 100 for x in a.refs)):
         raise ValueError("--ref requires four finite percentages in [0, 100]")
     if a.backend == "hyperpod-eks":
         for pin in ("FSX_SUBNET_ID", "KUBERNETES_VERSION", "HYPERPOD_AMI_ID"):
             if not env.get(pin, "").strip():
                 raise ValueError(f"hyperpod-eks requires {pin} for dry-run and execution")
-        if env["KUBERNETES_VERSION"] not in ("1.31", "1.32", "1.33", "1.34", "1.35"):
-            raise ValueError("unsupported KUBERNETES_VERSION")
+    a.kubernetes_version = platform_config.kubernetes_version(env.get("KUBERNETES_VERSION"))
+    a.kuberay_version = platform_config.operator_version(env)
+    a.node_ami_release = env.get("EKS_NODE_AMI_RELEASE", "")
+    if a.backend == "eks" and (a.execute or a.node_ami_release):
+        platform_config.node_ami_release(a.node_ami_release, a.kubernetes_version)
+    if a.backend == "eks" and env.get("CAPACITY_RESERVATION_ID"):
+        raise ValueError("Unset CAPACITY_RESERVATION_ID for on-demand evaluation")
     prefix = "EKS" if a.backend == "eks" else "HYPERPOD"
     a.workers = positive(env.get(prefix + "_NUM_ROLLOUT_WORKERS", "7"))
     a.gbs = positive(env.get("EVAL_ACTOR_GBS", "2048"))
@@ -100,10 +112,8 @@ def settings(argv=None, env=None):
         raise ValueError("unset TRAINING_PLAN_ARN for on-demand evaluation")
     for key in ("EKS_FSX_CAPACITY_GIB",):
         positive(env.get(key, "1200"))
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", env.get("EKS_KUBERAY_VERSION", "1.1.0")):
-        raise ValueError("EKS_KUBERAY_VERSION must be a semantic version")
     if a.execute:
-        for name in ("CDK_DEFAULT_ACCOUNT", "VPC_ID", "S3_DATA_BUCKET", "IMAGE_URI"):
+        for name in ("CDK_DEFAULT_ACCOUNT", "VPC_ID", "S3_DATA_BUCKET", "IMAGE_URI", "FSX_SUBNET_ID"):
             if not env.get(name):
                 raise ValueError(f"{name} is required for --execute")
         if not re.fullmatch(r"\d{12}", a.account):
@@ -120,7 +130,7 @@ def clients(a):
     from botocore.config import Config
     cfg = Config(connect_timeout=5, read_timeout=15, retries={"mode": "standard", "total_max_attempts": 2})
     return {name: boto3.client(name, region_name=a.region, config=cfg)
-            for name in ("sts", "s3", "sagemaker", "eks", "autoscaling", "ec2", "cloudformation", "ecr")}
+            for name in ("sts", "s3", "sagemaker", "eks", "autoscaling", "ec2", "cloudformation", "ecr", "fsx")}
 
 
 def pin_image(a, ecr):
@@ -163,27 +173,69 @@ def deploy_command(a):
                    s3_data_bucket=a.bucket, image_uri=a.image, eval_total_envs=a.n,
                    num_rollout_workers=a.workers, rollout_instance_type=a.instance,
                    fsx_capacity_gib=a.env.get("EKS_FSX_CAPACITY_GIB", "1200"),
-                   kuberay_version=a.env.get("EKS_KUBERAY_VERSION", "1.1.0"),
+                   kuberay_version=a.kuberay_version,
+                   kubernetes_version=a.kubernetes_version, node_ami_release=a.node_ami_release or "<EKS_NODE_AMI_RELEASE>",
+                   eks_cluster_name=a.cluster, eks_stack_name=a.stack, provision_nodes="false",
                    eval_actor_gbs=a.gbs, eval_success_stage=stage, eval_run_id=a.run_id,
                    eval_start_gate_timeout=a.max_total_runtime,
-                   capacity_reservation_id=a.env.get("CAPACITY_RESERVATION_ID", ""))
+                   capacity_reservation_id="")
     context["eval_ckpt"] = a.path if a.kind == "checkpoint" else ""
     context["model_path"] = a.path if a.kind == "model" else a.env.get("MODEL_PATH", "")
     for env_name, key in (("FSX_SUBNET_ID", "fsx_subnet_id"), ("EKS_ROLLOUT_SUBNET_IDS", "rollout_subnet_ids"),
-                          ("EKS_EVAL_LEARNER_SUBNET_IDS", "eval_learner_subnet_ids"),
-                          ("CAPACITY_RESERVATION_ID", "capacity_reservation_id")):
+                          ("EKS_EVAL_LEARNER_SUBNET_IDS", "eval_learner_subnet_ids")):
         if a.env.get(env_name):
             context[key] = a.env[env_name]
-    if a.env.get("CAPACITY_RESERVATION_ID"):
-        context["learner_instance_type"] = a.env.get("EKS_LEARNER_INSTANCE_TYPE", "p5.48xlarge")
     return ["env", *[f"{k}={v}" for k, v in overrides.items()], "cdk", "deploy", a.stack,
             *[part for key, value in context.items() for part in ("--context", f"{key}={value}")], "--require-approval", "never"]
 
 
 def save_state(path, state):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state))
-    temporary.replace(path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=path.name+".", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def update_state(path, mutation=None, **changes):
+    """Serialize merges as well as writes, so watchdog updates cannot be lost."""
+    import fcntl
+    with path.with_suffix(".update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(path.read_text())
+        if mutation:
+            mutation(state)
+        state.update(changes)
+        save_state(path, state)
+        return state
+
+
+def process_start_ticks(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def process_alive(pid, ticks):
+    if not pid or not ticks or process_start_ticks(pid) != ticks:
+        return False
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def signal_process(pid, ticks, sig, group=False):
+    if process_alive(pid, ticks):
+        try:
+            (os.killpg if group else os.kill)(pid, sig)
+        except ProcessLookupError:
+            pass
 
 
 def command(a, argv, deadline, *, capture=False, state_path=None):
@@ -195,10 +247,9 @@ def command(a, argv, deadline, *, capture=False, state_path=None):
         raise TimeoutError("evaluation deadline exceeded")
     with subprocess.Popen(argv, cwd=INFRA, env=a.env, start_new_session=True,
                           stdout=subprocess.PIPE if capture else None, text=True) as proc:
-        if state_path:
-            state = json.loads(state_path.read_text()); state["child_pgid"] = proc.pid
-            save_state(state_path, state)
         try:
+            if state_path:
+                update_state(state_path, child_pgid=proc.pid, child_start_ticks=process_start_ticks(proc.pid))
             stdout, _ = proc.communicate(timeout=remaining)
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode, argv)
@@ -215,12 +266,14 @@ def command(a, argv, deadline, *, capture=False, state_path=None):
             raise
         finally:
             if state_path:
-                state = json.loads(state_path.read_text()); state["child_pgid"] = None
-                save_state(state_path, state)
+                update_state(state_path, child_pgid=None, child_start_ticks=None)
 
 
 def kube(a, *args):
-    return ["kubectl", "--kubeconfig", a.kubeconfig, "--request-timeout=20s", "-n", "training", *args]
+    # Exec streams use the enclosing process deadline; short REST calls also
+    # have a transport timeout. Cold Python imports may exceed 20 seconds.
+    timeout = "0" if args and args[0] == "exec" else "20s"
+    return ["kubectl", "--kubeconfig", a.kubeconfig, f"--request-timeout={timeout}", "-n", "training", *args]
 
 
 def kubeconfig_command(a, aws):
@@ -241,10 +294,12 @@ def nodegroups(a, aws):
     groups = []
     for page in aws["eks"].get_paginator("list_nodegroups").paginate(clusterName=a.cluster):
         groups.extend(page["nodegroups"])
+    roles = {name: aws["eks"].describe_nodegroup(clusterName=a.cluster, nodegroupName=name)["nodegroup"].get("labels", {}).get("node-role")
+             for name in groups}
     result = []
-    for env_name, fragment, desired in (("EKS_EVAL_LEARNER_NG", "NodegroupEva", 1), ("EKS_ROLLOUT_NG", "NodegroupRol", a.workers)):
-        matches = [a.env[env_name]] if a.env.get(env_name) else [g for g in groups if fragment in g]
-        if len(matches) != 1 or matches[0] not in groups:
+    for env_name, role, desired in (("EKS_EVAL_LEARNER_NG", "eval-learner", 1), ("EKS_ROLLOUT_NG", "rollout", a.workers)):
+        matches = [a.env[env_name]] if a.env.get(env_name) else [name for name in groups if roles[name] == role]
+        if len(matches) != 1 or matches[0] not in groups or roles.get(matches[0]) != role:
             raise RuntimeError(f"expected exactly one {env_name} in {a.cluster}; found {matches}")
         result.append((matches[0], desired))
     return result
@@ -264,11 +319,11 @@ def resize(a, aws, name, desired, deadline):
     else:
         raise TimeoutError(f"nodegroup {name} remained busy")
     while time.monotonic() < deadline:
-        update_state = aws["eks"].describe_update(name=a.cluster, nodegroupName=name, updateId=update)["update"]
-        if update_state["status"] == "Successful":
+        progress = aws["eks"].describe_update(name=a.cluster, nodegroupName=name, updateId=update)["update"]
+        if progress["status"] == "Successful":
             return
-        if update_state["status"] in ("Failed", "Cancelled"):
-            raise RuntimeError(f"nodegroup update failed: {update_state}")
+        if progress["status"] in ("Failed", "Cancelled"):
+            raise RuntimeError(f"nodegroup update failed: {progress}")
         time.sleep(5)
     raise TimeoutError(f"nodegroup {name} update exceeded deadline")
 
@@ -331,46 +386,101 @@ def cleanup(a, aws, deadline=None):
     raise TimeoutError("capacity release not confirmed before teardown deadline")
 
 
-def cleanup_locked(a, aws, state_path):
+def begin_cleanup(a, state_path, reason):
+    def change(state):
+        if state.get("released"):
+            return
+        if not state.get("cleanup_deadline"):
+            now = time.time()
+            state.update(last_work_phase=state.get("phase"), cleanup_started_at=now,
+                         cleanup_deadline=now+a.teardown_timeout, cleanup_reason=reason)
+        state.update(phase="cleanup", deadline=state["cleanup_deadline"])
+    return update_state(state_path, change)
+
+
+def cleanup_locked(a, aws, state_path, reason="controller"):
     import fcntl
+    state = begin_cleanup(a, state_path, reason)
+    if state.get("released"):
+        return
     with state_path.with_suffix(".lock").open("w") as lock:
-        deadline = time.monotonic() + a.teardown_timeout
+        deadline = time.monotonic() + max(0, state["cleanup_deadline"]-time.time())
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                if json.loads(state_path.read_text()).get("released"):
+                    return
                 if time.monotonic() >= deadline:
                     raise TimeoutError("another cleanup process still owns the lock; release unconfirmed")
-                time.sleep(5)
+                time.sleep(min(1, max(0, deadline-time.monotonic())))
         state = json.loads(state_path.read_text())
         if state.get("released"):
             return
-        cleanup_deadline = time.monotonic() + a.teardown_timeout
-        retry_transient(lambda: cleanup(a, aws, deadline=cleanup_deadline), cleanup_deadline)
-        state = json.loads(state_path.read_text()); state["released"] = True
-        save_state(state_path, state)
+        update_state(state_path, cleanup_owner_pid=os.getpid(), cleanup_owner_start_ticks=process_start_ticks(os.getpid()))
+        print(f"Phase: cleanup; up to {max(0, int(deadline-time.monotonic()))}s to verify compute release", flush=True)
+        try:
+            retry_transient(lambda: cleanup(a, aws, deadline=deadline), deadline)
+        except BaseException as exc:
+            update_state(state_path, phase="cleanup-failed", cleanup_error=str(exc))
+            raise
+        update_state(state_path, released=True, phase="complete", cleanup_completed_at=time.time(), cleanup_error=None)
+        print("Compute release confirmed; EKS/FSx retained.", flush=True)
+
+
+def expire_cleanup(state_path):
+    expired = []
+    def change(state):
+        if not state.get("released") and time.time() >= state["cleanup_deadline"]:
+            state.update(phase="cleanup-failed", cleanup_error="Cleanup deadline expired; release unconfirmed")
+            signal_process(state.get("child_pgid"), state.get("child_start_ticks"), signal.SIGKILL, group=True)
+            signal_process(state["pid"], state.get("pid_start_ticks"), signal.SIGKILL)
+            expired.append(True)
+    update_state(state_path, change)
+    return bool(expired)
 
 
 def watchdog(state_path):
     state_path = Path(state_path)
+    update_state(state_path, watchdog_ready=True)
     while True:
         state = json.loads(state_path.read_text())
         if state.get("released") or state.get("cancelled"):
             return
-        deadline = min(state["deadline"], state["hard_deadline"])
-        if time.time() >= deadline:
-            break
-        time.sleep(min(5, max(0.1, deadline - time.time())))
-    print("Hard deadline reached; watchdog initiating compute cleanup", flush=True)
-    for pid, is_group in ((state.get("child_pgid"), True), (state["pid"], False)):
-        if pid:
-            try:
-                (os.killpg if is_group else os.kill)(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-    a = argparse.Namespace(**state["settings"])
-    cleanup_locked(a, clients(a), state_path)
+        alive = process_alive(state["pid"], state.get("pid_start_ticks"))
+        if state.get("cleanup_deadline"):
+            if time.time() >= state["cleanup_deadline"]:
+                if expire_cleanup(state_path):
+                    raise TimeoutError("Cleanup deadline expired; inspect service APIs before further work")
+                return
+            if alive:
+                time.sleep(min(1, max(0.1, state["cleanup_deadline"]-time.time())))
+                continue
+        elif alive and time.time() < min(state["deadline"], state["hard_deadline"]):
+            time.sleep(min(1, max(0.1, min(state["deadline"], state["hard_deadline"])-time.time())))
+            continue
+        # Recheck under the state lock before labeling a work timeout. The main
+        # process may have entered its separately bounded cleanup in the meantime.
+        a = argparse.Namespace(**state["settings"])
+        reason = "work deadline" if alive else "controller exited"
+        state = begin_cleanup(a, state_path, reason)
+        if state.get("released"):
+            return
+        if state.get("cleanup_reason") != reason and alive:
+            continue
+        print(f"Watchdog: {reason}; requesting bounded compute cleanup", flush=True)
+        signal_process(state.get("child_pgid"), state.get("child_start_ticks"), signal.SIGTERM, group=True)
+        signal_process(state["pid"], state.get("pid_start_ticks"), signal.SIGTERM)
+        try:
+            cleanup_locked(a, clients(a), state_path, reason=reason)
+        except BaseException:
+            latest = json.loads(state_path.read_text())
+            if time.time() >= latest.get("cleanup_deadline", 0):
+                signal_process(latest.get("child_pgid"), latest.get("child_start_ticks"), signal.SIGKILL, group=True)
+                signal_process(latest["pid"], latest.get("pid_start_ticks"), signal.SIGKILL)
+            raise
+        return
 
 
 def transition(a, stage, deadline, state_path):
@@ -423,9 +533,13 @@ def set_phase(state_path, phase, timeout, overall_deadline):
     deadline = min(overall_deadline, time.monotonic() + timeout)
     if deadline <= time.monotonic():
         raise TimeoutError("overall evaluation deadline reached")
-    state = json.loads(state_path.read_text())
-    state.update(phase=phase, deadline=min(state["hard_deadline"], time.time() + deadline - time.monotonic()))
-    save_state(state_path, state)
+    def change(state):
+        if state.get("cleanup_deadline") or state.get("released"):
+            raise RuntimeError("Evaluation cannot resume after cleanup has started")
+        if state.get("watchdog_pid") and not process_alive(state["watchdog_pid"], state.get("watchdog_start_ticks")):
+            raise RuntimeError("Watchdog exited; stopping work and releasing compute")
+        state.update(phase=phase, deadline=min(state["hard_deadline"], time.time()+deadline-time.monotonic()))
+    update_state(state_path, change)
     print(f"Phase: {phase}; up to {int(deadline-time.monotonic())}s remaining in this phase", flush=True)
     return deadline
 
@@ -487,26 +601,82 @@ def wait_for_capacity(a, aws, stage, deadline, directory, state_path):
     raise TimeoutError("GPU/Ray readiness deadline reached; evaluation was not started")
 
 
+def verify_runtime(a, deadline, directory, state_path):
+    """Check actual node/runtime versions and mounted payload before opening the gate."""
+    nodes = json.loads(command(a, kube(a, "get", "nodes", "-o", "json"), deadline, capture=True, state_path=state_path))
+    versions = {node["metadata"]["name"]: node["status"]["nodeInfo"]["kubeletVersion"]
+                for node in nodes["items"]}
+    pods = json.loads(command(a, kube(a, "get", "pods", "-l", f"ray.io/cluster={RAY_CLUSTER}", "-o", "json"),
+                              deadline, capture=True, state_path=state_path))
+    evidence = []
+    for pod in pods["items"]:
+        if pod["metadata"].get("deletionTimestamp") or pod.get("status", {}).get("phase") != "Running":
+            continue
+        container = pod["spec"]["containers"][0]
+        if container["image"] != a.image:
+            raise RuntimeError("Runtime pod image differs from the requested digest")
+        node = pod["spec"]["nodeName"]
+        if not versions.get(node, "").startswith(f"v{a.kubernetes_version}."):
+            raise RuntimeError(f"Node {node} kubelet {versions.get(node)} differs from Kubernetes {a.kubernetes_version}")
+        prefix = kube(a, "exec", pod["metadata"]["name"], "-c", container["name"], "--")
+        gpu = command(a, prefix + ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                      deadline, capture=True, state_path=state_path).strip()
+        rows = [row.split(",") for row in gpu.splitlines() if row.strip()]
+        if len(rows) != 1 or len(rows[0]) != 2 or not rows[0][1].strip().startswith(platform_config.NVIDIA_DRIVER_BRANCH + "."):
+            raise RuntimeError(f"Expected one GPU on driver branch {platform_config.NVIDIA_DRIVER_BRANCH}; observed {gpu!r}")
+        ray = command(a, prefix + ["/isaac-sim/python.sh", "-c", "import ray; print('RAY_VERSION='+ray.__version__)"],
+                      deadline, capture=True, state_path=state_path)
+        if f"RAY_VERSION={platform_config.RAY_VERSION}" not in ray.splitlines():
+            raise RuntimeError(f"Pod Ray version differs from the declared {platform_config.RAY_VERSION}: {ray}")
+        command(a, prefix + ["test", "-f" if a.kind == "checkpoint" else "-d", a.path],
+                deadline, state_path=state_path)
+        evidence.append({"pod": pod["metadata"]["name"], "node": node, "kubelet": versions[node],
+                         "gpu": gpu, "ray": platform_config.RAY_VERSION, "image": a.image,
+                         "payload": a.path})
+    if len(evidence) != a.workers + 1 or len({item["node"] for item in evidence}) != a.workers + 1:
+        raise RuntimeError("Runtime verification did not observe the full single-GPU fleet")
+    (directory / "runtime-platform.json").write_text(json.dumps(evidence, indent=2))
+    print(f"Runtime verified: {len(evidence)} nodes, Kubernetes {a.kubernetes_version}, Ray {platform_config.RAY_VERSION}, driver branch {platform_config.NVIDIA_DRIVER_BRANCH}", flush=True)
+
+
 def report(a, results):
-    print("Stage | Successes | Rate | Wilson 95% CI | Configured ref | Ref above CI?")
+    print("Stage | Successes | Rate | Wilson 95% CI" + (" | Configured ref | Ref above CI?" if a.refs else ""))
     short = []
     for stage, doc in zip(a.stages, results):
         n = a.n; p = doc["metrics"]["success_once"]; z = 1.96
         center = (p + z*z/(2*n)) / (1 + z*z/n)
         half = z*math.sqrt(p*(1-p)/n + z*z/(4*n*n)) / (1 + z*z/n)
         lo, hi = max(0, center-half)*100, min(1, center+half)*100
-        above = a.refs[stage-1] > hi + 1e-9
+        above = bool(a.refs and a.refs[stage-1] > hi + 1e-9)
         if above:
             short.append(stage)
-        print(f"{stage} | {round(p*n)}/{n} | {p*100:.2f}% | [{lo:.2f}, {hi:.2f}]% | {a.refs[stage-1]:.2f}% | {above}")
-    print(f"VERDICT: CONTINUE — reference above upper CI at stages {short}" if short else
-          "VERDICT: PASS — reference is not above the upper CI at any swept stage")
+        line = f"{stage} | {round(p*n)}/{n} | {p*100:.2f}% | [{lo:.2f}, {hi:.2f}]%"
+        print(line + (f" | {a.refs[stage-1]:.2f}% | {above}" if a.refs else ""))
+    print(f"Evaluation results verified: {len(results)}/{len(a.stages)} stages.", flush=True)
+    if a.refs:
+        print(f"REFERENCE COMPARISON: reference above upper interval at stages {short}." if short else
+              "REFERENCE COMPARISON: reference is not above the upper interval at any stage.")
+        print("Reference comparison does not determine execution success or establish convergence.")
 
 
 def interrupted(signum, frame):
     # selectors/SDK polling may treat InterruptedError as retryable EINTR.
     # KeyboardInterrupt escapes those loops so execute() reaches finally cleanup.
     raise KeyboardInterrupt(f"received signal {signum}")
+
+
+def arm_watchdog(state_path):
+    with (state_path.parent / "watchdog.log").open("w") as log:
+        process = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--watchdog", str(state_path)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    update_state(state_path, watchdog_pid=process.pid, watchdog_start_ticks=process_start_ticks(process.pid))
+    until = time.monotonic() + 15
+    while not json.loads(state_path.read_text()).get("watchdog_ready"):
+        if process.poll() is not None or time.monotonic() >= until:
+            update_state(state_path, cancelled=True)
+            raise RuntimeError("Watchdog did not acknowledge readiness; no deployment was started")
+        time.sleep(.1)
 
 
 def execute(a):
@@ -521,8 +691,14 @@ def execute(a):
     directory = Path(tempfile.mkdtemp(prefix=a.run_id + "-"))
     a.kubeconfig = str(directory / "kubeconfig")
     if a.backend == "eks":
+        import eks_preflight
+        outputs = eks_preflight.existing(a, aws)
+        if outputs is None:
+            raise RuntimeError("Deploy an idle EKS foundation with deploy-eks.sh before evaluation")
+        eks_preflight.image_and_addons(a, aws)
         deadline = time.monotonic() + 120
         command(a, kubeconfig_command(a, aws), deadline)
+        eks_preflight.crd_ownership(a.kubeconfig, a.env)
         command(a, kube(a, "get", "rayclusters", "-o", "name"), deadline, capture=True)
         # This stack cannot train and evaluate concurrently. Refuse active compute
         # before arming cleanup, so a refusal cannot tear down another job.
@@ -547,12 +723,11 @@ def execute(a):
     if input(f"Type 'eval-checkpoint' to confirm {len(a.stages)} stages on {a.workers+1} nodes, overall limit {a.max_total_runtime}s (capacity wait up to {a.capacity_wait}s) plus cleanup: ") != "eval-checkpoint":
         raise RuntimeError("confirmation mismatch")
     state_path = directory / "state.json"
-    state = dict(pid=os.getpid(), child_pgid=None, released=False, phase="setup",
+    state = dict(pid=os.getpid(), pid_start_ticks=process_start_ticks(os.getpid()),
+                 child_pgid=None, child_start_ticks=None, released=False, phase="setup",
                  deadline=time.time()+min(a.setup_timeout, a.max_total_runtime), hard_deadline=time.time()+a.max_total_runtime, settings={**vars(a), "env": {k: v for k, v in a.env.items() if k.startswith("EKS_")}})
     save_state(state_path, state)
-    with (directory / "watchdog.log").open("w") as log:
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watchdog", str(state_path)],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    arm_watchdog(state_path)
     print(f"Watchdog armed; local evidence: {directory}", flush=True)
     old_handlers = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
     results = []
@@ -572,6 +747,9 @@ def execute(a):
             if index:
                 transition(a, stage, deadline, state_path)
             wait_for_capacity(a, aws, stage, deadline, directory, state_path)
+            if index == 0:
+                deadline = set_phase(state_path, f"stage-{stage}:verify", a.verify_timeout, overall_deadline)
+                verify_runtime(a, deadline, directory, state_path)
             deadline = set_phase(state_path, f"stage-{stage}:evaluation", a.max_runtime, overall_deadline)
             set_start_gate(a, stage, deadline, state_path)
             print(f"Starting stage {stage} on the acquired fleet", flush=True)
@@ -589,6 +767,10 @@ def execute(a):
             else:
                 raise TimeoutError(f"stage {stage} exceeded its deadline")
         report(a, results)
+        update_state(state_path, evaluation_complete=True)
+    except BaseException as exc:
+        update_state(state_path, work_error=str(exc), evaluation_complete=False)
+        raise
     finally:
         # A second interrupt must not abandon cleanup; the detached watchdog still
         # has its own bounded cleanup path if this process dies.
@@ -599,6 +781,7 @@ def execute(a):
         finally:
             for sig, handler in old_handlers.items():
                 signal.signal(sig, handler)
+    print("EXECUTION SUCCEEDED: requested stages completed and compute release verified.", flush=True)
 
 
 def main(argv=None):

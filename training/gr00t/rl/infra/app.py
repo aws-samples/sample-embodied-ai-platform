@@ -10,12 +10,18 @@ Deploy (SageMaker heterogeneous):
 
 Deploy (EKS + KubeRay):
   cdk deploy --context compute_backend=eks \\
+    --context kubernetes_version=1.35 \\
+    --context node_ami_release=<verified-1.35-node-release> \\
+    --context fsx_subnet_id=<private-subnet-id> \\
     --context vpc_id=<your-vpc-id> \\
     --context s3_data_bucket=<your-s3-bucket> \\
     --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag>
 
 Deploy (EKS + KubeRay - eval on a saved checkpoint):
   cdk deploy --context compute_backend=eks \\
+    --context kubernetes_version=1.35 \\
+    --context node_ami_release=<verified-1.35-node-release> \\
+    --context fsx_subnet_id=<private-subnet-id> \\
     --context vpc_id=<your-vpc-id> \\
     --context s3_data_bucket=<your-s3-bucket> \\
     --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag> \\
@@ -24,6 +30,9 @@ Deploy (EKS + KubeRay - eval on a saved checkpoint):
 
 Deploy (EKS + KubeRay - eval of a base/SFT model on FSx):
   cdk deploy --context compute_backend=eks \\
+    --context kubernetes_version=1.35 \\
+    --context node_ami_release=<verified-1.35-node-release> \\
+    --context fsx_subnet_id=<private-subnet-id> \\
     --context vpc_id=<your-vpc-id> \\
     --context s3_data_bucket=<your-s3-bucket> \\
     --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag> \\
@@ -64,7 +73,7 @@ Context parameters:
                           Pick AZs with EKS eligibility + FSx-Lustre support + g6e capacity.
   network_nat_gateways  - NAT gateway count for the bootstrap VPC (network only, default: 1;
                           set 2 for one-NAT-per-AZ resilience)
-  max_epochs            - EKS train only. Bound the run to N global_steps (default: entrypoint's 1000). Pair with save_interval for a cost-bounded run that still writes an eval-able checkpoint.
+  max_epochs            - EKS train only. Bound the run to N global_steps (default: entrypoint's 1000). The default save interval is two; this limits steps, not resource lifetime.
   "mode"                - "train" (default) or "eval" — routes the EKS backend to training or standalone eval
   "eval_ckpt"           - Full path to actor checkpoint (.pt) for mode=eval; ignored for mode=train
   "model_path"          - Full FSx-visible path (mount root /mnt/fsx) to the model dir. When omitted, the entrypoint's default (RL model) is used. Enables SFT/RL model swap without editing the entrypoint.
@@ -76,12 +85,21 @@ Context parameters:
   "eval_inject_noise"   - Optional string. When set to "true", appends EVAL_INJECT_NOISE=true to the eval head-pod env. On the FSx-side, the patched RLinf gr00t_action_model.py reads this env var and, when true, uses the train-mode noise formula (flow_sde + noise_level yaml default) at eval time instead of the deterministic x_t_std=0 branch. Diagnostic knob for probing whether eval-time sampling temperature affects results. Requires the corresponding FSx-side patch to have any effect. Additive-only; when unset the patched Python code preserves original eval-mode behavior byte-identically.
   "noise_level"         - Optional string (float). When set, appends NOISE_LEVEL=<val> to the eval head-pod env, and entrypoint-eks.sh emits ++actor.rl_head_config.noise_level=<val> as a Hydra override. Used only when eval_inject_noise=true. Yaml default is 0.3 (flow_sde); sweep values (e.g. {0.1, 0.6, 1.0}) to characterize the noise-vs-success curve. Additive-only; unset preserves the shipped yaml default.
   "save_video"          - Optional string (EKS eval only). Set to "true" to write MP4 rollout videos to ${LOG_DIR}/video/eval/ (exported to S3 via DRA). Default off — the entrypoint forces SAVE_VIDEO=False unless this is set.
-  "kuberay_version"     - Optional string (EKS only). KubeRay operator Helm chart version. Default "1.1.0" is the validated version — a deploy without this flag synthesizes exactly the frozen 1.1.0 stack. Pass --context kuberay_version=1.2.0 for async node-recovery (which needs KubeRay >= 1.2.0). Omit the flag to fall back to 1.1.0; no in-place mutation of the validated stack.
+  "kuberay_version"     - Both EKS backends: matched operator/CRD version from
+                          platform-versions.json (1.2.2). Other values require a
+                          corresponding packaged CRD upgrade.
+  "node_ami_release"    - Required for standard EKS. Verified AL2023 NVIDIA release,
+                          <minor>.<patch>-<date>, matching kubernetes_version.
+  "eks_stack_name"      - Standard EKS stack name (default GR00TRLEKSStack).
+  "eks_cluster_name"    - Standard EKS cluster name (default gr00t-rl-eks).
+  "provision_nodes"     - Standard EKS: false creates node groups at desired size 0.
+                          Direct CDK defaults true; deploy-eks.sh defaults false.
   "rollout_subnet_ids"  - Optional string (EKS only). Default-off capacity-resilient rollout knob. Unset keeps the RolloutNodes node group on the single-AZ FSx subnet (byte-identical synth). Set to one or more comma-separated private subnet IDs to place the rollout fleet in a different AZ (chasing g6e capacity) while the learner and FSx stay in the FSx AZ. Applies to the RolloutNodes NG ONLY — the learner NG stays on the FSx subnet, and the eval-learner NG stays on the FSx subnet unless eval_learner_subnet_ids is also set. Reversible by omitting the flag; subnet IDs are supplied at deploy via --context and never committed.
   "eval_learner_subnet_ids" - Optional string (EKS only). Default-off capacity-resilient EVAL knob. Unset keeps the EvalLearnerNodes NG (which runs the eval head pod) on the single-AZ FSx subnet (byte-identical synth). Set to comma-separated private subnet IDs to place the eval-learner in another AZ when the FSx AZ is g6e-capacity-dry; FSx stays put and is read cross-AZ (the static CSI PV has no topology affinity). Pair with rollout_subnet_ids=<same subnet> so the eval head + rollout workers co-locate intra-AZ. Reversible by omitting; subnet IDs supplied at deploy via --context, never committed.
   "hyperpod_ami_id"     - Required for hyperpod-eks compute. Pin a regional HyperPod AMI
                           verified with the selected Kubernetes minor and Isaac Sim image.
-  "kubernetes_version"  - Required string (hyperpod-eks compute). EKS control-plane minor: one of
+  "kubernetes_version"  - EKS control-plane minor (default1.35 for standard EKS;
+                          explicit for HyperPod). One of
                           1.31, 1.32, 1.33, 1.34, 1.35. Selects BOTH the cluster version
                           and the matching kubectl Lambda layer, which must stay within one minor
                           of the control plane or CDK manifest updates and TEARDOWN fail.
@@ -97,8 +115,11 @@ from eks_kuberay_stack import EKSKubeRayStack
 from artifacts_stack import GR00TRLArtifactsStack
 from network_stack import GR00TRLNetworkStack
 from hyperpod_eks_stack import HyperPodEKSStack
+import platform_config
 
 app = cdk.App()
+if os.environ.get("DEPLOYMENT_OWNER"):
+    cdk.Tags.of(app).add("DeploymentOwner", os.environ["DEPLOYMENT_OWNER"])
 
 # Region portability: derive the region from the environment with NO baked default.
 # A hardcoded default (previously "us-west-2") silently misdeploys when the operator
@@ -256,7 +277,11 @@ elif compute_backend in ("eks", "hyperpod-eks") and (
 elif compute_backend == "eks":
     stack = EKSKubeRayStack(
         app,
-        "GR00TRLEKSStack",
+        app.node.try_get_context("eks_stack_name") or "GR00TRLEKSStack",
+        cluster_name=app.node.try_get_context("eks_cluster_name") or "gr00t-rl-eks",
+        kubernetes_version=app.node.try_get_context("kubernetes_version") or platform_config.DEFAULT_KUBERNETES_VERSION,
+        node_ami_release=app.node.try_get_context("node_ami_release"),
+        provision_nodes=str(app.node.try_get_context("provision_nodes")).lower() not in ("false", "0", "no"),
         vpc_id=app.node.try_get_context("vpc_id"),
         s3_data_bucket=app.node.try_get_context("s3_data_bucket"),
         image_uri=app.node.try_get_context("image_uri"),
@@ -297,7 +322,7 @@ elif compute_backend == "eks":
         # None => entrypoint default SAVE_VIDEO=False (eval videos off). Set
         # --context save_video=true to write MP4 rollouts to ${LOG_DIR}/video/eval/.
         save_video=app.node.try_get_context("save_video"),
-        kuberay_version=app.node.try_get_context("kuberay_version") or "1.1.0",
+        kuberay_version=app.node.try_get_context("kuberay_version"),
         rollout_subnet_ids=app.node.try_get_context("rollout_subnet_ids"),
         eval_learner_subnet_ids=app.node.try_get_context("eval_learner_subnet_ids"),
         fsx_subnet_id=app.node.try_get_context("fsx_subnet_id"),
@@ -330,6 +355,7 @@ elif compute_backend == "hyperpod-eks":
         # kubectl Lambda layer stays within one minor of the control plane; otherwise
         # CDK manifest updates and teardown start failing against the upgraded cluster.
         kubernetes_version=app.node.try_get_context("kubernetes_version"),
+        kuberay_version=app.node.try_get_context("kuberay_version"),
         learner_instance_type=(
             app.node.try_get_context("learner_instance_type") or "ml.p5.48xlarge"
         ),

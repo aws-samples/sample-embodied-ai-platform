@@ -27,8 +27,9 @@ RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-build-isolation --us
 RUN /isaac-sim/python.sh -m pip install --no-cache-dir \
     "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp311-cp311-linux_x86_64.whl"
 
-# Ray (RLinf minimum 2.47.0) — use --ignore-installed to avoid Isaac Sim conflicts
-RUN /isaac-sim/python.sh -m pip install --no-cache-dir --ignore-installed "ray[default]==2.47.0"
+# Shared with the EKS RayCluster declarations; use --ignore-installed for Isaac Sim.
+COPY runtime-versions.json /opt/gr00t-runtime-versions.json
+RUN /isaac-sim/python.sh -c "import json,subprocess,sys; v=json.load(open('/opt/gr00t-runtime-versions.json'))['ray']; subprocess.check_call([sys.executable,'-m','pip','install','--no-cache-dir','--ignore-installed','ray[default]=='+v])"
 
 # GR00T + RLinf dependencies (pinned to match i4h-workflows v0.5.0)
 COPY requirements-unified.txt /tmp/requirements-unified.txt
@@ -49,7 +50,8 @@ assert torch.__version__.startswith('2.8'), f'Expected torch 2.8.x, got {torch._
 import flash_attn; \
 assert flash_attn.__version__ == '2.8.3', f'Expected flash_attn 2.8.3, got {flash_attn.__version__}'; \
 import ray; \
-assert ray.__version__ == '2.47.0', f'Expected ray 2.47.0, got {ray.__version__}'; \
+import json; \
+assert ray.__version__ == json.load(open('/opt/gr00t-runtime-versions.json'))['ray'], f'Unexpected Ray version: {ray.__version__}'; \
 from transformers import AutoModelForVision2Seq; \
 print(f'VERIFIED: torch={torch.__version__}, flash_attn={flash_attn.__version__}, ray={ray.__version__}, transformers OK') \
 "

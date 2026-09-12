@@ -130,45 +130,40 @@ Use the matching backend workflow. Batch has its own build and staging projects.
 
 ### EKS and KubeRay
 
-Pin the placement settings once and reuse them for deployment, mode changes,
-and teardown:
+Use Kubernetes `1.35` for new deployments. Pin a matching AL2023 NVIDIA node
+release after checking its regional availability and driver compatibility.
+See [image selection and upgrades](infra/EKS-UPGRADES.md).
 
 ```bash
 export VPC_ID='<vpc-id>'
 export FSX_SUBNET_ID='<private-subnet-id>'
+export KUBERNETES_VERSION='1.35'
+export EKS_NODE_AMI_RELEASE='<verified-1.35-node-release>'
+export EKS_STACK_NAME='GR00TRLEKSStack'
+export EKS_CLUSTER_NAME='gr00t-rl-eks'
+export MODE=eval NUM_ROLLOUT_WORKERS=1 EKS_NUM_ROLLOUT_WORKERS=1 EVAL_TOTAL_ENVS=8
+export EKS_ROLLOUT_INSTANCE_TYPE=g6e.8xlarge
+export EKS_ROLLOUT_SUBNET_IDS="$FSX_SUBNET_ID"
+export EKS_EVAL_LEARNER_SUBNET_IDS="$FSX_SUBNET_ID"
 
-CTX=(
-  --context compute_backend=eks
-  --context "vpc_id=${VPC_ID}"
-  --context "s3_data_bucket=${S3_DATA_BUCKET}"
-  --context "image_uri=${IMAGE_URI}"
-  --context "fsx_subnet_id=${FSX_SUBNET_ID}"
-  --context "rollout_subnet_ids=${FSX_SUBNET_ID}"
-  --context "eval_learner_subnet_ids=${FSX_SUBNET_ID}"
-)
-
-cdk deploy GR00TRLEKSStack "${CTX[@]}" \
-  --context mode=eval \
-  --context rollout_instance_type=g6e.8xlarge \
-  --context num_rollout_workers=1 \
-  --context eval_total_envs=8
+./deploy-eks.sh
+./deploy-eks.sh --execute
 ```
 
-This starts an eight-episode evaluation on two GPU nodes: one eval head and one
-worker. Run the stack's `KubeconfigCommand` output to configure access, then
-inspect the pods:
+The first command previews deployment. The second verifies AWS identity, image,
+add-on availability and any existing foundation, then deploys EKS, FSx and node
+groups with desired size zero. EKS and FSx still incur charges. Use distinct
+stack and cluster names for an isolated deployment.
 
-```bash
-kubectl get pods -n training
-kubectl logs -n training -l ray.io/node-type=head -f
-```
+Run the stack's `KubeconfigCommand` output to configure access. On an idle
+foundation, operator and Ray pods remain Pending until nodes are requested.
+Continue with the evaluation controller below to acquire compute, run stages,
+and release it automatically.
 
-Training and evaluation start when the Ray pods are ready. Continue with
-[Train and evaluate](#train-and-evaluate).
-
-For an automated EKS build-to-deploy flow, `prepare-artifacts.sh` also supports
-`--deploy` and trailing CDK arguments after `--`. The wrapper owns `image_uri`
-and `compute_backend`; do not repeat those in the trailing arguments.
+`prepare-artifacts.sh --deploy` uses the same foundation workflow with its
+verified image. Arguments after `--` go to `deploy-eks.sh`; do not repeat
+`image_uri` or `compute_backend`. Add `--provision-nodes` only when you intend to
+start the configured workload directly.
 
 ### HyperPod on EKS
 
@@ -246,7 +241,7 @@ configuration. It does not use the EKS deployment procedure.
 
 ## Train and evaluate
 
-The direct commands here use the EKS `CTX` array defined above. HyperPod's
+The commands below retain the environment exported during deployment. HyperPod's
 wrapper exposes `MODE=train|eval`; its evaluation lifecycle is described below.
 
 ### Training
@@ -254,7 +249,7 @@ wrapper exposes `MODE=train|eval`; its evaluation lifecycle is described below.
 Run a two-iteration pipeline check:
 
 ```bash
-cdk deploy GR00TRLEKSStack "${CTX[@]}" \
+./deploy-eks.sh --execute --provision-nodes \
   --context mode=train \
   --context num_rollout_workers=4 \
   --context rollout_instance_type=g6e.8xlarge \
@@ -276,25 +271,19 @@ supply both `learner_instance_type=p5.48xlarge` and `capacity_reservation_id`.
 
 ### Checkpoint evaluation
 
-Find the saved actor weights, then pass the full FSx file path:
+Use the controller for a saved actor checkpoint. Supply both the weights and
+the matching base model directory:
 
 ```bash
-kubectl exec -n training '<head-pod>' -- \
-  find /mnt/fsx/rl-training/results \
-  -path '*/global_step_2/actor/model_state_dict/full_weights.pt'
-
-export EVAL_CKPT='<full-fsx-path-to-full_weights.pt>'
-cdk deploy GR00TRLEKSStack "${CTX[@]}" \
-  --context mode=eval \
-  --context rollout_instance_type=g6e.8xlarge \
-  --context num_rollout_workers=1 \
-  --context eval_total_envs=8 \
-  --context "eval_ckpt=${EVAL_CKPT}"
+export MODEL_PATH='/mnt/fsx/models/<matching-model-directory>'
+./eval-checkpoint.sh --backend eks \
+  --ckpt "s3://${S3_DATA_BUCKET}/<checkpoint-key>/full_weights.pt" \
+  --n 8
 ```
 
-Omit `eval_ckpt` to evaluate the selected model directory directly. Direct CDK
-evaluation expects an FSx path; the sweep helper below can translate an S3 URI.
-For EKS video capture, add `--context save_video=true`. Videos are off by default.
+The command previews the run. Add `--execute` to run it on the idle foundation.
+Omit `--ckpt` to evaluate the model directory directly. The controller accepts
+S3 URIs or FSx paths; direct CDK evaluation accepts FSx paths only.
 
 Every eval node, including the head, runs environments. Choose the worker count
 explicitly:
@@ -325,7 +314,9 @@ Python environment used by `python3`; the caller also needs ECR DescribeImages a
 Execution checks CDK CLI/library compatibility before deployment. HyperPod also
 requires an AWS CLI v2 with the cluster event APIs and continuous-provisioning inputs.
 
-The controller resolves the ECR image to a digest before deployment. Each stage
+The controller resolves the ECR image to a digest before deployment. Before
+opening the first stage's start gate, it checks the actual kubelet, Ray version,
+GPU driver branch, image and mounted payload on every requested node. Each stage
 receives an explicit success threshold, checked against the simulator’s applied
 termination setting. The head writes a terminal
 JSON result to `s3://<bucket>/rl-eval-results/<run-id>/stage-<N>.json`; the controller
@@ -348,17 +339,25 @@ before deployment. The limits are seconds:
 |---|---:|---|
 | `--setup-timeout` | 5400 | Deployment |
 | `--capacity-wait` | 3600 | GPU and Ray readiness before each stage |
+| `--verify-timeout` | 900 | First-stage node and runtime checks |
 | `--max-runtime` | 10800 | Evaluation per stage |
 | `--max-total-runtime` | 10800 | Deployment, waiting and all stages combined |
 
 The overall limit always wins; starting another stage never extends it.
-`TEARDOWN_TIMEOUT` separately bounds compute cleanup. Results remain in S3 and the
+`TEARDOWN_TIMEOUT` separately bounds compute cleanup from its first attempt;
+retries and watchdog takeover share that deadline. During cleanup, the work
+deadline no longer raises an alarm. An exit-zero execution means every requested
+stage completed and compute release was verified. `--ref "100,93.75,85.9,78.1"`
+adds an optional statistical comparison without changing execution success.
+Results remain in S3 and the
 printed local run directory. Keep the controller host running; its watchdog
 cannot survive host loss.
 
 HyperPod execution requires the subnet, Kubernetes and AMI pins above and refuses
-an existing HyperPod cluster. EKS execution requires an existing idle stack, checks Kubernetes access and refuses
-active training/evaluation node groups. Run one controller per stack. Set `FSX_SUBNET_ID` to the deployed
+an existing HyperPod cluster. EKS execution requires an existing idle stack,
+`EKS_NODE_AMI_RELEASE`, and matching stack/cluster names. It checks Kubernetes
+access and refuses active capacity or implicit cluster upgrades.
+Run one controller per stack. Set `FSX_SUBNET_ID` to the deployed
 filesystem's subnet; cross-AZ placement uses `EKS_ROLLOUT_SUBNET_IDS` and
 `EKS_EVAL_LEARNER_SUBNET_IDS`. Compute cleanup retains the EKS control plane,
 FSx and other persistent resources.
@@ -412,9 +411,18 @@ placement contexts: CDK synthesizes the app before destroying a stack.
 For EKS:
 
 ```bash
-export COMPUTE_STACK=GR00TRLEKSStack
+export COMPUTE_STACK="$EKS_STACK_NAME"
 kubectl delete raycluster gr00t-rl-training -n training --ignore-not-found
-cdk destroy "$COMPUTE_STACK" "${CTX[@]}"
+cdk destroy "$COMPUTE_STACK" \
+  --context compute_backend=eks \
+  --context "eks_stack_name=${EKS_STACK_NAME}" \
+  --context "eks_cluster_name=${EKS_CLUSTER_NAME}" \
+  --context "vpc_id=${VPC_ID}" \
+  --context "s3_data_bucket=${S3_DATA_BUCKET}" \
+  --context "image_uri=${IMAGE_URI}" \
+  --context "fsx_subnet_id=${FSX_SUBNET_ID}" \
+  --context "kubernetes_version=${KUBERNETES_VERSION}" \
+  --context "node_ami_release=${EKS_NODE_AMI_RELEASE}"
 ```
 
 For HyperPod, delete `gr00t-rl-hyperpod` with

@@ -194,12 +194,12 @@ class StageTests(unittest.TestCase):
 
 class ControllerTests(unittest.TestCase):
     def setUp(self):
-        for name in ('tool_preflight','wait_for_capacity','set_start_gate'):
+        for name in ('tool_preflight','wait_for_capacity','set_start_gate','verify_runtime'):
             patcher=patch.object(controller,name)
             patcher.start();self.addCleanup(patcher.stop)
 
     def settings(self, extra=(), **env):
-        return controller.settings(['--backend', 'eks', '--model-path', '/mnt/fsx/models/example', *extra], env=env)
+        return controller.settings(['--backend', 'eks', '--model-path', '/mnt/fsx/models/example', *extra], env={'AWS_REGION':'us-east-2',**env})
 
     def test_dry_run_never_imports_aws_clients(self):
         with patch.object(controller, 'clients', side_effect=AssertionError('AWS forbidden')), patch.dict(os.environ, {}, clear=True):
@@ -269,7 +269,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_failed_deploy_still_invokes_cleanup_after_watchdog_is_armed(self):
         a=controller.settings(['--backend','hyperpod-eks','--model-path','/mnt/fsx/models/example','--stages','4','--execute'], env={
-            'CDK_DEFAULT_ACCOUNT':OWNER,'S3_DATA_BUCKET':BUCKET,'IMAGE_URI':f'{OWNER}.dkr.ecr.us-east-2.amazonaws.com/example:tag','VPC_ID':'vpc-example',
+            'AWS_REGION':'us-east-2','CDK_DEFAULT_ACCOUNT':OWNER,'S3_DATA_BUCKET':BUCKET,'IMAGE_URI':f'{OWNER}.dkr.ecr.us-east-2.amazonaws.com/example:tag','VPC_ID':'vpc-example',
             'FSX_SUBNET_ID':'subnet-example','KUBERNETES_VERSION':'1.31','HYPERPOD_AMI_ID':'ami-example'})
         aws={'sts':Mock(),'sagemaker':Mock(),'s3':Mock(),'ecr':Mock()}
         aws['ecr'].describe_images.return_value={'imageDetails':[{'imageDigest':'sha256:'+'a'*64}]}
@@ -282,7 +282,7 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller,'hp_state',return_value=None), patch.object(contract,'read',return_value=None), \
                 patch('builtins.input',return_value='eval-checkpoint'), \
                 patch.object(controller.tempfile,'mkdtemp',return_value=tmp), \
-                patch.object(controller.subprocess,'Popen',side_effect=lambda *a,**kw: events.append('watchdog')), \
+                patch.object(controller,'arm_watchdog',side_effect=lambda *a,**kw: events.append('watchdog')), \
                 patch.object(controller,'command',side_effect=launch), \
                 patch.object(controller,'cleanup_locked',side_effect=lambda *a:events.append('cleanup')):
             with self.assertRaisesRegex(RuntimeError,'deployment failed'): controller.execute(a)
@@ -300,7 +300,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_initial_stage_restarts_pending_pods_after_deploy(self):
         a=controller.settings(['--backend','hyperpod-eks','--model-path','/mnt/fsx/models/example','--stages','4','--execute'],env={
-            'CDK_DEFAULT_ACCOUNT':OWNER,'S3_DATA_BUCKET':BUCKET,'IMAGE_URI':f'{OWNER}.dkr.ecr.us-east-2.amazonaws.com/repo:tag',
+            'AWS_REGION':'us-east-2','CDK_DEFAULT_ACCOUNT':OWNER,'S3_DATA_BUCKET':BUCKET,'IMAGE_URI':f'{OWNER}.dkr.ecr.us-east-2.amazonaws.com/repo:tag',
             'VPC_ID':'vpc-example','FSX_SUBNET_ID':'subnet-example','KUBERNETES_VERSION':'1.31','HYPERPOD_AMI_ID':'ami-example'})
         aws={key:Mock() for key in ('sts','sagemaker','s3','ecr','cloudformation')}
         aws['sts'].get_caller_identity.return_value={'Account':OWNER}
@@ -318,7 +318,7 @@ class ControllerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(controller,'clients',return_value=aws), \
                 patch.object(controller,'hp_state',return_value=None),patch.object(contract,'read',side_effect=read), \
                 patch('builtins.input',return_value='eval-checkpoint'),patch.object(controller.tempfile,'mkdtemp',return_value=tmp), \
-                patch.object(controller.subprocess,'Popen'),patch.object(controller,'command',side_effect=run), \
+                patch.object(controller,'arm_watchdog'),patch.object(controller,'command',side_effect=run), \
                 patch.object(controller,'cleanup_locked',side_effect=lambda *args:events.append('cleanup')):
             controller.execute(a)
         self.assertEqual(events,['deploy','configure','restart','cleanup'])

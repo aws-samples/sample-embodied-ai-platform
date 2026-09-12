@@ -59,7 +59,8 @@ def compute_context(backend="hyperpod-eks", **overrides):
         "s3_data_bucket": "example-training-data",
         "image_uri": IMAGE,
         "fsx_subnet_id": SUBNET,
-        "kubernetes_version": "1.31",
+        "kubernetes_version": "1.35",
+        "node_ami_release": "1.35.7-20260903",
         "hyperpod_ami_id": AMI,
         **overrides,
     }

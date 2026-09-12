@@ -41,9 +41,8 @@
 #     (aws sagemaker create-training-plan) and its ARN exported as
 #     TRAINING_PLAN_ARN. Optional — omit and the learner falls back to on-demand
 #     (which then also needs the p5 "for cluster usage" quota > 0).
-#   - KubeRay must be >= 1.2.0 for HyperPod node-recovery pod replacement. The
-#     CDK stack currently pins 1.1.0; this script upgrades the operator to
-#     KUBERAY_VERSION (default 1.2.2) after cdk deploy. See "STEP 6".
+#   - CDK installs a matched KubeRay operator/CRD package. Existing unowned CRDs
+#     require the explicit migration procedure before this runbook is used.
 #
 # Ordering rationale (what this script ACTUALLY does — steps 3-7 below):
 #   1. Read-only preflight checks.
@@ -180,7 +179,7 @@ HYPERPOD_HELM_RELEASE="hyperpod-dependencies"
 HYPERPOD_HELM_NAMESPACE="kube-system"
 
 # KubeRay >= 1.2.0 required for HyperPod node-recovery pod replacement.
-KUBERAY_VERSION="${KUBERAY_VERSION:-1.2.2}"
+KUBERAY_VERSION="${KUBERAY_VERSION:-}"
 KUBERAY_NAMESPACE="kuberay-system"
 
 # Where to clone the HyperPod CLI (temp).
@@ -297,6 +296,7 @@ for bin in aws cdk kubectl helm git jq python3; do
   command -v "$bin" >/dev/null 2>&1 || die "Required CLI '$bin' not found on PATH."
 done
 ok "Required CLIs present (aws, cdk, kubectl, helm, git, jq, python3)"
+KUBERAY_VERSION="$(python3 "${SCRIPT_DIR}/platform_config.py" kuberay)"
 if [[ "$EXECUTE" -eq 1 ]]; then
   python3 "${SCRIPT_DIR}/runbook_preflight.py" --hyperpod
 else
@@ -355,7 +355,11 @@ if [[ "$EXECUTE" -eq 1 ]]; then
     --eks-name "$EKS_CLUSTER_NAME" --workers "$NUM_ROLLOUT_WORKERS" --eks-state)"
   case "$STATUS" in
     ABSENT) ok "EKS cluster not created yet." ;;
-    ACTIVE) ok "EKS cluster is ACTIVE." ;;
+    ACTIVE)
+      python3 "${SCRIPT_DIR}/eks_preflight.py" --region "$REGION" --account "$ACCOUNT_ID" \
+        --cluster "$EKS_CLUSTER_NAME" --stack "$STACK_NAME" --kubernetes-version "$KUBERNETES_VERSION" \
+        --bucket "$S3_DATA_BUCKET" --fsx-subnet "$FSX_SUBNET_ID" --fsx-capacity "${FSX_CAPACITY_GIB:-1200}"
+      ok "Existing EKS foundation pins and CRD ownership verified." ;;
     *) die "EKS cluster status=$STATUS; require ACTIVE or confirmed absence." ;;
   esac
 else
@@ -412,7 +416,7 @@ run aws s3 cp "$LIFECYCLE_SCRIPT" \
 # the deps chart in STEP 4, then add the cluster in STEP 7 (phase 2).
 say "STEP 3 — cdk deploy PHASE 1: ${STACK_NAME} (create_hyperpod_cluster=false)"
 echo "    Creates: EKS control plane, FSx for Lustre + DRA, FSx CSI addon,"
-echo "    KubeRay operator (1.1.0 from CDK; bumped in STEP 6), training ns,"
+echo "    Matched KubeRay operator/CRDs (${KUBERAY_VERSION}), training namespace,"
 echo "    StorageClass/PV/PVC, entrypoint ConfigMap, and the RayCluster CR."
 echo "    The SageMaker HyperPod CfnCluster is DEFERRED to phase 2 (STEP 7). ~25-30 min."
 
@@ -423,6 +427,8 @@ CDK_CONTEXT_ARGS=(
   --context "image_uri=${IMAGE_URI}"
   --context "fsx_subnet_id=${FSX_SUBNET_ID}"
   --context "kubernetes_version=${KUBERNETES_VERSION}"
+  --context "kuberay_version=${KUBERAY_VERSION}"
+  --context "fsx_capacity_gib=${FSX_CAPACITY_GIB:-1200}"
   --context "hyperpod_ami_id=${HYPERPOD_AMI_ID}"
   --context "num_rollout_workers=${NUM_ROLLOUT_WORKERS}"
   --context "mode=${MODE}"
@@ -502,17 +508,10 @@ else
 fi
 
 # =============================================================================
-#  STEP 6 — KubeRay >= 1.2.0 upgrade (HyperPod node-recovery pod replacement)
+#  STEP 6 — CDK owns the matched KubeRay operator and CRDs
 # =============================================================================
-# The CDK stack pins KubeRay 1.1.0 to mirror the eks path. HyperPod node recovery
-# needs KubeRay >= 1.2.0 so Ray pods on a replaced node are evicted + rescheduled
-# and rejoin the RayCluster. Upgrade the operator here.
-say "STEP 6 — Bump KubeRay operator to >= 1.2.0 (target ${KUBERAY_VERSION})"
-run helm repo add kuberay https://ray-project.github.io/kuberay-helm/
-run helm repo update
-run helm upgrade --install kuberay-operator kuberay/kuberay-operator \
-  --namespace "$KUBERAY_NAMESPACE" --create-namespace \
-  --version "$KUBERAY_VERSION"
+say "STEP 6 — KubeRay ${KUBERAY_VERSION} operator and CRDs managed by CDK"
+echo "    No out-of-band Helm upgrade is performed."
 
 # =============================================================================
 #  STEP 7 — cdk deploy PHASE 2 (add the HyperPod CfnCluster now that deps exist)

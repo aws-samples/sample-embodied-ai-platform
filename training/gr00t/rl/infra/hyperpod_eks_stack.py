@@ -85,34 +85,13 @@ from aws_cdk import (
     aws_logs as logs,
     aws_sagemaker as sagemaker,
 )
-from aws_cdk.lambda_layer_kubectl_v31 import KubectlV31Layer
-from aws_cdk.lambda_layer_kubectl_v32 import KubectlV32Layer
-from aws_cdk.lambda_layer_kubectl_v33 import KubectlV33Layer
-from aws_cdk.lambda_layer_kubectl_v34 import KubectlV34Layer
-from aws_cdk.lambda_layer_kubectl_v35 import KubectlV35Layer
 from constructs import Construct
 from eval_runtime import EvalRuntime
+import eks_platform
+from eks_platform import KUBECTL_LAYERS
+import platform_config
 
 
-# EKS control-plane version -> (CDK enum, matching kubectl Lambda-layer class).
-#
-# The kubectl layer is NOT cosmetic. Every CDK-managed Kubernetes object in this
-# stack (namespace, StorageClass, PV/PVC, entrypoint ConfigMap, RayCluster, the
-# KubeRay Helm release) is applied by a Lambda running this layer's kubectl binary.
-# AWS supports kubectl only within ONE minor of the control plane, so if the cluster
-# is upgraded past the pinned layer, later manifest updates -- AND TEARDOWN, which
-# also shells out to kubectl -- start failing. A stack pinned to 1.31 against a 1.35
-# cluster is the documented way to strand a stack in DELETE_FAILED.
-#
-# Upgrading a live cluster is one minor at a time; bump kubernetes_version in step
-# with it so the layer follows the control plane.
-KUBECTL_LAYERS = {
-    "1.31": (eks.KubernetesVersion.V1_31, KubectlV31Layer),
-    "1.32": (eks.KubernetesVersion.V1_32, KubectlV32Layer),
-    "1.33": (eks.KubernetesVersion.V1_33, KubectlV33Layer),
-    "1.34": (eks.KubernetesVersion.V1_34, KubectlV34Layer),
-    "1.35": (eks.KubernetesVersion.V1_35, KubectlV35Layer),
-}
 
 
 class HyperPodEKSStack(Stack):
@@ -161,6 +140,7 @@ class HyperPodEKSStack(Stack):
         envs_per_worker: str = None,
         rollout_subnet_ids: str = None,
         enable_cloudwatch_logs: bool = True,
+        kuberay_version: str = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -197,6 +177,7 @@ class HyperPodEKSStack(Stack):
                 "adding its aws-cdk.lambda-layer-kubectl-vNN dependency as well."
             )
         k8s_version, k8s_layer_cls = KUBECTL_LAYERS[kubernetes_version]
+        kuberay_version = platform_config.kuberay_version(kuberay_version)
 
         # ==============================================================
         # region 1. Import existing VPC and S3 data bucket  (mirrors eks region 1)
@@ -551,49 +532,15 @@ class HyperPodEKSStack(Stack):
         )
 
         # ==============================================================
-        # CORE COMPONENTS AS MANAGED ADD-ONS — REQUIRED FOR UPGRADABILITY.
-        #
-        # eks.Cluster provisions kube-proxy, CoreDNS and the VPC CNI as plain
-        # EKS-managed WORKLOADS, not as add-ons. That distinction is invisible until you
-        # upgrade: `update-addon` has nothing to update, so they stay pinned at the
-        # version the cluster was CREATED with while the control plane advances.
-        #
-        # Measured 2026-09-07 on a live 1.31 -> 1.35 walk: by the 1.34 hop kube-proxy was
-        # still v1.31.14 (three minors behind) and the managed node group upgrade FAILED
-        # with `NodeCreationFailure: Couldn't proceed with upgrade process as new nodes are
-        # not joining node group` — new nodes launched and never registered. The error
-        # never mentions version skew, so it reads like a capacity or bootstrap problem.
-        # Adopting these three as managed add-ons and updating them made the IDENTICAL
-        # node group update succeed, with the new node joining in about a minute.
-        #
-        # addon_version is deliberately NOT pinned: omitting it makes EKS pick the default
-        # for the cluster's Kubernetes version AT CREATE TIME, so a fresh deploy at any
-        # supported kubernetes_version gets a matching set without a second place to bump.
-        # OVERWRITE lets the add-on adopt the existing self-managed DaemonSet/Deployment
-        # rather than colliding with it.
-        #
-        # WHAT THIS DOES *NOT* DO: it does not auto-track later cluster upgrades. EKS never
-        # updates add-ons on its own, and because AddonVersion is absent the CFN resource's
-        # properties do not change when kubernetes_version changes -- so CFN takes no action
-        # and the add-on stays where it was. Upgrading a LIVE cluster therefore still
-        # requires updating each add-on per hop (`aws eks update-addon --addon-version
-        # <default for the target minor> --resolve-conflicts OVERWRITE`), which is exactly
-        # the step whose omission caused the NodeCreationFailure described above. Declaring
-        # them as add-ons is what makes that update POSSIBLE; it is not what makes it
-        # automatic.
-        for _core_addon in ("kube-proxy", "coredns", "vpc-cni"):
-            eks.CfnAddon(
-                self,
-                f"CoreAddon{_core_addon.replace('-', '').title()}",
-                addon_name=_core_addon,
-                cluster_name=cluster.cluster_name,
-                resolve_conflicts="OVERWRITE",
-            )
+        # Managed add-on versions change with the selected Kubernetes minor.
+        # Existing self-managed installations need an explicit adoption review.
+        eks_platform.core_addons(self, cluster, kubernetes_version)
 
         fsx_addon = eks.CfnAddon(
             self,
             "FSxCSIAddon",
             addon_name="aws-fsx-csi-driver",
+            addon_version=platform_config.addon_version(kubernetes_version, "aws-fsx-csi-driver"),
             cluster_name=cluster.cluster_name,
             resolve_conflicts="OVERWRITE",
             service_account_role_arn=fsx_csi_sa_role.role_arn,
@@ -620,6 +567,7 @@ class HyperPodEKSStack(Stack):
                 self,
                 "CloudWatchObservabilityAddon",
                 addon_name="amazon-cloudwatch-observability",
+                addon_version=platform_config.addon_version(kubernetes_version, "amazon-cloudwatch-observability"),
                 cluster_name=cluster.cluster_name,
                 resolve_conflicts="OVERWRITE",
             )
@@ -645,20 +593,8 @@ class HyperPodEKSStack(Stack):
         # ==============================================================
         # region 8. KubeRay operator Helm chart  (mirrors eks region 8)
         # ==============================================================
-        # NOTE: AWS's "Ray jobs on SageMaker HyperPod" guidance
-        # recommends KubeRay >= v1.2.0 for automatic Ray-pod eviction/replacement
-        # after HyperPod node recovery. The bump is SPEC'D there but pinned to
-        # 1.1.0 here to mirror the eks path exactly; applying the bump is an
-        # execution-time step, not this synth-only phase.
-        kuberay_chart = cluster.add_helm_chart(
-            "KubeRayChart",
-            chart="kuberay-operator",
-            release="kuberay-operator",
-            repository="https://ray-project.github.io/kuberay-helm/",
-            namespace="kuberay-system",
-            create_namespace=True,
-            version="1.1.0",
-            values={},
+        kuberay_chart = eks_platform.kuberay(
+            self, cluster, kuberay_version, dependencies=self._sg_egress_rules,
         )
         # endregion
 
@@ -1029,7 +965,7 @@ class HyperPodEKSStack(Stack):
                     },
                 },
                 "spec": {
-                    "rayVersion": "2.9.0",
+                    "rayVersion": platform_config.RAY_VERSION,
                     "headGroupSpec": {
                         "rayStartParams": {
                             "dashboard-host": "0.0.0.0",

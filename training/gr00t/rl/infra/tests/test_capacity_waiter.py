@@ -201,7 +201,7 @@ class GateTests(unittest.TestCase):
             with self.subTest(acquired=acquired):
                 a=controller.settings(['--backend','hyperpod-eks','--model-path','/mnt/fsx/models/example',
                                        '--n','8','--stages','1','--execute'],env={
-                    'CDK_DEFAULT_ACCOUNT':owner,'VPC_ID':'vpc-example','S3_DATA_BUCKET':'example-bucket',
+                    'AWS_REGION':'us-east-2','CDK_DEFAULT_ACCOUNT':owner,'VPC_ID':'vpc-example','S3_DATA_BUCKET':'example-bucket',
                     'IMAGE_URI':f'{owner}.dkr.ecr.us-east-2.amazonaws.com/repo:tag',
                     'FSX_SUBNET_ID':'subnet-example','KUBERNETES_VERSION':'1.31',
                     'HYPERPOD_AMI_ID':'ami-example','HYPERPOD_NUM_ROLLOUT_WORKERS':'1'})
@@ -228,7 +228,8 @@ class GateTests(unittest.TestCase):
                         patch.object(controller.contract,'read',side_effect=result), \
                         patch('builtins.input',return_value='eval-checkpoint'), \
                         patch.object(controller.tempfile,'mkdtemp',return_value=tmp), \
-                        patch.object(controller.subprocess,'Popen'), \
+                        patch.object(controller,'arm_watchdog'), \
+                        patch.object(controller,'verify_runtime'), \
                         patch.object(controller,'command',return_value=''), \
                         patch.object(controller,'kubeconfig_command',return_value=['aws']), \
                         patch.object(controller,'wait_for_capacity',side_effect=capacity), \

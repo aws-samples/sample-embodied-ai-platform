@@ -3,7 +3,7 @@
 Deploys an EKS cluster with:
   - Learner node group: 1x g6e.48xlarge (8x L40S, 768 GB RAM) for FSDP training
   - Rollout node group: Nx g6e.8xlarge (1x L40S each) for Isaac Sim rollout workers
-  - KubeRay operator (Helm chart v1.1.0) managing RayCluster lifecycle
+  - Version-matched KubeRay operator and CRDs managing RayCluster lifecycle
   - NVIDIA device plugin (Helm chart) exposing nvidia.com/gpu resources
   - FSx for Lustre (PERSISTENT_2) backed by S3 via Data Repository Association
   - RayCluster CR with heterogeneous head (8 GPU) + workers (1 GPU each)
@@ -13,11 +13,8 @@ image is built and the bucket is staged by the standalone GR00TRLArtifactsStack
 (infra/artifacts_stack.py) — deploy that first, then drive it with
 infra/prepare-artifacts.sh, then deploy this stack with the resolved image_uri.
 
-Deploy:
-  cdk deploy --context compute_backend=eks \\
-    --context vpc_id=<your-vpc-id> \\
-    --context s3_data_bucket=<your-s3-bucket> \\
-    --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag>
+Deploy an idle foundation with infra/deploy-eks.sh. Supply explicit Kubernetes,
+node AMI release, placement and image pins; add --execute after the preview.
 """
 
 import pathlib
@@ -34,9 +31,10 @@ from aws_cdk import (
     aws_iam as iam,
     aws_logs as logs,
 )
-from aws_cdk.lambda_layer_kubectl_v31 import KubectlV31Layer
 from constructs import Construct
 from eval_runtime import EvalRuntime
+import eks_platform
+import platform_config
 
 
 class EKSKubeRayStack(Stack):
@@ -76,11 +74,15 @@ class EKSKubeRayStack(Stack):
         eval_inject_noise: str = None,
         noise_level: str = None,
         save_video: str = None,
-        kuberay_version: str = "1.1.0",
+        kuberay_version: str = None,
         rollout_subnet_ids: str = None,
         eval_learner_subnet_ids: str = None,
         fsx_subnet_id: str = None,
         enable_cloudwatch_logs: bool = True,
+        kubernetes_version: str = platform_config.DEFAULT_KUBERNETES_VERSION,
+        node_ami_release: str = None,
+        cluster_name: str = "gr00t-rl-eks",
+        provision_nodes: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -114,6 +116,11 @@ class EKSKubeRayStack(Stack):
                 "--context image_uri=... explicitly (e.g. from "
                 "scripts/build_unified_and_push.sh)."
             )
+        kubernetes_version = platform_config.kubernetes_version(kubernetes_version)
+        node_ami_release = platform_config.node_ami_release(node_ami_release, kubernetes_version)
+        kuberay_version = platform_config.kuberay_version(kuberay_version)
+        platform_config.deployment_names(construct_id, cluster_name)
+        k8s_version, layer_class = eks_platform.kubernetes(kubernetes_version)
 
         # ==============================================================
         # region 1. Import existing VPC and S3 data bucket
@@ -131,15 +138,16 @@ class EKSKubeRayStack(Stack):
             self,
             "ClusterAdminRole",
             assumed_by=iam.AccountRootPrincipal(),
-            role_name=f"gr00t-rl-eks-admin-{Stack.of(self).region}",
+            role_name=(f"gr00t-rl-eks-admin-{Stack.of(self).region}"
+                       if cluster_name == "gr00t-rl-eks" else None),
         )
 
         cluster = eks.Cluster(
             self,
             "TrainingCluster",
-            cluster_name="gr00t-rl-eks",
-            version=eks.KubernetesVersion.V1_31,
-            kubectl_layer=KubectlV31Layer(self, "KubectlLayer"),
+            cluster_name=cluster_name,
+            version=k8s_version,
+            kubectl_layer=layer_class(self, "KubectlLayer"),
             default_capacity=0,
             vpc=vpc,
             vpc_subnets=[
@@ -147,6 +155,7 @@ class EKSKubeRayStack(Stack):
             ],
             masters_role=masters_role,
         )
+        core_addons = eks_platform.core_addons(self, cluster, kubernetes_version)
         # endregion
 
         # ==============================================================
@@ -171,14 +180,14 @@ class EKSKubeRayStack(Stack):
             ],
         )
         # Self-referencing rules must be added after SG creation
-        ec2.CfnSecurityGroupIngress(
+        fsx_ingress_988 = ec2.CfnSecurityGroupIngress(
             self, "FsxSelfIngress988",
             group_id=fsx_sg.attr_group_id,
             ip_protocol="tcp", from_port=988, to_port=988,
             source_security_group_id=fsx_sg.attr_group_id,
             description="Lustre MGS/MGC (self)",
         )
-        ec2.CfnSecurityGroupIngress(
+        fsx_ingress_1018 = ec2.CfnSecurityGroupIngress(
             self, "FsxSelfIngress1018",
             group_id=fsx_sg.attr_group_id,
             ip_protocol="tcp", from_port=1018, to_port=1023,
@@ -220,6 +229,8 @@ class EKSKubeRayStack(Stack):
             security_group=fsx_security_group,
             removal_policy=RemovalPolicy.DESTROY,
         )
+        # FSx validates Lustre ingress during creation, before pods ever mount it.
+        lustre_fs.node.add_dependency(fsx_ingress_988, fsx_ingress_1018)
 
         fsx_dra = fsx.CfnDataRepositoryAssociation(
             self,
@@ -255,9 +266,10 @@ class EKSKubeRayStack(Stack):
             learner_ng_kwargs = dict(
                 instance_types=[ec2.InstanceType(learner_instance_type)],
                 ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
-                min_size=1,
+                release_version=node_ami_release,
+                min_size=0,
                 max_size=1,
-                desired_size=1,
+                desired_size=1 if provision_nodes and not is_eval else 0,
                 disk_size=200,
                 labels={"node-role": "learner"},
                 subnets=ec2.SubnetSelection(subnets=[fsx_subnet]),
@@ -305,9 +317,10 @@ class EKSKubeRayStack(Stack):
                 "LearnerNodes",
                 instance_types=[ec2.InstanceType(learner_instance_type)],
                 ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
-                min_size=1,
+                release_version=node_ami_release,
+                min_size=0,
                 max_size=1,
-                desired_size=1,
+                desired_size=1 if provision_nodes else 0,
                 disk_size=200,
                 labels={"node-role": "learner"},
                 subnets=ec2.SubnetSelection(subnets=[fsx_subnet]),
@@ -339,9 +352,10 @@ class EKSKubeRayStack(Stack):
             "EvalLearnerNodes",
             instance_types=[ec2.InstanceType(rollout_instance_type)],
             ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
+            release_version=node_ami_release,
             min_size=0,
             max_size=1,
-            desired_size=1 if is_eval else 0,
+            desired_size=1 if provision_nodes and is_eval else 0,
             disk_size=200,
             labels={"node-role": "eval-learner"},
             subnets=ec2.SubnetSelection(subnets=eval_learner_subnets),
@@ -367,13 +381,17 @@ class EKSKubeRayStack(Stack):
             "RolloutNodes",
             instance_types=[ec2.InstanceType(rollout_instance_type)],
             ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
-            min_size=num_rollout_workers,
+            release_version=node_ami_release,
+            min_size=0,
             max_size=num_rollout_workers,
-            desired_size=num_rollout_workers,
+            desired_size=num_rollout_workers if provision_nodes else 0,
             disk_size=200,
             labels={"node-role": "rollout"},
             subnets=ec2.SubnetSelection(subnets=rollout_subnets),
         )
+        for group in (learner_ng, eval_learner_ng, rollout_ng):
+            if group is not None:
+                group.node.add_dependency(*core_addons)
         # endregion
 
         # ==============================================================
@@ -408,6 +426,7 @@ class EKSKubeRayStack(Stack):
                 self,
                 "CloudWatchObservabilityAddon",
                 addon_name="amazon-cloudwatch-observability",
+                addon_version=platform_config.addon_version(kubernetes_version, "amazon-cloudwatch-observability"),
                 cluster_name=cluster.cluster_name,
                 resolve_conflicts="OVERWRITE",
             )
@@ -422,7 +441,7 @@ class EKSKubeRayStack(Stack):
                 logs.LogRetention(
                     self,
                     f"CILogRetention{_suffix.capitalize()}",
-                    log_group_name=f"/aws/containerinsights/gr00t-rl-eks/{_suffix}",
+                    log_group_name=f"/aws/containerinsights/{cluster_name}/{_suffix}",
                     retention=logs.RetentionDays.ONE_MONTH,
                 )
         # endregion
@@ -456,6 +475,7 @@ class EKSKubeRayStack(Stack):
             self,
             "FSxCSIAddon",
             addon_name="aws-fsx-csi-driver",
+            addon_version=platform_config.addon_version(kubernetes_version, "aws-fsx-csi-driver"),
             cluster_name=cluster.cluster_name,
             resolve_conflicts="OVERWRITE",
             service_account_role_arn=fsx_csi_sa_role.role_arn,
@@ -472,6 +492,7 @@ class EKSKubeRayStack(Stack):
             repository="https://nvidia.github.io/k8s-device-plugin",
             namespace="nvidia",
             create_namespace=True,
+            version=platform_config.NVIDIA_PLUGIN_VERSION,
             values={
                 "gfd": {"enabled": True},
                 "mofedEnabled": False,
@@ -486,16 +507,7 @@ class EKSKubeRayStack(Stack):
         # ==============================================================
         # region 8. KubeRay operator Helm chart
         # ==============================================================
-        kuberay_chart = cluster.add_helm_chart(
-            "KubeRayChart",
-            chart="kuberay-operator",
-            release="kuberay-operator",
-            repository="https://ray-project.github.io/kuberay-helm/",
-            namespace="kuberay-system",
-            create_namespace=True,
-            version=kuberay_version,
-            values={},
-        )
+        kuberay_chart = eks_platform.kuberay(self, cluster, kuberay_version)
         # endregion
 
         # ==============================================================
@@ -695,7 +707,7 @@ class EKSKubeRayStack(Stack):
                     # Match the Ray shipped in the unified image (2.47.0). A stale
                     # rayVersion here trips KubeRay's version-compat checks / GCS
                     # handshake against the real ray binary in the container.
-                    "rayVersion": "2.47.0",
+                    "rayVersion": platform_config.RAY_VERSION,
                     "headGroupSpec": {
                         "rayStartParams": {
                             "dashboard-host": "0.0.0.0",

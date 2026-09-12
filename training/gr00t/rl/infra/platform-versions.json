@@ -1,0 +1,42 @@
+{
+  "kubernetes": "1.35",
+  "kuberay": "1.2.2",
+  "nvidia_device_plugin": "0.20.0",
+  "addons": {
+    "1.31": {
+      "amazon-cloudwatch-observability": "v6.6.0-eksbuild.1",
+      "vpc-cni": "v1.22.4-eksbuild.3",
+      "kube-proxy": "v1.31.14-eksbuild.28",
+      "aws-fsx-csi-driver": "v1.10.0-eksbuild.2",
+      "coredns": "v1.11.4-eksbuild.51"
+    },
+    "1.32": {
+      "aws-fsx-csi-driver": "v1.10.0-eksbuild.2",
+      "coredns": "v1.11.4-eksbuild.51",
+      "kube-proxy": "v1.32.13-eksbuild.24",
+      "vpc-cni": "v1.22.4-eksbuild.3",
+      "amazon-cloudwatch-observability": "v6.6.0-eksbuild.1"
+    },
+    "1.33": {
+      "coredns": "v1.12.4-eksbuild.29",
+      "amazon-cloudwatch-observability": "v6.6.0-eksbuild.1",
+      "kube-proxy": "v1.33.10-eksbuild.21",
+      "vpc-cni": "v1.22.4-eksbuild.3",
+      "aws-fsx-csi-driver": "v1.10.0-eksbuild.2"
+    },
+    "1.34": {
+      "aws-fsx-csi-driver": "v1.10.0-eksbuild.2",
+      "coredns": "v1.12.4-eksbuild.29",
+      "kube-proxy": "v1.34.6-eksbuild.21",
+      "vpc-cni": "v1.22.4-eksbuild.3",
+      "amazon-cloudwatch-observability": "v6.6.0-eksbuild.1"
+    },
+    "1.35": {
+      "coredns": "v1.13.2-eksbuild.21",
+      "amazon-cloudwatch-observability": "v6.6.0-eksbuild.1",
+      "kube-proxy": "v1.35.3-eksbuild.21",
+      "aws-fsx-csi-driver": "v1.10.0-eksbuild.2",
+      "vpc-cni": "v1.22.4-eksbuild.3"
+    }
+  }
+}

@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
 #
-# prepare-artifacts.sh — one-command, GATED "build image + stage data" wrapper.
-#
-# This is the tried-and-true, repeatable pre-deploy path. It REPLACES the removed
-# fire-and-forget auto-trigger: instead of a build that races the backend deploy,
-# this SYNCHRONOUSLY kicks the single CodeBuild pipeline (GR00T-RL-Pipeline),
-# WAITS for it, VERIFIES the artifacts actually landed (ECR image digest and/or the
-# s3://.../_STAGING_COMPLETE marker), and only THEN hands you (or runs) the exact
-# `cdk deploy ... --context image_uri=<resolved>` line. It fails CLOSED at every
-# step, so a backend deploy can never proceed on a half-built image or unstaged data.
+# prepare-artifacts.sh — build the unified image, stage data, and verify outputs.
+# Runs the shared CodeBuild pipeline synchronously and resolves the ECR digest.
+# With --deploy, it creates a standard-EKS foundation through deploy-eks.sh;
+# node groups remain at desired zero unless --provision-nodes is passed after --.
+# HyperPod receives an artifact handoff to its separate initial-deployment script.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 #  PREREQUISITE
@@ -46,7 +42,7 @@
 #                          [--stack <name>] [--deploy-stack <name>] [--backend <eks|hyperpod-eks>]
 #                          [--bucket <s3-bucket>]
 #                          [--image-uri <uri>] [--deploy (eks only)]
-#                          [-- <extra EKS args forwarded verbatim to cdk deploy>]
+#                          [-- <extra arguments for deploy-eks.sh>]
 #
 #   # Build image + stage data, verify, then print the deploy line (no deploy):
 #   ./prepare-artifacts.sh --region <r> --mode all
@@ -69,6 +65,7 @@
 #   CDK arguments are rejected for that backend before starting CodeBuild.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # =============================================================================
 #  Configuration (no internal IDs; region required, account resolved at runtime)
@@ -89,7 +86,7 @@ IMAGE_TAG="${IMAGE_TAG:-latest}"         # the moving tag the buildspec pushes (
 IMAGE_URI=""                             # data-mode: explicit bring-your-own deploy image
 POLL_INTERVAL="${POLL_INTERVAL:-20}"     # seconds between build-status polls
 DEPLOY=0
-PASSTHRU=()                              # forwarded verbatim to `cdk deploy`
+PASSTHRU=()                              # forwarded to deploy-eks.sh
 
 # =============================================================================
 #  Echo helpers (house style, mirrors eval-checkpoint.sh)
@@ -102,7 +99,7 @@ die()  { echo ""; echo "    [FATAL] $*" >&2; exit 1; }
 usage() { awk 'NR == 1 { next } /^set -euo pipefail/ { exit } { print }' "$0"; }
 
 # =============================================================================
-#  Arg parse (everything after a bare `--` is forwarded to cdk deploy)
+#  Arg parse (everything after a bare `--` is forwarded to deploy-eks.sh)
 # =============================================================================
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -317,16 +314,18 @@ if [[ "$COMPUTE_BACKEND" == "hyperpod-eks" ]]; then
   exit 0
 fi
 
-DEPLOY_CMD=(cdk deploy "$DEPLOY_STACK"
-            --context "compute_backend=${COMPUTE_BACKEND}"
+[[ -z "$BUCKET" ]] || export S3_DATA_BUCKET="$BUCKET"
+
+DEPLOY_CMD=(python3 "${SCRIPT_DIR}/deploy_eks.py" --stack-name "$DEPLOY_STACK"
             --context "image_uri=${RESOLVED_IMAGE}")
 if [[ ${#PASSTHRU[@]} -gt 0 ]]; then
   DEPLOY_CMD+=("${PASSTHRU[@]}")
 fi
-DEPLOY_CMD+=(--require-approval never)
+
 
 say "next: deploy the ${COMPUTE_BACKEND} backend ($DEPLOY_STACK) with the verified image:"
-echo "    ${DEPLOY_CMD[*]}"
+printf '    %q ' "${DEPLOY_CMD[@]}"
+printf '\n'
 
 if [[ "$DEPLOY" -eq 1 ]]; then
   command -v cdk >/dev/null 2>&1 || die "--deploy given but 'cdk' not found on PATH."
@@ -336,8 +335,8 @@ if [[ "$DEPLOY" -eq 1 ]]; then
   # (and never disagrees — see the region-conflict guard in app.py).
   env AWS_REGION="$REGION" AWS_DEFAULT_REGION="$REGION" \
       CDK_DEFAULT_REGION="$REGION" CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" \
-      "${DEPLOY_CMD[@]}"
-  ok "cdk deploy completed for $DEPLOY_STACK."
+      "${DEPLOY_CMD[@]}" --execute
+  ok "EKS deployment completed for $DEPLOY_STACK."
 else
-  say "no --deploy: stopping after verify. Run the line above when ready."
+  say "no --deploy: stopping after verification. The command above previews an idle foundation; add --execute to deploy."
 fi

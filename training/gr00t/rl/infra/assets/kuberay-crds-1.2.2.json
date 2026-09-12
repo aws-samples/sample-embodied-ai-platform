@@ -1,0 +1,23 @@
+{
+  "version": "1.2.2",
+  "upstream_commit": "0ea404b84e45b7b8822b071c7c02b2afb3bb3eae",
+  "license": "Apache-2.0",
+  "archive_sha256": "4c87362224b80501eae1577cfd1f12658abb871f82a6e09190bb65c30dfccf21",
+  "sources": [
+    {
+      "file": "ray.io_rayclusters.yaml",
+      "url": "https://raw.githubusercontent.com/ray-project/kuberay/0ea404b84e45b7b8822b071c7c02b2afb3bb3eae/helm-chart/kuberay-operator/crds/ray.io_rayclusters.yaml",
+      "sha256": "c862cd6305a2b0896e3d96731bf3b0cd2fb0fc029e36175f11b0d22bd47a7cc5"
+    },
+    {
+      "file": "ray.io_rayjobs.yaml",
+      "url": "https://raw.githubusercontent.com/ray-project/kuberay/0ea404b84e45b7b8822b071c7c02b2afb3bb3eae/helm-chart/kuberay-operator/crds/ray.io_rayjobs.yaml",
+      "sha256": "63522a8639b0b00ddd9b02a1a6c2d023a1fce800c6ca2fb5574812ce979b42e3"
+    },
+    {
+      "file": "ray.io_rayservices.yaml",
+      "url": "https://raw.githubusercontent.com/ray-project/kuberay/0ea404b84e45b7b8822b071c7c02b2afb3bb3eae/helm-chart/kuberay-operator/crds/ray.io_rayservices.yaml",
+      "sha256": "448323e04c0c84db5e6c6ba3530cce759d8e51f8c9e2bed533442313102226e2"
+    }
+  ]
+}
