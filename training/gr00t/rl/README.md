@@ -86,14 +86,14 @@ reuse. The Lightwheel SDK and its hosted asset services are separate dependencie
 [`capacity-probe.sh`](infra/capacity-probe.sh) can check EC2 launch capacity in a
 subnet. It launches short-lived instances; it is not a permission-only dry run.
 
-## Prepare artifacts for EKS or HyperPod
+## Prepare the shared image and data
 
-EKS and HyperPod share a persistent artifacts stack. It owns the ECR repository
+All three backends share a persistent artifacts stack. It owns the ECR repository
 and the `GR00T-RL-Pipeline` CodeBuild project. The compute stacks consume the
 resulting image and staged bucket.
 
 ```bash
-export BACKEND=eks  # or hyperpod-eks
+export BACKEND=eks  # or hyperpod-eks or sagemaker
 
 cdk deploy GR00TRLArtifactsStack \
   --context "compute_backend=${BACKEND}" \
@@ -266,6 +266,7 @@ Run a two-iteration pipeline check:
 ```bash
 ./deploy-eks.sh --execute --provision-nodes \
   --context mode=train \
+  --context "train_run_id=ppo-check-$(date -u +%Y%m%d-%H%M%S)" \
   --context num_rollout_workers=4 \
   --context rollout_instance_type=g6e.8xlarge \
   --context envs_per_worker=8 \
@@ -273,7 +274,8 @@ Run a two-iteration pipeline check:
 ```
 
 The default save interval is two iterations, so this produces `global_step_2`.
-`max_epochs` limits training steps; it does not shut down AWS capacity.
+The run ID keeps outputs separate and makes the head wait for teardown after
+training exits. `max_epochs` limits training steps; it does not shut down AWS capacity.
 Set a separate teardown deadline for unattended training.
 
 Use `envs_per_worker=8` for the documented L40S rollout configuration. The
@@ -304,10 +306,17 @@ and micro-batch size 4; rollout nodes remain `g6e.8xlarge`. Verify actual capaci
 for the chosen type and AZ before relying on it. Use a separate hard
 teardown deadline and verify the checkpoint's S3 export before releasing training
 capacity. Evaluate it with the normal one-GPU-per-node evaluation fleet; unset
-`RESOURCE_PROFILE` or select `full` for that deployment. The head writes `training-result.json` into its run directory and waits for
+`RESOURCE_PROFILE` or select `full` for that deployment.
+
+The head writes `training-result.json` into its run directory and waits for
 teardown after either success or failure. This prevents an automatic container
 restart from repeating training. The smaller profile is for training only and
 does not establish policy convergence.
+
+The four-L4 alternative completed one PPO iteration from the SFT model on EKS
+1.35, with finite actor/value losses and gradients, and exported a new
+`global_step_1` checkpoint to S3. The four-L40S profile still needs a live
+training check.
 
 ### Checkpoint evaluation
 
@@ -322,7 +331,8 @@ export MODEL_PATH='/mnt/fsx/models/<matching-model-directory>'
 ```
 
 The command previews the run. Add `--execute` to run it on the idle foundation.
-Omit `--ckpt` to evaluate the model directory directly. The controller accepts
+To evaluate a model directory directly, replace `--ckpt ...` with
+`--model-path "$MODEL_PATH"`. The controller accepts
 S3 URIs or FSx paths; direct CDK evaluation accepts FSx paths only.
 
 Every eval node, including the head, runs environments. Choose the worker count
