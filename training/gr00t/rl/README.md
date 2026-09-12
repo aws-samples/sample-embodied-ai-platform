@@ -437,11 +437,13 @@ Separate operational checks covered the following two-node L40S profiles at N=8:
 | Backend | Observed platform | Coverage |
 |---|---|---|
 | Standard EKS | Kubernetes 1.35, kubelet 1.35.7, driver 580.178.04 | Fresh EKS/FSx foundation, checkpoint stages 1–4, S3/IRSA/logging, allocated-node cancellation and verified compute release |
-| HyperPod EKS | Kubernetes 1.35, kubelet 1.35.2, driver 580.167.08 | Checkpoint stages 1–4 from a prepared foundation, S3/IRSA, partial-allocation cancellation and verified compute release |
+| HyperPod EKS | Kubernetes 1.35, kubelet 1.35.2, driver 580.167.08 | Fresh EKS/FSx foundation, new PPO checkpoint restored from S3, stages 1–4, CloudWatch delivery and controller-owned compute release |
 
-The HyperPod row records the earlier prepared-foundation qualification.
-These checks use a prepared image and staged bucket. They qualify the operational
-workflow, not convergence or other fleet profiles. Standard EKS used the explicit
+The HyperPod replay used the small PPO profile's new checkpoint after its training
+filesystem was deleted. It acquired two L40S nodes on demand; no training plan was
+needed for that fleet. An earlier HyperPod check covered partial-allocation cancellation.
+These checks use a prepared image, staged bucket and existing VPC. They qualify the
+listed operational profiles, not convergence. Standard EKS used the explicit
 node release `1.35.7-20260903`; recheck availability and compatibility when choosing
 an image. Managed-node termination can take over 20 minutes even after desired
 counts reach zero; use the final instance state to confirm release.

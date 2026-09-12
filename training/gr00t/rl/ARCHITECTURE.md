@@ -101,7 +101,7 @@ flowchart TB
 
 | Resource | Owner | Lifecycle |
 |---|---|---|
-| ECR repository and build/staging pipeline | `GR00TRLArtifactsStack` | Shared across EKS-family runs; ECR is retained if the stack is deleted |
+| ECR repository and build/staging pipeline | `GR00TRLArtifactsStack` | Shared across compute backends; ECR is retained if the stack is deleted |
 | S3 data bucket | Supplied by the operator | Holds staged dependencies, models, and exported results |
 | EKS, compute, FSx, DRA, and Kubernetes resources | Backend compute stack | Created and removed with that backend's infrastructure |
 | Optional VPC and NAT gateways | `GR00TRLNetworkStack` | Separate, termination-protected stack |
@@ -384,15 +384,16 @@ EKS/FSx remain. HyperPod refuses existing compute, and EKS refuses active traini
 or evaluation groups before acquiring lifecycle ownership. Keep the controller
 host available for the sweep and teardown.
 
-A two-node HyperPod checkpoint sweep completed stages 1–4 at N=8 from a prepared
-EKS/FSx foundation. It verified simulator execution, stage propagation, pod IAM,
-S3 results and controller-driven compute release. A separate SIGTERM test
-verified release after partial node allocation. This scope does not establish
-convergence or qualify other backend profiles.
+A fresh HyperPod EKS/FSx deployment restored the small PPO profile's new checkpoint
+from S3 and completed stages 1–4 at N=8. The training filesystem had already been
+deleted. Two on-demand L40S nodes passed the runtime checks; identified S3 results,
+CloudWatch delivery and controller-owned compute release were verified. A separate
+earlier SIGTERM test covered release after partial allocation. These checks do not
+establish convergence or qualify other fleet profiles.
 
-Controller and watchdog serialize cleanup through a shared lock. A deadline
-message while the controller already owns that lock does not by itself indicate
-a cleanup failure; verify the released state and service APIs.
+Controller and watchdog serialize cleanup through a shared lock and share one
+cleanup deadline. During cleanup, the work deadline no longer raises an alarm.
+Completion requires verified release; the watchdog can take over if the controller exits.
 
 Switching HyperPod from train to eval changes the head group from the training
 learner to a rollout-class instance. This requests a different capacity layout;
