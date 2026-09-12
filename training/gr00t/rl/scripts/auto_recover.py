@@ -21,6 +21,10 @@ ERRORS = re.compile(
     r"Unsupported object type|UnpicklingError|Timed out waiting [0-9]+ms for recv operation")
 
 
+class ReadInterrupted(RuntimeError):
+    """A recovery decision failed before any mutation was attempted."""
+
+
 def inspect_run(directory, started):
     """Runs inside the pod, including all filesystem and process discovery."""
     import json
@@ -113,7 +117,7 @@ class Kubernetes:
         return json.loads(self.call("exec", "-i", pod["metadata"]["name"], "--",
             "/isaac-sim/python.sh", "-", directory, str(started), input=source))
 
-    def recover(self, pod, directory):
+    def prepare_recovery(self, pod, directory):
         current = json.loads(self.call("get", "pod", pod["metadata"]["name"], "-o", "json"))
         if (current["metadata"]["uid"] != pod["metadata"]["uid"]
                 or current["metadata"].get("deletionTimestamp")):
@@ -134,7 +138,7 @@ class Kubernetes:
         snapshot = completion_snapshot(self, current, self.probe(
             current, directory, datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()))
         if snapshot["terminal"] and snapshot["terminal"]["exit_code"] == 0:
-            return False
+            return None
         if not snapshot["checkpoint"]:
             raise RuntimeError("Checkpoint disappeared before recovery")
         checkpoint = snapshot["checkpoint"]
@@ -148,6 +152,22 @@ class Kubernetes:
             {"op": "test", "path": "/metadata/uid", "value": cluster["metadata"]["uid"]},
             {"op": "add", "path": "/spec/headGroupSpec/template/spec/containers/0/env", "value": env},
         ]
+        return patch, checkpoint
+
+    def recover(self, pod, directory, deadline=None):
+        try:
+            prepared = self.prepare_recovery(pod, directory)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if transient_read(exc):
+                raise ReadInterrupted(str(exc)) from exc
+            raise
+        if prepared is None:
+            return False
+        patch, checkpoint = prepared
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Monitor deadline reached before the recovery mutation")
+        # An error from here may follow a successful server-side mutation.
+        # Propagate it; never classify it as a retryable observation.
         self.call("patch", "raycluster", self.cluster, "--type=json", "-p", json.dumps(patch))
         self.call("delete", "pods", "-l", f"ray.io/cluster={self.cluster}", "--grace-period=10")
         return checkpoint
@@ -170,12 +190,15 @@ def transient_read(error):
     if isinstance(error, subprocess.TimeoutExpired):
         return True
     detail = ((getattr(error, "stderr", None) or "") + " " + str(error)).lower()
-    if "forbidden" in detail or "unauthorized" in detail:
+    if any(text in detail for text in ("forbidden", "unauthorized", "authorization error")):
         return False
-    return bool(re.search(r'\bpods?\s+"[^"]+"\s+not found\b', detail)) or any(text in detail for text in (
+    return (bool(re.search(r'\bpods?\s+"[^"]+"\s+not found\b', detail))
+            or "pod does not exist" in detail
+            or ("error dialing backend" in detail and bool(re.search(r"\beof\b", detail)))
+            or any(text in detail for text in (
         "timeout", "timed out", "connection reset", "connection refused", "unexpected eof",
         "service unavailable", "too many requests", "container not found", "container not running",
-    ))
+    )))
 
 
 def observe(client, previous_start, previous_directory, recovering_uid, root_override, run_override, emit):
@@ -255,7 +278,12 @@ def monitor(client, emit, *, max_recoveries=20, max_seconds=86400,
             raise RuntimeError(f"No resumable checkpoint found for the active run {directory}")
         if time.monotonic() >= deadline:
             raise TimeoutError("Monitor deadline reached before recovery")
-        recovered_checkpoint = client.recover(pod, directory)
+        try:
+            recovered_checkpoint = client.recover(pod, directory, deadline=deadline)
+        except ReadInterrupted as exc:
+            emit(f"Recovery read interrupted before any mutation; reacquiring the head: {exc}")
+            pause(30)
+            continue
         if not recovered_checkpoint:
             emit(f"Training completed before recovery: {directory}.")
             return 0

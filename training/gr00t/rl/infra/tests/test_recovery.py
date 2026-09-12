@@ -29,6 +29,47 @@ def head(uid="old"):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_stream_errors_are_transient_but_upgrade_authorization_is_fatal(self):
+        prefix = "error: unable to upgrade connection: "
+        for message in ("error dialing backend: EOF", "pod does not exist"):
+            self.assertTrue(recovery.transient_read(subprocess.CalledProcessError(
+                1, ["kubectl"], stderr=prefix + message)))
+        self.assertFalse(recovery.transient_read(subprocess.CalledProcessError(
+            1, ["kubectl"], stderr=prefix + "Authorization error (user=example, verb=create, resource=pods)")))
+
+    def test_only_pre_mutation_reads_can_retry_and_deadline_prevents_writes(self):
+        client = recovery.Kubernetes("training", "selected")
+        failure = subprocess.TimeoutExpired(["kubectl"], 20)
+        with patch.object(client, "prepare_recovery", side_effect=failure), patch.object(client, "call") as call:
+            with self.assertRaises(recovery.ReadInterrupted):
+                client.recover(head(), RUN)
+            call.assert_not_called()
+        with patch.object(client, "prepare_recovery", return_value=([], "checkpoint")), \
+             patch.object(client, "call", side_effect=failure) as call:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                client.recover(head(), RUN)
+            self.assertEqual(call.call_count, 1, "A write timeout must not be replayed")
+        with patch.object(client, "prepare_recovery", return_value=([], "checkpoint")), \
+             patch.object(client, "call") as call, patch.object(recovery.time, "monotonic", return_value=10):
+            with self.assertRaisesRegex(TimeoutError, "before the recovery mutation"):
+                client.recover(head(), RUN, deadline=9)
+            call.assert_not_called()
+
+    def test_interrupted_recovery_read_does_not_consume_a_mutation_attempt(self):
+        client = Mock()
+        pod = head()
+        client.head.side_effect = [pod, pod, head("new")]
+        checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_1"
+        client.probe.side_effect = [
+            {"terminal": {"exit_code": 7}, "pids": [], "checkpoint": checkpoint},
+            {"terminal": {"exit_code": 7}, "pids": [], "checkpoint": checkpoint},
+            {"terminal": {"exit_code": 0}, "pids": [], "checkpoint": checkpoint},
+        ]
+        client.call.return_value = ""
+        client.recover.side_effect = [recovery.ReadInterrupted("head connection reset"), checkpoint]
+        self.assertEqual(recovery.monitor(client, Mock(), max_recoveries=1, pause=Mock()), 0)
+        self.assertEqual(client.recover.call_count, 2)
+
     def test_only_pod_notfound_is_transient_and_cluster_is_checked(self):
         for resource in ('namespaces "trainingg"', 'rayclusters.ray.io "typo"'):
             error = subprocess.CalledProcessError(1, ["kubectl"], stderr=f"Error from server (NotFound): {resource} not found")
