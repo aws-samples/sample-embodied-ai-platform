@@ -447,6 +447,10 @@ independently of the optional reference comparison.
 - Training saves sharded state and consolidated actor weights to FSx every two
   iterations by default. The container variable `RESUME_DIR` selects a saved state;
   `RESUME_LOG_DIR` can preserve the run's logging directory.
+- For named training runs, the optional [recovery monitor](scripts/auto-recover.sh)
+  runs on the operator host, selects a checkpoint after a trainer failure, and
+  recreates the Ray pods with the resume settings. It stops monitoring after
+  successful completion; capacity management and teardown remain separate.
 - S3 durability depends on completed DRA export. Verify exported checkpoints
   before destroying FSx.
 - Staging applies the included `_broadcast` exception patch to pinned RLinf.

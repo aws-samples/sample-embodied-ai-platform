@@ -474,16 +474,21 @@ outlive the compute stack. Set `enable_cloudwatch_logs=false` to disable it.
 See [Monitoring and recovery](ARCHITECTURE.md#monitoring-and-recovery) for metric
 interpretation and checkpoint recovery.
 
-For a named training run, `../scripts/auto-recover.sh` monitors the active run and
-resumes from a checkpoint after a trainer failure or repeated collective errors.
+For a named training run, `../scripts/auto-recover.sh` runs on the operator host
+and resumes from a checkpoint after a trainer failure or repeated collective errors.
 Use `train_run_id` as shown above: the monitor requires `TRAIN_HOLD_AFTER_EXIT=true`
 and an explicit run identity. `RUN_DIR` can select an existing run when that
 reporting mode is already enabled. The monitor stops on success, including when
 the filesystem result write fails, and refuses evaluation pods.
 `MAX_RECOVERIES` and `MAX_MONITOR_SECONDS` bound the monitor.
-Keep the separate fleet teardown deadline: this monitor does not release AWS
-capacity. Its recovery decisions and Kubernetes requests have local regression
-coverage; the revised monitor has not had a live recovery qualification.
+Keep the separate fleet teardown deadline: this monitor does not allocate or
+release AWS capacity.
+
+A controlled trainer failure on EKS 1.35, using four L4 learner GPUs and two
+L40S rollout nodes, verified automatic resume from a previously exported S3
+checkpoint on a fresh filesystem and one PPO update after resume. The trainer
+then stayed stopped after success. HyperPod node replacement and other failure
+paths remain separate qualifications.
 
 ## Teardown
 
