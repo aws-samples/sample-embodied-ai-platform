@@ -225,7 +225,7 @@ Its automatic `--deploy` and trailing CDK arguments are EKS-only.
 For a smaller training check, the same wrapper supports the four-GPU profile:
 
 ```bash
-export RESOURCE_PROFILE=small-node LEARNER_INSTANCE_TYPE=ml.g6.24xlarge
+export MODE=train RESOURCE_PROFILE=small-node LEARNER_INSTANCE_TYPE=ml.g6.24xlarge
 export NUM_ROLLOUT_WORKERS=2 ENVS_PER_WORKER=2 MAX_EPOCHS=2
 export MODEL_PATH='/mnt/fsx/models/<matching-SFT-model-directory>'
 export TRAIN_RUN_ID="training-small-$(date -u +%Y%m%d-%H%M%S)"
@@ -238,6 +238,9 @@ Omitting the learner override selects four L40S GPUs on `ml.g6e.12xlarge`.
 Preflight checks the actual selected hardware and HyperPod quotas. A quota
 grant does not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate
 deadline for releasing compute.
+
+The HyperPod four-L4 training and node-recovery path is implemented and locally
+tested; its live qualification remains pending learner capacity.
 
 ### Classic SageMaker Training
 
