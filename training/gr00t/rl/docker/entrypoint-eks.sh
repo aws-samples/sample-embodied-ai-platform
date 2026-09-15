@@ -193,6 +193,72 @@ if [ "${MODE:-train}" = "train" ]; then
         fi
         TOTAL_ENVS=$((NUM_EXPECTED_WORKERS * ENVS_PER_WORKER))
 
+        # A named run survives pod/node generations. Only its first launch may
+        # start from zero; later launches await an explicit monitor/operator resume.
+        if [ "${TRAIN_HOLD_AFTER_EXIT:-false}" = "true" ] && [ -n "${TRAIN_RUN_ID:-}" ]; then
+            RUN_START_STATE=$(/isaac-sim/python.sh - "$LOG_DIR" "$TRAIN_RUN_ID" "${RESUME_DIR:-}" \
+                "$MODEL_PATH" "$CONFIG_NAME" "${PPO_MODE:-sync}" "${COMPUTE_BACKEND:-eks}" <<'PYTRAINSTATE'
+import json, os, pathlib, sys, time, uuid
+directory, run_id, resume, model, config, ppo, backend = sys.argv[1:]
+root = pathlib.Path(directory)
+root.mkdir(parents=True, exist_ok=True)
+configuration = {"model_path": model, "config_name": config, "ppo_mode": ppo, "backend": backend}
+claim = root / "training-launch.json"
+if claim.exists():
+    first = json.loads(claim.read_text())
+    if (first.get("run_id") != run_id or first.get("log_dir") != directory
+            or first.get("configuration") != configuration):
+        raise ValueError("Training launch record belongs to another run or model configuration")
+terminal = root / "training-result.json"
+if terminal.exists():
+    result = json.loads(terminal.read_text())
+    if (result.get("run_id") != run_id or result.get("log_dir") != directory
+            or type(result.get("exit_code")) is not int):
+        raise ValueError("Existing training result belongs to another run or is malformed")
+    if not resume and result["exit_code"] == 0:
+        print("completed")
+        raise SystemExit(0)
+record = {"run_id": run_id, "log_dir": directory, "hostname": os.uname().nodename,
+          "started_at": time.time(), "launch_id": uuid.uuid4().hex, "resume_dir": resume,
+          "configuration": configuration}
+pending = root / ("training-launch-" + record["launch_id"] + ".tmp")
+try:
+    with pending.open("x") as stream:
+        stream.write(json.dumps(record))
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.link(pending, claim)
+    previous = False
+except FileExistsError:
+    first = json.loads(claim.read_text())
+    if (first.get("run_id") != run_id or first.get("log_dir") != directory
+            or first.get("configuration") != configuration):
+        raise ValueError("Training launch record belongs to another run")
+    previous = True
+finally:
+    pending.unlink(missing_ok=True)
+with (root / "training-launches.jsonl").open("a") as stream:
+    stream.write(json.dumps(record) + "\n")
+print("recover" if previous and not resume else "start")
+PYTRAINSTATE
+            )
+            case "${RUN_START_STATE##*$'\n'}" in
+                completed)
+                    echo "TRAINING_PROCESS_EXIT 0"
+                    echo "Training already completed; waiting for compute teardown."
+                    sleep infinity
+                    ;;
+                recover)
+                    echo "TRAINING_RECOVERY_REQUIRED ${LOG_DIR}"
+                    # Preserve the previous result: an old generation may still
+                    # be reporting success while Kubernetes replaces its pod.
+                    sleep infinity
+                    ;;
+                start) ;;
+                *) echo "ERROR: unexpected training launch state" >&2; exit 1 ;;
+            esac
+        fi
+
         if [ "${TRAIN_HOLD_AFTER_EXIT:-false}" = "true" ]; then
             # A RayCluster is long-lived: exiting normally would restart the head
             # and repeat this bounded training run. Publish once, then await teardown.

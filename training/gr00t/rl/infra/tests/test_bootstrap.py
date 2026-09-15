@@ -240,6 +240,13 @@ class BootstrapTests(unittest.TestCase):
                 fake = temp / name
                 fake.write_text("#!/bin/sh\nexit 0\n")
                 fake.chmod(0o755)
+            python = temp / "python3"
+            python.write_text(
+                "#!/bin/sh\ncase \"$1\" in\n"
+                "  */hyperpod_training_preflight.py) printf 'PREFLIGHT %s\\n' \"$*\"; exit 0 ;;\n"
+                "esac\nexec " + sys.executable + ' "$@"\n'
+            )
+            python.chmod(0o755)
             env = {
                 **os.environ,
                 "PATH": str(temp) + os.pathsep + os.environ["PATH"],
@@ -256,6 +263,10 @@ class BootstrapTests(unittest.TestCase):
                 "MODE": "train",
                 "ENVS_PER_WORKER": "8",
                 "NUM_ROLLOUT_WORKERS": "8",
+                "RESOURCE_PROFILE": "full",
+                "LEARNER_INSTANCE_TYPE": "ml.p5.48xlarge",
+                "TRAIN_RUN_ID": "named-run",
+                "MAX_EPOCHS": "2",
                 "WORKDIR": directory,
             }
             process = subprocess.run(
@@ -272,6 +283,9 @@ class BootstrapTests(unittest.TestCase):
                 self.assertIn(f"--context fsx_subnet_id={SUBNET}", line)
                 self.assertIn("--context kubernetes_version=1.35", line)
                 self.assertIn(f"--context hyperpod_ami_id={AMI}", line)
+                self.assertIn("--context train_run_id=named-run", line)
+                self.assertIn("--context max_epochs=2", line)
+                self.assertIn("--context learner_instance_type=ml.p5.48xlarge", line)
             self.assertIn("create_hyperpod_cluster=false", deploys[0])
             self.assertIn("create_hyperpod_cluster=true", deploys[1])
 

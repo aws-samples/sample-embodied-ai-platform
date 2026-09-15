@@ -34,9 +34,8 @@
 #   Syntax check only:         bash -n ./deploy-hyperpod-eks.sh
 #
 # PREREQUISITES THAT ARE NOT AUTOMATED (see skills/deploy-hyperpod-eks-training):
-#   - Both HyperPod "for cluster usage" quotas must be > 0 in YOUR region
-#     (ml.p5.48xlarge = L-8762A75F, ml.g6e.8xlarge = L-69F95BD9). Start at 0.0;
-#     g6e needs a support case. This script ABORTS if either is below required.
+#   - HyperPod "for cluster usage" quotas must cover the selected instance types
+#     and counts. These are separate from EC2 quotas and are checked before deploy.
 #   - A Flexible Training Plan for the p5 learner should be created out-of-band
 #     (aws sagemaker create-training-plan) and its ARN exported as
 #     TRAINING_PLAN_ARN. Optional — omit and the learner falls back to on-demand
@@ -90,14 +89,31 @@ IMAGE_URI="${IMAGE_URI:-}"
 # Optional: Flexible Training Plan ARN for the p5 learner (reserved capacity).
 TRAINING_PLAN_ARN="${TRAINING_PLAN_ARN:-}"
 
-# Rollout fleet size — must match num_rollout_workers passed to CDK (default 8).
-NUM_ROLLOUT_WORKERS="${NUM_ROLLOUT_WORKERS:-8}"
+RESOURCE_PROFILE="${RESOURCE_PROFILE:-full}"
+TRAIN_RUN_ID="${TRAIN_RUN_ID:-}"
+MAX_EPOCHS="${MAX_EPOCHS:-}"
+case "$RESOURCE_PROFILE" in
+  full)
+    LEARNER_GPUS=8
+    LEARNER_INSTANCE_TYPE="${LEARNER_INSTANCE_TYPE:-ml.p5.48xlarge}"
+    NUM_ROLLOUT_WORKERS="${NUM_ROLLOUT_WORKERS:-8}"
+    ;;
+  small-node)
+    LEARNER_GPUS=4
+    LEARNER_INSTANCE_TYPE="${LEARNER_INSTANCE_TYPE:-ml.g6e.12xlarge}"
+    NUM_ROLLOUT_WORKERS="${NUM_ROLLOUT_WORKERS:-2}"
+    ENVS_PER_WORKER="${ENVS_PER_WORKER:-2}"
+    MAX_EPOCHS="${MAX_EPOCHS:-1}"
+    ;;
+  *) echo "[FATAL] RESOURCE_PROFILE must be full or small-node." >&2; exit 2 ;;
+esac
 
 # Deploy mode: "train" (default) or "eval". In eval mode there is NO p5 learner —
 # the stack repurposes the head instance group as a single g6e "eval-learner"
 # (hyperpod_eks_stack.py: is_eval branch), so eval is a cheap g6e-only deploy that
 # needs NUM_ROLLOUT_WORKERS + 1 g6e (eval-learner + rollout) and zero p5.
 MODE="${MODE:-train}"
+[[ "$MODE" == "eval" ]] && LEARNER_GPUS=1
 # Eval-only context (ignored in train mode). Provide MODEL_PATH (a /mnt/fsx model
 # dir) OR EVAL_CKPT (a .pt actor checkpoint). EVAL_TOTAL_ENVS optionally shrinks the
 # eval for a quick smoke (omit => yaml default 64).
@@ -150,21 +166,7 @@ if [[ "$MODE" == "train" ]]; then
   fi
 fi
 
-# HyperPod "for cluster usage" service-quota codes. These are SEPARATE from ordinary
-# EC2 quotas and both start at 0.0; the g6e one usually needs a support case.
-QUOTA_CODE_P5="L-8762A75F"     # ml.p5.48xlarge for cluster usage
-QUOTA_CODE_G6E="L-69F95BD9"    # ml.g6e.8xlarge for cluster usage
-SAGEMAKER_SERVICE_CODE="sagemaker"
-# Required counts depend on MODE:
-#   train: learner 1x p5 (only if on-demand vs training plan) + rollout N x g6e.
-#   eval : eval-learner 1x g6e + rollout N x g6e => (N+1) g6e, ZERO p5.
-if [[ "$MODE" == "eval" ]]; then
-  REQUIRED_G6E=$(( NUM_ROLLOUT_WORKERS + 1 ))
-  REQUIRED_P5_ONDEMAND=0
-else
-  REQUIRED_G6E="${NUM_ROLLOUT_WORKERS}"
-  REQUIRED_P5_ONDEMAND=1
-fi
+# Hardware and HyperPod quota checks below use the selected instance types.
 
 # HyperPod Helm chart source (aws/sagemaker-hyperpod-cli).
 HYPERPOD_CLI_REPO="https://github.com/aws/sagemaker-hyperpod-cli.git"
@@ -227,6 +229,7 @@ echo "==========================================================================
 echo " HyperPod-on-EKS deploy runbook — GR00T RL heterogeneous training"
 echo " Stack: ${STACK_NAME}   EKS: ${EKS_CLUSTER_NAME}   HyperPod: ${HYPERPOD_CLUSTER_NAME}"
 echo " Region: ${REGION}   Account: ${ACCOUNT_ID}   MODE: ${MODE}"
+echo " Profile: ${RESOURCE_PROFILE}   learner: ${LEARNER_INSTANCE_TYPE} (${LEARNER_GPUS} GPUs)"
 if [[ "$MODE" == "eval" ]]; then
   echo " Topology: g6e-only — 1x eval-learner + ${NUM_ROLLOUT_WORKERS}x rollout (NO p5)"
   echo " Model:    ${MODEL_PATH:-${EVAL_CKPT:-<entrypoint default RL model>}}"
@@ -285,8 +288,7 @@ esac
   || die "HYPERPOD_AMI_ID is empty. Pin a regional HyperPod AMI verified with the Kubernetes minor and Isaac Sim image."
 ok "Required CDK context present, including FSX_SUBNET_ID / KUBERNETES_VERSION / HYPERPOD_AMI_ID"
 if [[ -z "$TRAINING_PLAN_ARN" ]]; then
-  warn "TRAINING_PLAN_ARN not set — learner will fall back to ON-DEMAND at deploy."
-  warn "On-demand learner ALSO requires the p5 'for cluster usage' quota (${QUOTA_CODE_P5}) >= ${REQUIRED_P5_ONDEMAND}."
+  ok "No training plan selected; compute uses on-demand capacity."
 else
   ok "TRAINING_PLAN_ARN set — learner uses the Flexible Training Plan."
 fi
@@ -309,39 +311,14 @@ CALLER_ACCT="$(aws sts get-caller-identity --query Account --output text 2>/dev/
 [[ "$CALLER_ACCT" == "$ACCOUNT_ID" ]] || die "Caller account $CALLER_ACCT != expected $ACCOUNT_ID."
 ok "AWS caller identity = $ACCOUNT_ID"
 
-# 1f. HARD quota gate — both HyperPod 'for cluster usage' quotas must be >= required.
-#     These start at 0.0; g6e needs a support case. ABORT if either is short.
-check_quota() {
-  local code="$1" required="$2" label="$3"
-  local val
-  val="$(aws service-quotas get-service-quota \
-           --service-code "$SAGEMAKER_SERVICE_CODE" \
-           --quota-code "$code" \
-           --region "$REGION" \
-           --query 'Quota.Value' --output text 2>/dev/null || echo "ERR")"
-  if [[ "$val" == "ERR" || -z "$val" ]]; then
-    die "Could not read quota $label ($code). Check the quota exists / permissions."
-  fi
-  # Compare as floats via awk.
-  if awk "BEGIN{exit !($val >= $required)}"; then
-    ok "Quota $label = $val (>= required $required)"
-  else
-    die "Quota $label = $val but need >= $required.
-       Request an increase (Service Quotas console or aws service-quotas request-service-quota-increase
-       --service-code $SAGEMAKER_SERVICE_CODE --quota-code $code --desired-value $required --region $REGION).
-       NOTE: g6e typically needs a SUPPORT CASE and starts at 0.0 — submit early."
-  fi
-}
-echo "    Checking HyperPod 'for cluster usage' quotas (${REGION})..."
-check_quota "$QUOTA_CODE_G6E" "$REQUIRED_G6E" "ml.g6e.8xlarge for cluster usage"
-if [[ "$MODE" == "eval" ]]; then
-  ok "Skipping p5 quota check — eval mode has NO p5 (head is a g6e eval-learner)."
-elif [[ -z "$TRAINING_PLAN_ARN" ]]; then
-  # Only the on-demand-learner path consumes the p5 'cluster usage' quota.
-  check_quota "$QUOTA_CODE_P5" "$REQUIRED_P5_ONDEMAND" "ml.p5.48xlarge for cluster usage"
-else
-  ok "Skipping p5 'for cluster usage' quota check — learner uses training plan (reserved-capacity quota, ample at 256)."
-fi
+# 1f. Read actual learner hardware and the quotas for the selected topology.
+TRAINING_PREFLIGHT_ARGS=(
+  --region "$REGION" --mode "$MODE" --profile "$RESOURCE_PROFILE"
+  --learner "$LEARNER_INSTANCE_TYPE" --workers "$NUM_ROLLOUT_WORKERS"
+  --training-plan "$TRAINING_PLAN_ARN" --run-id "$TRAIN_RUN_ID"
+)
+[[ -n "$MAX_EPOCHS" ]] && TRAINING_PREFLIGHT_ARGS+=( --max-epochs "$MAX_EPOCHS" )
+python3 "${SCRIPT_DIR}/hyperpod_training_preflight.py" "${TRAINING_PREFLIGHT_ARGS[@]}"
 
 # 1g. Initial bring-up requires confirmed HyperPod absence. An existing EKS
 #     foundation must be ACTIVE; only an explicit not-found permits creation.
@@ -431,6 +408,8 @@ CDK_CONTEXT_ARGS=(
   --context "fsx_capacity_gib=${FSX_CAPACITY_GIB:-1200}"
   --context "hyperpod_ami_id=${HYPERPOD_AMI_ID}"
   --context "num_rollout_workers=${NUM_ROLLOUT_WORKERS}"
+  --context "resource_profile=${RESOURCE_PROFILE}"
+  --context "learner_instance_type=${LEARNER_INSTANCE_TYPE}"
   --context "mode=${MODE}"
 )
 if [[ -n "$ROLLOUT_SUBNET_IDS" ]]; then
@@ -453,6 +432,8 @@ else
   # MODEL_PATH => no context arg => the entrypoint falls back to its RL-checkpoint
   # default and the head env is byte-identical to today (additive + reversible).
   [[ -n "$MODEL_PATH" ]]         && CDK_CONTEXT_ARGS+=( --context "model_path=${MODEL_PATH}" )
+  [[ -n "$TRAIN_RUN_ID" ]]       && CDK_CONTEXT_ARGS+=( --context "train_run_id=${TRAIN_RUN_ID}" )
+  [[ -n "$MAX_EPOCHS" ]]         && CDK_CONTEXT_ARGS+=( --context "max_epochs=${MAX_EPOCHS}" )
   [[ -n "$VAL_CHECK_INTERVAL" ]] && CDK_CONTEXT_ARGS+=( --context "val_check_interval=${VAL_CHECK_INTERVAL}" )
   [[ -n "$ENVS_PER_WORKER" ]]    && CDK_CONTEXT_ARGS+=( --context "envs_per_worker=${ENVS_PER_WORKER}" )
   [[ -n "$TRAINING_PLAN_ARN" ]]  && CDK_CONTEXT_ARGS+=( --context "training_plan_arn=${TRAINING_PLAN_ARN}" )
@@ -533,6 +514,7 @@ say "STEP 8 — GPU readiness"
 if [[ "$EXECUTE" -eq 1 && "${HYPERPOD_DEFER_READINESS:-0}" != "1" ]]; then
   _ready_rc=0
   python3 "${SCRIPT_DIR}/hyperpod_readiness.py" --region "$REGION" --mode "$MODE" \
+    --head-gpus "$LEARNER_GPUS" \
     --workers "$NUM_ROLLOUT_WORKERS" --image-id "$HYPERPOD_AMI_ID" || _ready_rc=$?
   case "$_ready_rc" in
     0) ok "Requested GPU nodes are allocated and usable by Kubernetes." ;;

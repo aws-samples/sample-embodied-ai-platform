@@ -114,13 +114,13 @@ class HyperPodEKSStack(Stack):
         vpc_id: str,
         s3_data_bucket: str,
         image_uri: str,
-        num_rollout_workers: int = 8,
+        num_rollout_workers: int = None,
         fsx_capacity_gib: int = 1200,
         # Explicit structural pins are required even during the infrastructure-only
         # deployment, so subsequent passes cannot silently change placement/version.
         fsx_subnet_id: str = None,
         kubernetes_version: str = None,
-        learner_instance_type: str = "ml.p5.48xlarge",
+        learner_instance_type: str = None,
         rollout_instance_type: str = "ml.g6e.8xlarge",
         training_plan_arn: str = None,
         create_hyperpod_cluster: bool = True,
@@ -141,6 +141,9 @@ class HyperPodEKSStack(Stack):
         rollout_subnet_ids: str = None,
         enable_cloudwatch_logs: bool = True,
         kuberay_version: str = None,
+        resource_profile: str = "full",
+        train_run_id: str = None,
+        max_epochs: str = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -149,6 +152,36 @@ class HyperPodEKSStack(Stack):
         if mode not in ("train", "eval"):
             raise ValueError(f"Unknown mode: {mode}. Expected 'train' or 'eval'.")
         is_eval = mode == "eval"
+        import resource_profiles
+        import re
+        if train_run_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", train_run_id):
+            raise ValueError("train_run_id must be a safe identifier of at most 80 characters")
+        profile = resource_profiles.profile(resource_profile)
+        learner_instance_type = learner_instance_type or (
+            "ml." + profile.learner_instance_type if resource_profile == "small-node" else "ml.p5.48xlarge")
+        if not learner_instance_type.startswith("ml."):
+            raise ValueError("HyperPod learner_instance_type must start with ml.")
+        profile = resource_profiles.profile(resource_profile, learner_instance_type.removeprefix("ml."))
+        num_rollout_workers = num_rollout_workers if num_rollout_workers is not None else (
+            profile.rollout_workers if resource_profile == "small-node" else 8)
+        if num_rollout_workers < 1:
+            raise ValueError("num_rollout_workers must be positive")
+        if resource_profile == "small-node":
+            if is_eval:
+                raise ValueError("small-node is a PPO training profile; use full for evaluation")
+            if num_rollout_workers != 2:
+                raise ValueError("small-node requires two rollout workers")
+            if training_plan_arn:
+                raise ValueError("small-node uses on-demand G instances without a training plan")
+            envs_per_worker = envs_per_worker or "2"
+            max_epochs = max_epochs or "1"
+        if is_eval and (train_run_id or max_epochs):
+            raise ValueError("train_run_id and max_epochs apply only to training")
+        if max_epochs is not None and (not str(max_epochs).isdigit() or int(max_epochs) < 1):
+            raise ValueError("max_epochs must be a positive integer")
+        if resource_profile == "small-node" and (
+                not str(envs_per_worker).isdigit() or int(envs_per_worker) < 1):
+            raise ValueError("small-node envs_per_worker must be a positive integer")
 
         # image_uri is REQUIRED — fail closed at synth on an empty/None value rather
         # than baking a blank image reference into the RayCluster manifest (mirrors eks).
@@ -886,16 +919,16 @@ class HyperPodEKSStack(Stack):
         }
 
         train_head_pod = {
-            "num_gpus": "8",
+            "num_gpus": str(profile.learner_gpus),
             "node_role": "learner",
             "requests": {
-                "cpu": "90",
-                "memory": "600Gi",
-                "nvidia.com/gpu": "8",
+                "cpu": profile.cpu_request,
+                "memory": profile.memory_request,
+                "nvidia.com/gpu": str(profile.learner_gpus),
             },
             "limits": {
-                "cpu": "192",
-                "nvidia.com/gpu": "8",
+                "cpu": profile.cpu_limit,
+                "nvidia.com/gpu": str(profile.learner_gpus),
             },
             "num_rollout_workers_env_value": str(num_rollout_workers),
             # Additive + reversible (mirrors eval_head_pod below):
@@ -904,6 +937,14 @@ class HyperPodEKSStack(Stack):
             # None the list is EMPTY — byte-identical to the historical `[]`, so the
             # entrypoint falls back to its RL-checkpoint default (reversibility).
             "extra_env": [
+                *([{"name": "TRAIN_RUN_ID", "value": train_run_id},
+                   {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if train_run_id else []),
+                *([{"name": "LEARNER_GPUS", "value": str(profile.learner_gpus)},
+                   {"name": "MICRO_BATCH_SIZE", "value": str(profile.micro_batch_size)},
+                   {"name": "SAVE_INTERVAL", "value": "1"},
+                   *([] if train_run_id else [{"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}])]
+                  if resource_profile == "small-node" else []),
+                *([{"name": "MAX_EPOCHS", "value": str(max_epochs)}] if max_epochs else []),
                 *([{"name": "MODEL_PATH", "value": model_path}] if model_path else []),
                 # Additive + default-off: optional in-TB eval cadence. Unset => not
                 # emitted => entrypoint's VAL_CHECK_INTERVAL stays -1 (off) => launch
@@ -1079,7 +1120,7 @@ class HyperPodEKSStack(Stack):
                                         "name": "dshm",
                                         "emptyDir": {
                                             "medium": "Memory",
-                                            "sizeLimit": "128Gi",
+                                            "sizeLimit": profile.shm if not is_eval else "128Gi",
                                         },
                                     },
                                     {

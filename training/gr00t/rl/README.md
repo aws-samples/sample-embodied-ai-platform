@@ -201,6 +201,7 @@ export FSX_SUBNET_ID='<private-subnet-id>'
 export KUBERNETES_VERSION='1.35'  # New clusters; plan existing-cluster upgrades separately.
 export HYPERPOD_AMI_ID='<compatible-regional-ami-id>'
 export MODE=train NUM_ROLLOUT_WORKERS=8 ENVS_PER_WORKER=8
+export TRAIN_RUN_ID="training-$(date -u +%Y%m%d-%H%M%S)" MAX_EPOCHS=2
 # For a reserved learner:
 # export TRAINING_PLAN_ARN='<training-plan-arn>'
 
@@ -220,6 +221,23 @@ Groups created without an explicit `ImageId` need a separate migration plan.
 
 `prepare-artifacts.sh` prepares HyperPod artifacts and hands off to this runbook.
 Its automatic `--deploy` and trailing CDK arguments are EKS-only.
+
+For a smaller training check, the same wrapper supports the four-GPU profile:
+
+```bash
+export RESOURCE_PROFILE=small-node LEARNER_INSTANCE_TYPE=ml.g6.24xlarge
+export NUM_ROLLOUT_WORKERS=2 ENVS_PER_WORKER=2 MAX_EPOCHS=2
+export MODEL_PATH='/mnt/fsx/models/<matching-SFT-model-directory>'
+export TRAIN_RUN_ID="training-small-$(date -u +%Y%m%d-%H%M%S)"
+unset TRAINING_PLAN_ARN
+./deploy-hyperpod-eks.sh --execute
+```
+
+This selects four L4 learner ranks, micro-batch size 4 and save interval 1.
+Omitting the learner override selects four L40S GPUs on `ml.g6e.12xlarge`.
+Preflight checks the actual selected hardware and HyperPod quotas. A quota
+grant does not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate
+deadline for releasing compute.
 
 ### Classic SageMaker Training
 
@@ -480,7 +498,13 @@ Use `train_run_id` as shown above: the monitor requires `TRAIN_HOLD_AFTER_EXIT=t
 and an explicit run identity. `RUN_DIR` can select an existing run when that
 reporting mode is already enabled. The monitor stops on success, including when
 the filesystem result write fails, and refuses evaluation pods.
-`MAX_RECOVERIES` and `MAX_MONITOR_SECONDS` bound the monitor.
+Named runs retain a launch record on FSx. A replacement head waits for checkpoint
+resume instead of starting from zero, and an already successful run stays stopped.
+Use a new run ID to start a new training run; explicit resume settings continue
+an existing one. Keep the monitor running while training.
+`MAX_RECOVERIES` and `MAX_MONITOR_SECONDS` bound the monitor;
+`RECOVERY_START_TIMEOUT` bounds waiting for the requested replacement head.
+The monitor refuses changes to the run identity or training configuration.
 Keep the separate fleet teardown deadline: this monitor does not allocate or
 release AWS capacity.
 
@@ -574,7 +598,7 @@ Only the context arguments exposed in `app.py` propagate through CDK.
 | `ENVS_PER_WORKER` | Entrypoint default 32; set 8 for the documented L40S rollout configuration |
 | Rollout / update epochs | 8 / 4 |
 | `SAVE_INTERVAL` | 2 |
-| `MAX_EPOCHS` | 1000; EKS exposes `max_epochs` as CDK context |
+| `MAX_EPOCHS` | 1000; both EKS backends expose `max_epochs` as CDK context |
 | `VAL_CHECK_INTERVAL` | Off (`-1`); when enabled, it must divide `SAVE_INTERVAL` |
 
 Container settings include `RLINF_EXT_MODULE=rlinf_ext`,

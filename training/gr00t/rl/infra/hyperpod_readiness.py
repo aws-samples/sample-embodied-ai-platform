@@ -238,6 +238,7 @@ def main():
     parser.add_argument("--kubeconfig", default=os.getenv("KUBECONFIG", str(Path.home() / ".kube/config")))
     parser.add_argument("--mode", choices=("train", "eval"), default="eval")
     parser.add_argument("--workers", type=int, required=True)
+    parser.add_argument("--head-gpus", type=int, help="Training head GPU count; defaults to 8 (1 in eval)")
     parser.add_argument("--image-id")
     parser.add_argument("--timeout", type=int, default=0, help="0 reports one snapshot; positive seconds wait for readiness")
     parser.add_argument("--evidence")
@@ -248,11 +249,13 @@ def main():
         print(hyperpod_state(args.region, args.cluster_name)); return 0
     if args.eks_state:
         print(eks_state(args.region, args.eks_name)); return 0
-    if args.workers < 1 or args.timeout < 0:
-        parser.error("workers must be positive; timeout must be non-negative")
+    if args.workers < 1 or args.timeout < 0 or (args.head_gpus is not None and args.head_gpus < 1):
+        parser.error("workers and head-gpus must be positive; timeout must be non-negative")
     monitor = Monitor(region=args.region, cluster_name=args.cluster_name, eks_name=args.eks_name, kubeconfig=args.kubeconfig,
                       expected={"eval-learner" if args.mode == "eval" else "learner": 1, "rollout": args.workers},
-                      head_gpus=1 if args.mode == "eval" else 8, image_id=args.image_id, evidence=args.evidence)
+                      head_gpus=(args.head_gpus if args.head_gpus is not None else
+                                 (1 if args.mode == "eval" else 8)),
+                      image_id=args.image_id, evidence=args.evidence)
     if args.timeout:
         monitor.wait(time.monotonic() + args.timeout); return 0
     return 0 if monitor.snapshot()["ready"] else 2

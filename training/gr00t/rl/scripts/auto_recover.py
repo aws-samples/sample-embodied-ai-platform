@@ -2,6 +2,7 @@
 
 Environment: NAMESPACE (training), RAYCLUSTER (gr00t-rl-training), LOG
 (/tmp/auto-recover.log), MAX_RECOVERIES (20), MAX_MONITOR_SECONDS (86400).
+RECOVERY_START_TIMEOUT (600) bounds waiting for a replacement head after mutation.
 Optional RUN_DIR selects an exact run; RESULTS_ROOT overrides the derived root.
 Requires TRAIN_HOLD_AFTER_EXIT=true and an explicit run identity.
 The monitor does not allocate or release AWS capacity. Keep a separate teardown
@@ -19,6 +20,8 @@ import time
 ERRORS = re.compile(
     r"Connection closed by peer|Application timeout caused pair closure|"
     r"Unsupported object type|UnpicklingError|Timed out waiting [0-9]+ms for recv operation")
+RUN_FIELDS = ("TRAIN_RUN_ID", "MODEL_PATH", "CONFIG_NAME", "PPO_MODE", "COMPUTE_BACKEND",
+              "MAX_EPOCHS", "LEARNER_GPUS", "MICRO_BATCH_SIZE", "NUM_ROLLOUT_WORKERS", "ENVS_PER_WORKER")
 
 
 class ReadInterrupted(RuntimeError):
@@ -90,8 +93,9 @@ def run_directory(pod, root_override=None, run_override=None):
 
 
 class Kubernetes:
-    def __init__(self, namespace, cluster):
+    def __init__(self, namespace, cluster, emit=print):
         self.namespace, self.cluster = namespace, cluster
+        self.emit = emit
 
     def call(self, *args, input=None, timeout=90):
         rest = "0" if args[0] == "exec" else "20s"
@@ -126,12 +130,14 @@ class Kubernetes:
         if cluster["metadata"].get("deletionTimestamp"):
             raise RuntimeError("RayCluster is being deleted; refusing recovery")
         container = cluster["spec"]["headGroupSpec"]["template"]["spec"]["containers"][0]
+        if container.get("image") != pod["spec"]["containers"][0].get("image"):
+            raise RuntimeError("RayCluster image changed; refusing recovery of a different run")
         env = list(container.get("env", []))
         if next((item.get("value") for item in env if item["name"] == "MODE"), "train") != "train":
             raise RuntimeError("RayCluster changed to evaluation; refusing recovery")
         current_env = {item["name"]: item.get("value") for item in env}
         observed_env = environment(pod)
-        for name in ("TRAIN_RUN_ID", "MODEL_PATH", "CONFIG_NAME", "PPO_MODE", "COMPUTE_BACKEND"):
+        for name in RUN_FIELDS:
             if current_env.get(name) != observed_env.get(name):
                 raise RuntimeError(f"RayCluster {name} changed; refusing recovery of a different run")
         started = current["status"]["containerStatuses"][0]["state"]["running"]["startedAt"]
@@ -169,6 +175,7 @@ class Kubernetes:
         # An error from here may follow a successful server-side mutation.
         # Propagate it; never classify it as a retryable observation.
         self.call("patch", "raycluster", self.cluster, "--type=json", "-p", json.dumps(patch))
+        self.emit(f"Recovery resume settings patched: {checkpoint}; deleting Ray pods.")
         self.call("delete", "pods", "-l", f"ray.io/cluster={self.cluster}", "--grace-period=10")
         return checkpoint
 
@@ -183,6 +190,8 @@ def completion_snapshot(client, pod, snapshot):
             logs, re.MULTILINE)
         if codes:
             snapshot = dict(snapshot, terminal={"exit_code": int(codes[-1][0] or codes[-1][1])})
+        elif re.search(r"^TRAINING_RECOVERY_REQUIRED .+$", logs, re.MULTILINE):
+            snapshot = dict(snapshot, recovery_required=True)
     return snapshot
 
 
@@ -227,19 +236,38 @@ def observe(client, previous_start, previous_directory, recovering_uid, root_ove
 
 
 def monitor(client, emit, *, max_recoveries=20, max_seconds=86400,
-            root_override=None, run_override=None, pause=time.sleep):
+            recovery_start_timeout=600, root_override=None, run_override=None, pause=time.sleep):
     deadline = time.monotonic() + max_seconds
     recoveries = missing = 0
     observed_start = recovering_uid = directory = None
+    binding = expected_checkpoint = recovery_start_deadline = None
+    head_changed = False
     seen_training = False
     while time.monotonic() < deadline:
+        if recovery_start_deadline is not None and time.monotonic() >= recovery_start_deadline:
+            raise TimeoutError("Replacement head did not start within RECOVERY_START_TIMEOUT")
         sample = observe(client, observed_start, directory, recovering_uid, root_override, run_override, emit)
         if sample is None:
             pause(30)
             continue
         pod, identity, directory, started, snapshot, logs = sample
         uid = pod["metadata"]["uid"]
+        env = environment(pod)
+        current_binding = (directory, tuple(env.get(name) for name in RUN_FIELDS),
+                           pod["spec"]["containers"][0].get("image"))
+        if binding is None:
+            binding = current_binding
+        elif current_binding != binding:
+            raise RuntimeError("Training run or configuration changed; refusing recovery of another run")
         if identity != observed_start:
+            if expected_checkpoint is not None:
+                if env.get("RESUME_DIR") != expected_checkpoint or env.get("RESUME_LOG_DIR") != directory:
+                    raise RuntimeError("Replacement head did not receive the requested resume settings")
+                emit(f"Replacement head observed: {uid}; resume settings confirmed.")
+                expected_checkpoint = recovery_start_deadline = recovering_uid = None
+            elif observed_start is not None:
+                head_changed = True
+                emit("Unexpected head/container replacement; checkpoint recovery required.")
             observed_start, missing, seen_training = identity, 0, False
         terminal = snapshot["terminal"]
         if terminal and terminal["exit_code"] == 0:
@@ -250,7 +278,8 @@ def monitor(client, emit, *, max_recoveries=20, max_seconds=86400,
             missing = 0
         elif seen_training or time.time() - started >= 1800:
             missing += 1
-        failed = terminal is not None or missing >= 3 or len(ERRORS.findall(logs)) >= 5
+        failed = (terminal is not None or head_changed or snapshot.get("recovery_required", False)
+                  or missing >= 3 or len(ERRORS.findall(logs)) >= 5)
         if not failed:
             pause(60)
             continue
@@ -288,7 +317,10 @@ def monitor(client, emit, *, max_recoveries=20, max_seconds=86400,
             emit(f"Training completed before recovery: {directory}.")
             return 0
         recoveries += 1
+        head_changed = False
         recovering_uid = uid
+        expected_checkpoint = recovered_checkpoint
+        recovery_start_deadline = min(deadline, time.monotonic() + recovery_start_timeout)
         emit(f"Recovery {recoveries}: {recovered_checkpoint}; waiting for a new head.")
         pause(30)
     raise TimeoutError("MAX_MONITOR_SECONDS reached; the monitor does not release AWS capacity")
@@ -302,11 +334,13 @@ def main():
     try:
         maximum = int(os.environ.get("MAX_RECOVERIES", "20"))
         seconds = int(os.environ.get("MAX_MONITOR_SECONDS", "86400"))
-        if maximum < 0 or seconds < 1:
-            raise ValueError("MAX_RECOVERIES must be nonnegative and MAX_MONITOR_SECONDS positive")
+        start_timeout = int(os.environ.get("RECOVERY_START_TIMEOUT", "600"))
+        if maximum < 0 or seconds < 1 or start_timeout < 1:
+            raise ValueError("MAX_RECOVERIES must be nonnegative; monitor and recovery-start timeouts must be positive")
         return monitor(Kubernetes(os.environ.get("NAMESPACE", "training"),
-                                  os.environ.get("RAYCLUSTER", "gr00t-rl-training")),
+                                  os.environ.get("RAYCLUSTER", "gr00t-rl-training"), emit=emit),
                        emit, max_recoveries=maximum, max_seconds=seconds,
+                       recovery_start_timeout=start_timeout,
                        root_override=os.environ.get("RESULTS_ROOT"), run_override=os.environ.get("RUN_DIR"))
     except (Exception, KeyboardInterrupt) as exc:
         emit(f"Monitor stopped: {exc}")

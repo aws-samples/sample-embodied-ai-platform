@@ -1,5 +1,5 @@
 """Exercise active-run discovery and recovery decisions without a live cluster."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -18,14 +18,18 @@ RUN_ROOT = "/mnt/fsx/rl-training/results/isaaclab_ppo_gr00t_assemble_trocar_eks_
 RUN = RUN_ROOT + "/ppo-smoke-example"
 
 
-def head(uid="old"):
-    return {"metadata": {"name": "head-" + uid, "uid": uid},
+def head(uid="old", resume=None):
+    pod = {"metadata": {"name": "head-" + uid, "uid": uid},
             "spec": {"containers": [{"env": [
                 {"name": "MODE", "value": "train"},
                 {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"},
                 {"name": "TRAIN_RUN_ID", "value": "ppo-smoke-example"}]}]},
             "status": {"phase": "Running", "containerStatuses": [{
                 "state": {"running": {"startedAt": datetime.now(timezone.utc).isoformat()}}}]}}
+    if resume:
+        pod["spec"]["containers"][0]["env"].extend([
+            {"name": "RESUME_DIR", "value": resume}, {"name": "RESUME_LOG_DIR", "value": RUN}])
+    return pod
 
 
 class RecoveryTests(unittest.TestCase):
@@ -58,8 +62,8 @@ class RecoveryTests(unittest.TestCase):
     def test_interrupted_recovery_read_does_not_consume_a_mutation_attempt(self):
         client = Mock()
         pod = head()
-        client.head.side_effect = [pod, pod, head("new")]
         checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_1"
+        client.head.side_effect = [pod, pod, head("new", checkpoint)]
         client.probe.side_effect = [
             {"terminal": {"exit_code": 7}, "pids": [], "checkpoint": checkpoint},
             {"terminal": {"exit_code": 7}, "pids": [], "checkpoint": checkpoint},
@@ -112,8 +116,8 @@ class RecoveryTests(unittest.TestCase):
     def test_started_trainer_requires_three_missing_samples_before_recovery(self):
         client = Mock()
         pod = head()
-        client.head.side_effect = [pod, pod, pod, pod, head("new")]
         checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_1"
+        client.head.side_effect = [pod, pod, pod, pod, head("new", checkpoint)]
         client.probe.side_effect = [
             {"terminal": None, "pids": [123], "checkpoint": checkpoint},
             *[{"terminal": None, "pids": [], "checkpoint": checkpoint} for _ in range(3)],
@@ -197,8 +201,8 @@ class RecoveryTests(unittest.TestCase):
 
     def test_failed_named_run_recovers_once_then_stops_on_success(self):
         client = Mock()
-        client.head.side_effect = [head("old"), head("new")]
         checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_10"
+        client.head.side_effect = [head("old"), head("new", checkpoint)]
         client.probe.side_effect = [
             {"terminal": {"exit_code": 7}, "pids": [], "checkpoint": checkpoint},
             {"terminal": {"exit_code": 0}, "pids": [], "checkpoint": checkpoint},
@@ -261,3 +265,87 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "MAX_RECOVERIES"):
             recovery.monitor(client, Mock(), max_recoveries=0, pause=Mock())
         client.recover.assert_not_called()
+
+    def test_external_head_or_container_replacement_recovers_live_trainer(self):
+        import copy
+        checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_1"
+        for same_pod in (False, True):
+            with self.subTest(same_pod=same_pod):
+                client = Mock()
+                old = head()
+                changed = copy.deepcopy(old) if same_pod else head("external")
+                previous = datetime.fromisoformat(old["status"]["containerStatuses"][0]["state"]["running"]["startedAt"])
+                changed["status"]["containerStatuses"][0]["state"]["running"]["startedAt"] = (previous + timedelta(seconds=1)).isoformat()
+                client.head.side_effect = [old, changed, head("resumed", checkpoint)]
+                client.probe.side_effect = [
+                    {"terminal": None, "pids": [10], "checkpoint": checkpoint},
+                    {"terminal": None, "pids": [20], "checkpoint": checkpoint},
+                    {"terminal": {"exit_code": 0}, "pids": [], "checkpoint": checkpoint},
+                ]
+                client.call.return_value = ""
+                client.recover.return_value = checkpoint
+                self.assertEqual(recovery.monitor(client, Mock(), max_recoveries=1, pause=Mock()), 0)
+                client.recover.assert_called_once()
+                self.assertEqual(client.recover.call_args.args[0], changed)
+
+    def test_head_change_survives_interrupted_pre_mutation_read(self):
+        checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_1"
+        client = Mock()
+        replacement = head("external")
+        client.head.side_effect = [head(), replacement, replacement, head("resumed", checkpoint)]
+        client.probe.side_effect = [
+            *[{"terminal": None, "pids": [10], "checkpoint": checkpoint} for _ in range(3)],
+            {"terminal": {"exit_code": 0}, "pids": [], "checkpoint": checkpoint},
+        ]
+        client.call.return_value = ""
+        client.recover.side_effect = [recovery.ReadInterrupted("temporary read"), checkpoint]
+        self.assertEqual(recovery.monitor(client, Mock(), max_recoveries=1, pause=Mock()), 0)
+        self.assertEqual(client.recover.call_count, 2)
+
+    def test_monitor_stays_bound_to_original_run_and_configuration(self):
+        for field in ("TRAIN_RUN_ID", "MODEL_PATH", "MAX_EPOCHS"):
+            with self.subTest(field=field):
+                client = Mock()
+                changed = head("external")
+                env = changed["spec"]["containers"][0]["env"]
+                env[:] = [item for item in env if item["name"] != field]
+                env.append({"name": field, "value": "different"})
+                client.head.side_effect = [head(), changed]
+                client.probe.return_value = {"terminal": None, "pids": [10], "checkpoint": "checkpoint"}
+                client.call.return_value = ""
+                with self.assertRaisesRegex(RuntimeError, "run or configuration changed"):
+                    recovery.monitor(client, Mock(), pause=Mock())
+                client.recover.assert_not_called()
+
+    def test_startup_recovery_marker_is_actionable_without_observing_old_head(self):
+        checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_1"
+        client = Mock()
+        client.head.side_effect = [head(), head("resumed", checkpoint)]
+        client.probe.side_effect = [
+            {"terminal": None, "pids": [], "checkpoint": checkpoint},
+            {"terminal": {"exit_code": 0}, "pids": [], "checkpoint": checkpoint},
+        ]
+        client.call.return_value = "TRAINING_RECOVERY_REQUIRED " + RUN + "\n"
+        client.recover.return_value = checkpoint
+        self.assertEqual(recovery.monitor(client, Mock(), max_recoveries=1, pause=Mock()), 0)
+        client.recover.assert_called_once()
+
+    def test_recovery_wait_is_bounded_and_new_head_must_have_resume_settings(self):
+        checkpoint = RUN + "/gr00t_assemble_trocar/checkpoints/global_step_1"
+        client = Mock()
+        client.head.return_value = head()
+        client.probe.return_value = {"terminal": {"exit_code": 7}, "pids": [], "checkpoint": checkpoint}
+        client.call.return_value = ""
+        client.recover.return_value = checkpoint
+        now = [0]
+        with patch.object(recovery.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(TimeoutError, "RECOVERY_START_TIMEOUT"):
+                recovery.monitor(client, Mock(), max_seconds=100, recovery_start_timeout=5,
+                                 pause=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        client.head.side_effect = [head(), head("missing-resume")]
+        client.probe.side_effect = [
+            {"terminal": {"exit_code": 7}, "pids": [], "checkpoint": checkpoint},
+            {"terminal": {"exit_code": 0}, "pids": [], "checkpoint": checkpoint},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "requested resume settings"):
+            recovery.monitor(client, Mock(), pause=Mock())

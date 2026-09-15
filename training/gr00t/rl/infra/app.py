@@ -71,9 +71,9 @@ Context parameters:
                           Pick AZs with EKS eligibility + FSx-Lustre support + g6e capacity.
   network_nat_gateways  - NAT gateway count for the bootstrap VPC (network only, default: 1;
                           set 2 for one-NAT-per-AZ resilience)
-  resource_profile      - Standard EKS training: full (default) or small-node. Small uses
+  resource_profile      - EKS-family training: full (default) or small-node. Small uses
                           four L40S learner GPUs, two rollout nodes, one PPO step and save interval one.
-  max_epochs            - EKS train only. Bound the run to N global_steps (default: entrypoint's 1000). The default save interval is two; this limits steps, not resource lifetime.
+  max_epochs            - EKS-family train only. Bound the run to N global_steps (default: entrypoint's 1000). The default save interval is two; this limits steps, not resource lifetime.
   "mode"                - "train" (default) or "eval" — routes the EKS backend to training or standalone eval
   "eval_ckpt"           - Full path to actor checkpoint (.pt) for mode=eval; ignored for mode=train
   "model_path"          - Full FSx-visible path (mount root /mnt/fsx) to the model dir. When omitted, the entrypoint's default (RL model) is used. Enables SFT/RL model swap without editing the entrypoint.
@@ -348,9 +348,11 @@ elif compute_backend == "hyperpod-eks":
         vpc_id=app.node.try_get_context("vpc_id"),
         s3_data_bucket=app.node.try_get_context("s3_data_bucket"),
         image_uri=app.node.try_get_context("image_uri"),
-        num_rollout_workers=int(
-            app.node.try_get_context("num_rollout_workers") or 8
-        ),
+        resource_profile=app.node.try_get_context("resource_profile") or "full",
+        train_run_id=app.node.try_get_context("train_run_id"),
+        max_epochs=app.node.try_get_context("max_epochs"),
+        num_rollout_workers=(int(app.node.try_get_context("num_rollout_workers"))
+                             if app.node.try_get_context("num_rollout_workers") is not None else None),
         fsx_capacity_gib=int(
             app.node.try_get_context("fsx_capacity_gib") or 1200
         ),
@@ -363,9 +365,7 @@ elif compute_backend == "hyperpod-eks":
         # CDK manifest updates and teardown start failing against the upgraded cluster.
         kubernetes_version=app.node.try_get_context("kubernetes_version"),
         kuberay_version=app.node.try_get_context("kuberay_version"),
-        learner_instance_type=(
-            app.node.try_get_context("learner_instance_type") or "ml.p5.48xlarge"
-        ),
+        learner_instance_type=app.node.try_get_context("learner_instance_type"),
         rollout_instance_type=(
             app.node.try_get_context("rollout_instance_type") or "ml.g6e.8xlarge"
         ),

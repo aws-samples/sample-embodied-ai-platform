@@ -103,7 +103,7 @@ class ResourceProfileTests(unittest.TestCase):
             trainer.parent.mkdir(parents=True)
             trainer.write_text('import os,pathlib\np=pathlib.Path(os.environ["CALLS"]);p.write_text(p.read_text()+"call\\n" if p.exists() else "call\\n")\nraise SystemExit(int(os.environ["TRAINER_EXIT"]))\n')
             python = root / "python.sh"
-            python.write_text('#!/bin/bash\nif [[ "${FAIL_RESULT_WRITE:-0}" == "1" && "$1" == "-" && "$2" == *"/rl-training/results/"* ]]; then exit 71; elif [[ "$1" == "-c" && "$2" == "import ray;"* ]]; then echo 3; else exec ' + sys.executable + ' "$@"; fi\n')
+            python.write_text('#!/bin/bash\nif [[ "${FAIL_RESULT_WRITE:-0}" == "1" && "$1" == "-" && "$2" == *"/rl-training/results/"* && "$3" =~ ^[0-9]+$ ]]; then exit 71; elif [[ "$1" == "-c" && "$2" == "import ray;"* ]]; then echo 3; else exec ' + sys.executable + ' "$@"; fi\n')
             python.chmod(0o755)
             nvidia = root / "nvidia-smi"
             nvidia.write_text('#!/bin/sh\nexec sleep 60\n'); nvidia.chmod(0o755)
@@ -142,3 +142,63 @@ class ResourceProfileTests(unittest.TestCase):
                         os.killpg(proc.pid, signal.SIGTERM)
                     proc.wait(timeout=5)
                 shutil.rmtree(root / 'config-copy')
+                if not failed_write:
+                    previous_result = result.read_bytes()
+                    restart_log = root / f'restart-{exit_code}.log'
+                    with restart_log.open('w') as log:
+                        proc = subprocess.Popen(['bash', str(script)], env=env, stdout=log,
+                                                stderr=subprocess.STDOUT, start_new_session=True)
+                    try:
+                        marker = "TRAINING_PROCESS_EXIT 0" if exit_code == 0 else "TRAINING_RECOVERY_REQUIRED"
+                        deadline = time.monotonic() + 10
+                        while marker not in restart_log.read_text() and proc.poll() is None and time.monotonic() < deadline:
+                            time.sleep(.05)
+                        self.assertIn(marker, restart_log.read_text())
+                        self.assertIsNone(proc.poll())
+                        self.assertEqual(calls.read_text(), 'call\n', "Node/pod relaunch must not train from zero")
+                        self.assertEqual(result.read_bytes(), previous_result, "Relaunch must preserve the previous result")
+                    finally:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=5)
+
+    def test_named_launch_claim_is_exclusive_and_explicit_resume_is_allowed(self):
+        source = (ROOT / "docker/entrypoint-eks.sh").read_text().split("<<'PYTRAINSTATE'\n", 1)[1].split("\nPYTRAINSTATE", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def invoke(resume="", model="model"):
+                return subprocess.run([sys.executable, "-", directory, "run", resume, model, "config", "sync", "eks"],
+                                      input=source, text=True, capture_output=True)
+            self.assertEqual(invoke().stdout.strip(), "start")
+            self.assertEqual(invoke().stdout.strip(), "recover")
+            self.assertEqual(invoke("checkpoint").stdout.strip(), "start")
+            self.assertNotEqual(invoke("checkpoint", model="different").returncode, 0)
+            claim = root / "training-launch.json"
+            first = json.loads(claim.read_text())
+            self.assertEqual(first["resume_dir"], "")
+            terminal = root / "training-result.json"
+            terminal.write_text(json.dumps({"run_id": "run", "log_dir": directory, "exit_code": 0}))
+            before = terminal.read_bytes()
+            self.assertEqual(invoke().stdout.strip(), "completed")
+            self.assertEqual(terminal.read_bytes(), before)
+            self.assertEqual(invoke("checkpoint").stdout.strip(), "start")
+            terminal.write_text(json.dumps({"run_id": "foreign", "log_dir": directory, "exit_code": 0}))
+            before = terminal.read_bytes()
+            self.assertNotEqual(invoke().returncode, 0)
+            self.assertEqual(terminal.read_bytes(), before)
+
+    def test_launch_claim_is_complete_before_publication_and_exclusive_under_race(self):
+        from concurrent.futures import ThreadPoolExecutor
+        source = (ROOT / "docker/entrypoint-eks.sh").read_text().split("<<'PYTRAINSTATE'\n", 1)[1].split("\nPYTRAINSTATE", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, "-", directory, "run", "", "model", "config", "sync", "eks"]
+            interrupted = subprocess.run(command, input="import os\nos.link = lambda *args: os._exit(137)\n" + source,
+                                         capture_output=True, text=True)
+            self.assertEqual(interrupted.returncode, 137)
+            self.assertFalse((Path(directory) / "training-launch.json").exists())
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(lambda _: subprocess.run(command, input=source, capture_output=True, text=True), range(6)))
+            self.assertTrue(all(p.returncode == 0 for p in results), [p.stderr for p in results])
+            self.assertEqual([p.stdout.strip() for p in results].count("start"), 1)
+            self.assertEqual([p.stdout.strip() for p in results].count("recover"), 5)
+            self.assertEqual(json.loads((Path(directory) / "training-launch.json").read_text())["run_id"], "run")

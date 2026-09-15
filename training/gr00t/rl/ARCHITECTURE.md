@@ -451,6 +451,10 @@ independently of the optional reference comparison.
   runs on the operator host, selects a checkpoint after a trainer failure, and
   recreates the Ray pods with the resume settings. It stops monitoring after
   successful completion; capacity management and teardown remain separate.
+- A named run's launch record survives head replacement on FSx. A later launch
+  waits for explicit checkpoint resume; a recorded successful run stays stopped.
+  The monitor binds the run and training configuration across pod generations
+  and verifies that a replacement head received its requested resume settings.
 - S3 durability depends on completed DRA export. Verify exported checkpoints
   before destroying FSx.
 - Staging applies the included `_broadcast` exception patch to pinned RLinf.
