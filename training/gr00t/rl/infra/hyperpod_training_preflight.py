@@ -4,8 +4,17 @@ import math
 import re
 
 import boto3
+from botocore.config import Config
 from eks_preflight import training_shape
 import resource_profiles
+
+
+def quota_client(session):
+    # SageMaker has many quota entries. Pace these read-only calls and bound
+    # throttling retries independently of deployment/mutation retry settings.
+    return session.client("service-quotas", config=Config(
+        connect_timeout=5, read_timeout=15,
+        retries={"mode": "adaptive", "total_max_attempts": 8}))
 
 
 def check(args, ec2, quotas):
@@ -38,7 +47,7 @@ def check(args, ec2, quotas):
             or rollout["MemoryInfo"]["SizeInMiB"] < 200 * 1024):
         raise RuntimeError("Rollout instance cannot fit the GPU/CPU/memory requests")
     available = {q["QuotaName"]: q for page in quotas.get_paginator("list_service_quotas").paginate(
-        ServiceCode="sagemaker") for q in page["Quotas"]}
+        ServiceCode="sagemaker", PaginationConfig={"PageSize": 100}) for q in page["Quotas"]}
     for instance_type, count in required.items():
         name = instance_type + " for cluster usage"
         if name not in available:
@@ -64,7 +73,7 @@ def main():
     parser.add_argument("--max-epochs", type=int)
     args = parser.parse_args()
     session = boto3.Session(region_name=args.region)
-    check(args, session.client("ec2"), session.client("service-quotas"))
+    check(args, session.client("ec2"), quota_client(session))
     print("Hardware fit and applicable quotas verified; capacity is not established.")
 
 
