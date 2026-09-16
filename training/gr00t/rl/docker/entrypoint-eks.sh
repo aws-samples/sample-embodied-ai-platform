@@ -262,12 +262,20 @@ PYTRAINSTATE
         if [ "${TRAIN_HOLD_AFTER_EXIT:-false}" = "true" ]; then
             # A RayCluster is long-lived: exiting normally would restart the head
             # and repeat this bounded training run. Publish once, then await teardown.
+            TRAINING_COMMAND_COMPLETED=false
             train_exit() {
                 local rc=$?
                 trap - EXIT
+                # Bash can expose status zero to an EXIT trap during SIGTERM,
+                # even while its foreground training command is still running.
+                # Success requires that command to have returned successfully.
+                if [ "$rc" -eq 0 ] && [ "${TRAINING_COMMAND_COMPLETED:-false}" != "true" ]; then
+                    rc=1
+                    echo "Training was interrupted before successful completion."
+                fi
                 if [ -n "${DMON_PID:-}" ]; then kill "$DMON_PID" 2>/dev/null || true; fi
                 # Report completion before FSx I/O, which can fail or block.
-                echo "TRAINING_PROCESS_EXIT ${rc}"
+                printf '\nTRAINING_PROCESS_EXIT %s\n' "$rc"
                 if /isaac-sim/python.sh - "$LOG_DIR" "$rc" "${TRAIN_RUN_ID:-}" <<'PYRESULT'
 import json, os, pathlib, sys
 log, code, run_id = sys.argv[1:]
@@ -369,7 +377,7 @@ PYCONFIG
             VAL_CHECK_ARGS+=("runner.val_check_interval=${VAL_CHECK_INTERVAL}")
         fi
 
-        /isaac-sim/python.sh "${TRAIN_SCRIPT}" \
+        if /isaac-sim/python.sh "${TRAIN_SCRIPT}" \
             --config-path "${EXT_CONFIG_PATH}" \
             --config-name "${CONFIG_NAME}" \
             "actor.model.model_path=${MODEL_PATH}" \
@@ -382,7 +390,11 @@ PYCONFIG
             "actor.micro_batch_size=${MICRO_BATCH_SIZE}" \
             "actor.fsdp_config.gradient_checkpointing=${GRADIENT_CHECKPOINTING}" \
             "${RESUME_ARGS[@]}" \
-            "${VAL_CHECK_ARGS[@]}"
+            "${VAL_CHECK_ARGS[@]}"; then
+            TRAINING_COMMAND_COMPLETED=true
+        else
+            exit "$?"
+        fi
 
         # Cleanup GPU monitoring
         kill $DMON_PID 2>/dev/null || true
