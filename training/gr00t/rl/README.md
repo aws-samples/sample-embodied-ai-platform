@@ -239,8 +239,9 @@ Preflight checks the actual selected hardware and HyperPod quotas. A quota
 grant does not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate
 deadline for releasing compute.
 
-The HyperPod four-L4 training and node-recovery path is implemented and locally
-tested; its live qualification remains pending learner capacity.
+Live checks of this profile completed one PPO update, checkpoint export, and
+managed node replacement. Automatic training resume after replacement still
+requires live qualification.
 
 ### Classic SageMaker Training
 
@@ -514,8 +515,8 @@ release AWS capacity.
 A controlled trainer failure on EKS 1.35, using four L4 learner GPUs and two
 L40S rollout nodes, verified automatic resume from a previously exported S3
 checkpoint on a fresh filesystem and one PPO update after resume. The trainer
-then stayed stopped after success. HyperPod node replacement and other failure
-paths remain separate qualifications.
+then stayed stopped after success. HyperPod training resume after node replacement
+and other failure paths remain separate qualifications.
 
 ## Teardown
 

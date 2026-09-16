@@ -453,6 +453,7 @@ independently of the optional reference comparison.
   successful completion; capacity management and teardown remain separate.
 - A named run's launch record survives head replacement on FSx. A later launch
   waits for explicit checkpoint resume; a recorded successful run stays stopped.
+  Success requires an explicit successful return from the training command.
   The monitor binds the run and training configuration across pod generations
   and verifies that a replacement head received its requested resume settings.
 - S3 durability depends on completed DRA export. Verify exported checkpoints
@@ -466,6 +467,9 @@ independently of the optional reference comparison.
 - Capacity Block rotation requires updating the reservation configuration.
   HyperPod node recovery restores capacity, while application-state recovery
   remains a checkpoint concern.
+
+HyperPod checks verified a four-L4 PPO update, S3 checkpoint export, and managed
+node replacement. Automatic training resume after replacement remains unqualified.
 
 The HyperPod stack orders managed-resource deletion ahead of the network and IAM
 permissions needed for cleanup. Preserve those dependencies when editing
