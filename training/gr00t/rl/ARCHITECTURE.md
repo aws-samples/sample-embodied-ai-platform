@@ -468,8 +468,10 @@ independently of the optional reference comparison.
   HyperPod node recovery restores capacity, while application-state recovery
   remains a checkpoint concern.
 
-HyperPod checks verified a four-L4 PPO update, S3 checkpoint export, and managed
-node replacement. Automatic training resume after replacement remains unqualified.
+A run on HyperPod with EKS 1.35, four L4 learner GPUs and two L40S rollout nodes
+verified one managed learner replacement and automatic checkpoint resume. It
+completed the next PPO update and checkpoint export, then stayed stopped for
+120 seconds.
 
 The HyperPod stack orders managed-resource deletion ahead of the network and IAM
 permissions needed for cleanup. Preserve those dependencies when editing
