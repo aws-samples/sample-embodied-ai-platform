@@ -1,0 +1,2 @@
+.monitoring/
+.cloudwatch-monitor-state.json*

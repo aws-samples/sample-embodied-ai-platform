@@ -401,6 +401,11 @@ it does not imply reuse of a held p5 allocation.
 
 ## Monitoring and recovery
 
+The optional [CloudWatch operator dashboard](MONITORING.md) combines these
+application signals with learner/rollout GPU telemetry, network traffic, FSx
+export health and checkpoint verification. Its operator-host collector follows
+the named run across head replacement and does not control training or capacity.
+
 | Signal | Use |
 |---|---|
 | Training `env/success_once` and `env/return` | Follow task performance during stochastic rollout |

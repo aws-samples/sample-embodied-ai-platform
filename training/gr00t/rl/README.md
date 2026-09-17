@@ -123,6 +123,27 @@ source asset captured at synthesis time.
 For a local image build, run `scripts/build_unified_and_push.sh --region <region>`
 from `training/gr00t/rl`, then use its image digest with the staging workflow.
 
+### RLinf and workflow revisions
+
+The default staging workflow uses fixed Git commits for reproducibility:
+
+| Component | Commit | Usage |
+|---|---|---|
+| RLinf, synchronous PPO | `649e7579775997ade74efff33a7c23e90c61e60a` | Default checkout at `third_party/RLinf/` |
+| i4h-workflows, `v0.5.0` | `fb7727ef12e980022997fccb6cbca5621e4616e4` | Workflow source, with this repository's RL configuration overlay |
+| RLinf, asynchronous PPO | `fbc72dd6eef6c6ecf69b26a67d13325fcf4de74c` | Optional, separately staged checkout at `third_party/RLinf-async/` |
+
+The [staging script](infra/stage-s3-eks.sh) defines the default revisions and
+applies the [broadcast error-propagation patch](patches/RLinf-649e7579-broadcast-raise.patch)
+to synchronous RLinf. The i4h-workflows commit is fixed; the version tag is
+informational.
+
+Async RLinf and its matching task configuration are not staged by the default
+preparation workflow. The [entrypoint](docker/entrypoint-eks.sh) selects that
+separate checkout when `PPO_MODE=async` reaches the container environment;
+exporting it in the operator shell alone does not configure the pods.
+The deployment and evaluation commands in this guide use synchronous PPO.
+
 ## Deploy
 
 Use the matching backend workflow. All three consume the shared image and staged data.
@@ -496,6 +517,12 @@ CloudWatch pod logging is enabled by default with 30-day retention. Its log grou
 outlive the compute stack. Set `enable_cloudwatch_logs=false` to disable it.
 See [Monitoring and recovery](ARCHITECTURE.md#monitoring-and-recovery) for metric
 interpretation and checkpoint recovery.
+
+For a combined CloudWatch view of rollout supply, learner activity, weight
+synchronization, policy outcomes and checkpoint protection, use the optional
+[operator dashboard](MONITORING.md). Its bounded operator-host collector reads
+the named training head, publishes RLinf measurements and follows node
+replacement. It reuses Container Insights and FSx telemetry for both EKS backends.
 
 For a named training run, `../scripts/auto-recover.sh` runs on the operator host
 and resumes from a checkpoint after a trainer failure or repeated collective errors.
