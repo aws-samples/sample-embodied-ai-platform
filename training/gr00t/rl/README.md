@@ -116,6 +116,10 @@ It stages the RL model `GR00T-N1.5-RL-Rheo-AssembleTrocar` by default. For an
 SFT-to-RL experiment, stage the SFT model separately and select its FSx directory
 with `model_path` (or `MODEL_PATH` in the HyperPod deploy wrapper).
 
+See [starting checkpoint files](CHECKPOINTS.md#starting-checkpoint-files) for the
+task export's directory layout, a staging example, and the distinction between
+SFT inputs and training checkpoints used for recovery.
+
 To refresh data, rerun the wrapper with `--mode data`. After editing local pins,
 patches, or workflows, redeploy `GR00TRLArtifactsStack` first: CodeBuild uses the
 source asset captured at synthesis time.
@@ -243,7 +247,10 @@ Groups created without an explicit `ImageId` need a separate migration plan.
 `prepare-artifacts.sh` prepares HyperPod artifacts and hands off to this runbook.
 Its automatic `--deploy` and trailing CDK arguments are EKS-only.
 
-For a smaller training check, the same wrapper supports the four-GPU profile:
+#### Minimal HyperPod example
+
+With the prerequisites, artifacts and placement pins above prepared, configure
+the four-GPU example and preview it:
 
 ```bash
 export MODE=train RESOURCE_PROFILE=small-node LEARNER_INSTANCE_TYPE=ml.g6.24xlarge
@@ -251,10 +258,13 @@ export NUM_ROLLOUT_WORKERS=2 ENVS_PER_WORKER=2 MAX_EPOCHS=2
 export MODEL_PATH='/mnt/fsx/models/<matching-SFT-model-directory>'
 export TRAIN_RUN_ID="training-small-$(date -u +%Y%m%d-%H%M%S)"
 unset TRAINING_PLAN_ARN
-./deploy-hyperpod-eks.sh --execute
+./deploy-hyperpod-eks.sh
 ```
 
 This selects four L4 learner ranks, micro-batch size 4 and save interval 1.
+After reviewing the preview, add `--execute` for initial creation. Do not rerun
+the creation wrapper against an existing HyperPod cluster; use the update
+procedure above.
 Omitting the learner override selects four L40S GPUs on `ml.g6e.12xlarge`.
 Preflight checks the actual selected hardware and HyperPod quotas. A quota
 grant does not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate
@@ -410,6 +420,10 @@ Both EKS backends support stages 1–4 in one invocation:
   --ckpt "s3://${S3_DATA_BUCKET}/<checkpoint-key>/full_weights.pt" --n 64
 ```
 
+Read the [evaluation metric definitions](CHECKPOINTS.md#evaluation-metric-definitions)
+before comparing results. They explain stage thresholds, separate episode
+denominators and the known `success_at_end` limitation in the pinned adapter.
+
 Use `--backend eks` for managed node groups, `--model-path` for a base/SFT model,
 or `--stages "3 4"` for a subset. The command previews the run; add `--execute`
 after reviewing the deployment inputs. Install `infra/requirements.txt` in the
@@ -523,6 +537,16 @@ synchronization, policy outcomes and checkpoint protection, use the optional
 [operator dashboard](MONITORING.md). Its bounded operator-host collector reads
 the named training head, publishes RLinf measurements and follows node
 replacement. It reuses Container Insights and FSx telemetry for both EKS backends.
+
+### Application checkpoint recovery
+
+Start the recovery monitor separately from the CloudWatch collector, using the
+same Python environment and Kubernetes context:
+
+```bash
+MAX_RECOVERIES=1 MAX_MONITOR_SECONDS=21600 \
+  ../scripts/auto-recover.sh
+```
 
 For a named training run, `../scripts/auto-recover.sh` runs on the operator host
 and resumes from a checkpoint after a trainer failure or repeated collective errors.
