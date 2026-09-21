@@ -97,6 +97,25 @@ flowchart TB
     class ECR,S3,FSx storage
 ```
 
+### Backend architecture views
+
+These AWS-icon views complement the workflow diagrams and show the two EKS
+deployment paths separately. Editable sources, vector exports and rendering
+instructions are in [diagrams/](diagrams/).
+
+#### Standard EKS
+
+![Standard EKS architecture with CodeBuild, ECR, managed GPU node groups, S3, FSx, CloudWatch and the customer VPC subnet and NAT layout.](diagrams/part2-03-architecture.png)
+
+#### HyperPod with EKS orchestration
+
+![HyperPod architecture from CodeBuild and ECR preparation through learner and rollout instance groups, FSx/S3 DRA storage and CloudWatch monitoring.](diagrams/part2-03b-hyperpod.png)
+
+CodeBuild builds the shared image and stages inputs. Both HyperPod instance
+groups consume the ECR image and use FSx for shared files. The DRA imports from
+and exports to S3. Node/pod telemetry and filesystem metrics reach CloudWatch;
+the optional operator-host collector publishes the RL application measurements.
+
 ### Resource ownership
 
 | Resource | Owner | Lifecycle |

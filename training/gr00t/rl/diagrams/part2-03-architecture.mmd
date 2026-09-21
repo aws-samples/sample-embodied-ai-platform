@@ -1,0 +1,70 @@
+---
+config:
+  layout: elk
+---
+flowchart LR
+    Operator["Operator host"]
+    External["Internet<br/>Simulation assets"]
+
+    subgraph Cloud["AWS Cloud"]
+        subgraph Region["AWS Region"]
+            subgraph Services["Regional managed services"]
+                direction LR
+                Build@{ icon: "aws:arch-aws-codebuild", label: "AWS CodeBuild<br/>Build and stage", pos: "b", h: 64 }
+                ECR@{ icon: "aws:arch-amazon-elastic-container-registry", label: "Amazon ECR<br/>Container image", pos: "b", h: 64 }
+                S3@{ icon: "aws:arch-amazon-simple-storage-service", label: "Amazon S3<br/>Artifacts and results", pos: "b", h: 64 }
+                EKS@{ icon: "aws:arch-amazon-elastic-kubernetes-service", label: "Amazon EKS 1.35<br/>Control plane", pos: "b", h: 64 }
+                Logs@{ icon: "aws:arch-amazon-cloudwatch", label: "Amazon CloudWatch<br/>Logs", pos: "b", h: 64 }
+            end
+
+            subgraph VPC["Amazon VPC"]
+                Gateway@{ icon: "aws:res-amazon-vpc-internet-gateway", label: "Internet gateway", pos: "b", h: 48 }
+                subgraph AZA["Availability Zone A"]
+                    subgraph PublicA["Public subnet A"]
+                        NAT@{ icon: "aws:res-amazon-vpc-nat-gateway", label: "NAT gateway", pos: "b", h: 48 }
+                    end
+                    subgraph PrivateA["Private subnet A"]
+                        Fleet@{ icon: "aws:arch-amazon-ec2", label: "EKS managed GPU node groups<br/>Learner and rollouts<br/>KubeRay / Ray / RLinf / Isaac Sim", pos: "b", h: 64 }
+                        FSx@{ icon: "aws:arch-amazon-fsx-for-lustre", label: "Amazon FSx for Lustre<br/>Shared filesystem", pos: "b", h: 64 }
+                    end
+                end
+                subgraph AZB["Availability Zone B"]
+                    subgraph PublicB["Public subnet B"]
+                        PublicBEmpty[" "]
+                    end
+                    subgraph PrivateB["Private subnet B"]
+                        ClusterSubnet["EKS cluster<br/>networking"]
+                    end
+                end
+            end
+        end
+    end
+
+    Operator -->|"deploy"| Build
+    Operator -. "API / recovery" .-> EKS
+    Build --> ECR
+    Build --> S3
+    ECR -->|"image"| Fleet
+    S3 <-->|"import / export"| FSx
+    EKS -. "orchestrate" .-> Fleet
+    EKS -. "cluster subnet" .-> ClusterSubnet
+    FSx <-->|"file I/O"| Fleet
+    Fleet -->|"logs"| Logs
+    Fleet -. "HTTPS" .-> NAT
+    NAT -.-> Gateway
+    Gateway -.-> External
+
+    classDef neutral fill:#ffffff,stroke:#64748b,color:#172b4d
+    classDef invisible fill:transparent,stroke:transparent,color:transparent
+    class Operator,External,ClusterSubnet neutral
+    class PublicBEmpty invisible
+    style Cloud fill:#ffffff,stroke:#232f3e,stroke-width:1px
+    style Region fill:#ffffff,stroke:#00a4a6,stroke-width:1px,stroke-dasharray:5 4
+    style Services fill:#ffffff,stroke:#c9d3df,stroke-width:1px
+    style VPC fill:#ffffff,stroke:#8c4fff,stroke-width:2px
+    style AZA fill:#ffffff,stroke:#64748b,stroke-width:1px,stroke-dasharray:5 4
+    style AZB fill:#ffffff,stroke:#64748b,stroke-width:1px,stroke-dasharray:5 4
+    style PublicA fill:#edf6ff,stroke:#2484b4,stroke-width:1px
+    style PublicB fill:#edf6ff,stroke:#2484b4,stroke-width:1px
+    style PrivateA fill:#f0f7e8,stroke:#7aa116,stroke-width:1px
+    style PrivateB fill:#f0f7e8,stroke:#7aa116,stroke-width:1px

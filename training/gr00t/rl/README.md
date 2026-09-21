@@ -15,6 +15,9 @@ the system design, training flow, and trade-offs.
 | SageMaker HyperPod on EKS | `hyperpod-eks` | HyperPod instance groups joined to EKS | Managed node recovery and reserved learner capacity |
 | SageMaker Training | `sagemaker` | Direct `CreateTrainingJob` with heterogeneous instance groups | Shared image and FSx inputs; separate job lifecycle |
 
+See the [standard-EKS and HyperPod architecture views](ARCHITECTURE.md#backend-architecture-views)
+for preparation, compute, storage and monitoring connections.
+
 The EKS training defaults are one `g6e.48xlarge` learner and four `g6e.8xlarge`
 rollout nodes. HyperPod defaults to one `ml.p5.48xlarge` learner and eight
 `ml.g6e.8xlarge` rollout nodes. Worker counts are configurable.
