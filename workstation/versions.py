@@ -1,10 +1,11 @@
-"""Container version selection for the DCV workstation.
+"""Version compatibility matrix and validation for DCV workstation.
 
-This module maps supported IsaacLab versions to container images and pins the
-associated DCV and LeIsaac versions.
+This module provides a single source of truth for supported version combinations
+of IsaacSim and IsaacLab, mapping each to the corresponding NVIDIA container image tag.
 
-The supported image is isaac-lab:2.3.0 (Isaac Sim 5.1). Simulation runs in this
-container; GR00T policy servers run separately and communicate over ZMQ.
+Currently, only isaac-lab:2.3.0 (IsaacSim 5.1) is tested. The eval container only needs
+IsaacSim for simulation — the policy server runs separately via ZMQ — so the sim
+container version is independent of the GR00T training version (N1.5 vs N1.6).
 """
 from typing import Dict, Any
 
@@ -20,10 +21,10 @@ SUPPORTED_CONFIGS: Dict[str, Dict[str, Any]] = {
 
 
 def validate_version_config(isaac_sim_version: str, isaac_lab_version: str) -> Dict[str, Any]:
-    """Validate the IsaacLab version and return the pinned runtime versions.
+    """Validate version combination and return the compatible container image and DCV version.
 
-    The isaac_sim_version parameter is informational and is not validated.
-    The container image is determined solely by isaac_lab_version.
+    The isaac_lab_version parameter is accepted for backwards compatibility but is not
+    validated — the container image is determined solely by isaac_lab_version.
 
     Args:
         isaac_sim_version: IsaacSim version (informational only, depends on IsaacLab version)

@@ -1,5 +1,5 @@
 ---
-name: deploy-gr00t-n17
+name: deploy-stack
 description: >
   Guide for deploying the Embodied AI Platform CDK stacks (IsaacGr00tBatchStack + IsaacLabDcvStack)
   from scratch, including prerequisites, deployment, bootstrap monitoring, SSH setup via SSM,
@@ -10,7 +10,7 @@ description: >
   to AWS", "get DCV running", "view training loss", "run evals", or "clean up AWS resources".
 ---
 
-# Deploy Embodied AI Platform CDK Stacks (N1.7)
+# Deploy Embodied AI Platform CDK Stacks
 
 > **Autonomous execution:** Execute all phases sequentially from Phase 1 through Phase 8c
 > without pausing for user input, **except** where a phase says "Prompt the user" — pause
@@ -75,8 +75,8 @@ pip install -r workstation/requirements.txt
 **HuggingFace token (required for N1.7 training AND evaluation):** The N1.7 model
 loads the gated [nvidia/Cosmos-Reason2-2B](https://huggingface.co/nvidia/Cosmos-Reason2-2B)
 backbone at both training start (Phase 7) and inference (Phase 8). Grant your HF
-account access to the model, then store the token in `.env` at the repo root so
-separate shell sessions can load it consistently:
+account access to the model, then write the token to `.env` at the repo root — subprocess shells don't inherit `export`s, so a file is
+the reliable way to pass it between phases:
 ```bash
 echo "HF_TOKEN=<your-huggingface-token>" >> .env && chmod 600 .env
 ```
@@ -102,7 +102,7 @@ code errors at zero cost (no AWS resources created).
 
 ```bash
 cd training/gr00t/infra
-npx cdk synth --quiet --context build_target=n17
+npx cdk synth --quiet
 ```
 
 **Expected output:** `Successfully synthesized to .../cdk.out` listing both stack names.
@@ -159,8 +159,7 @@ values before running Step 2 below.
 
 ## Phase 3: Deploy Stacks
 
-The stacks auto-create VPC, EFS and ECR. Keep `build_target=n17` on both
-deployments so the Batch dependency retains the selected training version.
+No context parameters needed — the stacks auto-create VPC, EFS, and ECR.
 
 > **N1.7 build target:** The BatchStack deploy automatically triggers a CodeBuild run.
 > Pass `--context build_target=n17` so it builds `N17/Dockerfile` (not the N1.5 default).
@@ -178,7 +177,7 @@ npx cdk deploy IsaacGr00tBatchStack --require-approval=never --context build_tar
 # This blocks until cfn-signal is received from the bootstrap script.
 # By default, ports 8443 (DCV) and 8080 (W&B) are open publicly.
 # For SSM-only access (no public ports), add: --context public_dcv_access=false
-npx cdk deploy IsaacLabDcvStack --require-approval=never --context build_target=n17
+npx cdk deploy IsaacLabDcvStack --require-approval=never
 ```
 
 > **Parallel monitoring during Step 2:** Open a second terminal and poll CloudFormation
@@ -298,13 +297,13 @@ Add or update this entry in `~/.ssh/config`:
 
 ```
 Host dcv-isaac
-  HostName "<instance-id>"
+  HostName <$InstanceId>
   User ubuntu
   IdentityFile ~/.ssh/id_ed25519
-  ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p' --region '<region>'
+  ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p' --region <$AWS_DEFAULT_REGION>
 ```
 
-> Replace `<instance-id>` and `<region>` with the values from Phase 3.
+> Replace `<$InstanceId>` and `<$AWS_DEFAULT_REGION>` with the values from Phase 3.
 
 ### 5d. Test the connection
 
@@ -353,7 +352,7 @@ self-signed certificate warning). DCV is password-protected (credentials in stac
 ssh -f -N -L 8443:localhost:8443 -L 8080:localhost:8080 dcv-isaac
 ```
 Then open `https://localhost:8443` for DCV or `http://localhost:8080` for W&B.
-SSH commands can inspect services directly; browser access requires the port forwards above.
+Claude Code does not need these port forwards — it accesses everything via SSH commands.
 
 ## Phase 6a: Container and LeIsaac Testing
 
@@ -475,7 +474,7 @@ This is entirely local — no external W&B service is contacted.
 # Sync offline runs (replace <your-local-api-key> with the key from the step above)
 ssh dcv-isaac "bash -l -c '
   export WANDB_BASE_URL=http://localhost:8080
-  export WANDB_API_KEY=\"<your-local-api-key>\"
+  export WANDB_API_KEY=<your-local-api-key>
   source /home/ubuntu/.venv/bin/activate
   wandb sync /mnt/efs/gr00t/checkpoints/$JOB_ID/wandb/offline-run-*
 '"
@@ -490,7 +489,7 @@ All evaluation phases (8a, 8b, 8c) require a policy server serving the trained c
 Start it once here; it stays running until cleanup.
 
 Serves the checkpoint as a ZMQ policy server on TCP port 5555. Do **not** use
-`--use-sim-policy-wrapper` — the `Gr00t16ServicePolicyClient` in LeIsaac sends
+`--use-sim-policy-wrapper` — the `Gr00t17ServicePolicyClient` in LeIsaac sends
 observations in the nested format the server expects natively, and the wrapper would
 cause a key mismatch error.
 
@@ -519,7 +518,8 @@ ssh dcv-isaac "docker run --gpus all -d \
     --port 5555'"
 ```
 
-> Use `--entrypoint /bin/sh` for the shell command shown above. The server module is
+> Use `--entrypoint /bin/sh` because the container's default entrypoint invokes a
+> uv-managed Python that can't be exec'd directly. The server module is
 > `gr00t.eval.run_gr00t_server` which wraps `Gr00tPolicy` in a `PolicyServer` (ZMQ).
 > Allow ~60 seconds for model loading before the server begins accepting connections.
 >
@@ -579,11 +579,11 @@ DATASET_PATH=/mnt/efs/gr00t/sample_dataset
 
 ```bash
 # Create EFS target directory
-ssh dcv-isaac "sudo mkdir -p '/mnt/efs/gr00t/<dataset-name>' && sudo chown -R ubuntu:ubuntu /mnt/efs/gr00t"
+ssh dcv-isaac "sudo mkdir -p /mnt/efs/gr00t/<dataset-name> && sudo chown -R ubuntu:ubuntu /mnt/efs/gr00t"
 
-rsync -avz "<local-dataset-path>/" 'dcv-isaac:/mnt/efs/gr00t/<dataset-name>/'
+rsync -avz "<local-dataset-path>/" dcv-isaac:/mnt/efs/gr00t/<dataset-name>/
 
-DATASET_PATH='/mnt/efs/gr00t/<dataset-name>'
+DATASET_PATH=/mnt/efs/gr00t/<dataset-name>
 ```
 
 **If the dataset is already on EFS**, just set `DATASET_PATH` to its path.
@@ -657,9 +657,9 @@ ssh dcv-isaac "docker run --gpus all --rm \
 ```
 
 > **Note:** The module is `gr00t.eval.open_loop_eval` (not `robot_eval`). Use
-> `--entrypoint /bin/sh` for the shell command shown above.
-> Use `--embodiment-tag NEW_EMBODIMENT` for this sample.
-> `--model-path None` tells the eval to use the running
+> `--entrypoint /bin/sh` because the container's default entrypoint invokes a uv-managed
+> Python that can't be exec'd directly. The `--embodiment-tag` is case-sensitive and must
+> be `NEW_EMBODIMENT` (uppercase). `--model-path None` tells the eval to use the running
 > policy server (`--host`/`--port`) instead of loading the model directly.
 
 ## Phase 8b: Closed-Loop Smoke Test (Headless)
@@ -712,9 +712,9 @@ ssh dcv-isaac "docker run --gpus all --rm --network host \
     --enable_cameras 2>&1 | tee /mnt/efs/gr00t/eval-results.log"
 ```
 
-> **policy_type=gr00tn1.6:** The pinned LeIsaac revision has no `gr00tn1.7`
-> selector. Use its `Gr00t16ServicePolicyClient` for this sample's N1.7 SO-101
-> configuration; see the [shared format reference](../references/eval-format.md).
+> **policy_type=gr00tn1.6:** LeIsaac does not yet have a native `gr00tn1.7` policy
+> client. Use `gr00tn1.6` — N1.7 is backward compatible with the N1.6 observation
+> format. Update to `gr00tn1.7` once LeIsaac adds support.
 >
 > `DISPLAY` and the X11 socket mount are required because `--enable_cameras` uses
 > Vulkan rendering for camera frames, which needs an active display. DCV picks
@@ -807,7 +807,7 @@ Three resources have `RemovalPolicy.RETAIN` and survive stack deletion:
 
 ```bash
 # S3 checkpoint bucket
-BUCKET='<bucket-name-from-stack-outputs>'
+BUCKET=<bucket-name-from-stack-outputs>
 aws s3 rb s3://$BUCKET --force
 
 # ECR repository

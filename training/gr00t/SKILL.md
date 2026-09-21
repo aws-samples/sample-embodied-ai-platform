@@ -1,5 +1,5 @@
 ---
-name: deploy-gr00t-n15
+name: deploy-stack
 description: >
   Guide for deploying the Embodied AI Platform CDK stacks (IsaacGr00tBatchStack + IsaacLabDcvStack)
   from scratch, including prerequisites, deployment, bootstrap monitoring, SSH setup via SSM,
@@ -259,13 +259,13 @@ Add or update this entry in `~/.ssh/config`:
 
 ```
 Host dcv-isaac
-  HostName "<instance-id>"
+  HostName <$InstanceId>
   User ubuntu
   IdentityFile ~/.ssh/id_ed25519
-  ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p' --region '<region>'
+  ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p' --region <$AWS_DEFAULT_REGION>
 ```
 
-> Replace `<instance-id>` and `<region>` with the values from Phase 3.
+> Replace `<$InstanceId>` and `<$AWS_DEFAULT_REGION>` with the values from Phase 3.
 
 ### 5d. Test the connection
 
@@ -440,7 +440,7 @@ ssh dcv-isaac "docker run --gpus all -d \
 > Use `--entrypoint python` for the N1.5 container (which has `ENTRYPOINT ["/bin/bash"]`
 > in its Dockerfile). Pass `--host 0.0.0.0` to allow remote clients. The server uses
 > `inference_service.py --server` which starts a ZMQ inference server with msgpack
-> serialization, compatible with the pinned LeIsaac `Gr00tServicePolicyClient`.
+> serialization, compatible with leisaac v0.3.0's `Gr00tServicePolicyClient`.
 
 Verify: `ssh dcv-isaac "docker logs gr00t-policy-server 2>&1 | tail -5"`
 
@@ -505,7 +505,7 @@ Three resources have `RemovalPolicy.RETAIN` and survive stack deletion:
 
 ```bash
 # S3 checkpoint bucket
-BUCKET='<bucket-name-from-stack-outputs>'
+BUCKET=<bucket-name-from-stack-outputs>
 aws s3 rb s3://$BUCKET --force
 
 # ECR repository

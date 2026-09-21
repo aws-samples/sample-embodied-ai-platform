@@ -13,9 +13,7 @@ The infrastructure consists of two CDK stacks:
 
 Both stacks share common resources (VPC, EFS, Security Groups) to enable seamless data flow between training and evaluation workflows.
 
-The shared [`workstation/`](../../../workstation/) module runs IsaacLab in
-`nvcr.io/nvidia/isaac-lab:2.3.0` for all three GR00T training versions. Select the
-training container with `build_target`; no workstation version edit is needed.
+> **Note**: The DCV workstation infrastructure was extracted into a standalone, reusable module at `workstation/` in the repo root. The gr00t `app.py` imports and consumes this module — N1.5 (IsaacSim 4.5.0 / v2.2.0) by default, or N1.6 (5.1.0 / v2.3.0) by editing `app.py`. See [`workstation/README.md`](../../../workstation/README.md) for standalone usage and full documentation.
 
 ## Stack Dependencies
 
@@ -37,22 +35,17 @@ Creates the following resources:
 ### IsaacLabDcvStack (via standalone `workstation/` module)
 Consumes the standalone workstation module at `workstation/` and creates:
 - Amazon EC2 instance (g6.4xlarge with GPU and Amazon DCV) for remote visualization
-- Security group for DCV (8443), TensorBoard (6006) and W&B (8080) access
+- Security group for DCV (port 8443) and TensorBoard (port 6006) access
 - Elastic IP for stable connectivity
 - IAM role for EC2 instance (S3, SSM, ECR)
 - Mounts shared EFS file system from BatchStack
-- IsaacLab 2.3.0 / Isaac Sim 5.1 in a container; `run-isaaclab.sh` initializes
-  the pinned LeIsaac package and scene assets on first launch
+- IsaacSim 4.5.0 / IsaacLab v2.2.0 with leisaac pre-installed (default). For N1.6: 5.1.0 / v2.3.0
 
 **Dependencies**:
 - VPC from BatchStack (shared network)
 - EFS and Security Group from BatchStack (for shared storage with Batch jobs)
 
-**Configuration:** `app.py` selects the shared workstation container. The
-integrated app accepts `--context public_dcv_access=false` for access through
-SSM/SSH port forwarding; the default opens the three service ports publicly.
-See the [workstation guide](../../../workstation/README.md) for the existing
-container, bootstrap and access behavior.
+**Configuration**: Gr00t-specific settings are in `app.py` — N1.5 (IsaacSim 4.5.0 / v2.2.0) by default, leisaac enabled. For N1.6, edit `DcvWorkstationProps` to use `isaac_sim_version="5.1.0"`, `isaac_lab_version="v2.3.0"`. The standalone `workstation/` module supports IsaacSim 5.1.0 and 4.5.0 — see [`workstation/README.md`](../../../workstation/README.md) for the full version compatibility matrix.
 
 ## Deployment Paths
 
@@ -74,18 +67,13 @@ export AWS_REGION=us-west-2  # or your preferred region
 cdk bootstrap
 
 # Deploy Batch and DCV stacks (creates VPC, EFS, and Batch resources)
-cdk deploy IsaacGr00tBatchStack IsaacLabDcvStack --context build_target=n15
+cdk deploy IsaacGr00tBatchStack IsaacLabDcvStack
 ```
-
-Use `build_target=n16` or `n17` for the corresponding training container. Keep
-the same target on later deployments of either stack because DCV depends on
-Batch. N1.7 also requires [model access and an HF_TOKEN](../N17/README.md#prerequisites)
-when submitting training jobs and starting its policy server.
 
 **What happens automatically:**
 - If you don't provide an `ecr_image_uri`, the stack will:
   1. Create a CodeBuild project with x86 compute
-  2. Build the container image in the cloud from the Dockerfile
+  2. Build the container image in the cloud from the Dockerfile 
   3. Push the image to ECR
   4. Use the built image for Batch jobs
 - **Build time**: First deployment takes 10-20 minutes for the container build. No need for local x86 Docker or early DCV deployment
@@ -94,7 +82,7 @@ when submitting training jobs and starting its policy server.
 ```bash
 # Skip automatic build by providing a pre-built image
 cdk deploy IsaacGr00tBatchStack IsaacLabDcvStack \
-  --context 'ecr_image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/gr00t-finetune:latest'
+  --context ecr_image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/gr00t-finetune:latest
 ```
 
 **Using existing AWS resources:**
@@ -126,7 +114,7 @@ export PROJECT_NAME=$(aws cloudformation describe-stacks \
   --stack-name IsaacGr00tBatchStack \
   --query 'Stacks[0].Outputs[?OutputKey==`CodeBuildProjectName`].OutputValue' \
   --output text)
-
+  
 # Use the build command from stack outputs
 aws codebuild start-build --project-name $PROJECT_NAME
 ```
@@ -163,7 +151,7 @@ Deploy just a DCV workstation without the Batch training pipeline, using the sta
 ```bash
 cd workstation
 pip install -r requirements.txt
-AWS_DEFAULT_REGION=us-west-2 cdk deploy --profile '<your-profile>'
+AWS_DEFAULT_REGION=us-west-2 cdk deploy --profile <your-profile>
 ```
 
 See [`workstation/README.md`](../../../workstation/README.md) for full standalone usage, configuration options, and version selection.
@@ -177,7 +165,7 @@ cdk deploy IsaacGr00tBatchStack IsaacLabDcvStack \
   --context vpc_id=vpc-12345 \
   --context efs_id=fs-12345 \
   --context efs_sg_id=sg-12345 \
-  --context 'ecr_image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/gr00t-finetune:latest' \
+  --context ecr_image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/gr00t-finetune:latest \
   --context dataset_bucket=my-dataset-bucket \
   --context s3_upload_uri=s3://my-checkpoint-bucket/gr00t/checkpoints
 ```
@@ -186,8 +174,6 @@ cdk deploy IsaacGr00tBatchStack IsaacLabDcvStack \
 
 | Context Parameter | Env Variable | Description | Default |
 |------------------|--------------|-------------|---------|
-| `build_target` | `BUILD_TARGET` | Training container: `n15`, `n16` or `n17`; retain on each deployment | `n15` |
-| `public_dcv_access` | — | Integrated app only: `false` uses SSM/SSH forwarding instead of public service ports | `true` |
 | `vpc_id` | `VPC_ID` | Existing VPC ID to reuse | Creates new VPC |
 | `efs_id` | `EFS_ID` | Existing EFS file system ID | Creates new EFS |
 | `efs_sg_id` | `EFS_SG_ID` | EFS security group ID (required if `efs_id` is set) | Creates new SG |
@@ -228,10 +214,9 @@ This enables:
 - Direct access to model checkpoints for evaluation
 - Seamless data flow between training and evaluation workflows
 
-The DCV workstation runs IsaacSim/Lab in the shared container via
-`run-isaaclab.sh`. TensorBoard and the W&B CLI are installed in a host venv.
-The GR00T version selects the training/policy-server image, not a different
-simulation image.
+The DCV workstation runs IsaacSim/Lab in containers via the `run-isaaclab.sh` helper.
+TensorBoard (N1.5) runs in a host venv on port 6006. Override the container version
+with `ISAAC_LAB_IMAGE` env var for N1.6 evaluation.
 
 ## Prerequisites
 

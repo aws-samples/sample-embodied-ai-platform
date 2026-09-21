@@ -31,10 +31,11 @@ docker run --rm --gpus all --entrypoint nvidia-smi nvcr.io/nvidia/isaac-lab:2.3.
 **`--shm-size=8g` required:** Both open-loop eval and policy server need this flag or
 DataLoader workers crash with a bus error.
 
-**Container command fails to start:** Use the entrypoint from the matching
-version's guide: `/bin/sh` for the N1.6/N1.7 shell commands, and `python` for the
-N1.5 inference command. Select the image from that version's deployment outputs;
-a mutable `latest` tag alone does not identify the GR00T version.
+**NGC base image bash broken (N1.6 only):** The `nvcr.io/nvidia/pytorch:25.04-py3` base
+image ships a `/usr/bin/bash` that fails with "cannot execute binary file". Use
+`--entrypoint /bin/sh` when running `docker run` commands against the N1.6 training
+container (`gr00t-finetune:6`). The N1.5 container (`gr00t-finetune:latest`) uses
+`nvidia/cuda` base and works fine with `--entrypoint python`.
 
 **Helper script not found:** If `run-isaaclab.sh` doesn't exist, check the bootstrap
 summary for `create-helper-script` status. If missing, the container setup step failed —
@@ -49,24 +50,23 @@ sudo chown -R ubuntu:ubuntu ~/docker/ ~/isaaclab-pkgs/
 
 ## Policy Server Issues
 
-**Select the server for the training version:**
+**N1.5 vs N1.6 server scripts differ:**
 - **N1.5:** `inference_service.py --server` with lowercase `--embodiment_tag new_embodiment`
-  and `--data_config so100_dualcam`. Uses the pinned LeIsaac N1.5 client and flat observations.
+  and `--data_config so100_dualcam`. Uses msgpack serialization (compatible with leisaac v0.3.0).
 - **N1.6:** `run_gr00t_server.py` with uppercase `--embodiment_tag NEW_EMBODIMENT` (tyro
-  parses enum names). Uses `--entrypoint /bin/sh`.
-- **N1.7:** Uses the same server module and nested format as N1.6, with
-  `HF_TOKEN` and access to the gated backbone required at server startup.
+  parses enum names). Uses `--entrypoint /bin/sh` (NGC `/usr/bin/bash` is broken).
 
 ## LeIsaac / Eval Issues
 
-**Policy request rejected or `KeyError: 0` during eval:** Inspect the server's
-original error and compare the request with the checkpoint's modality config.
-The pinned LeIsaac clients and this sample's N16/N17 SO-101 configs use
-`annotation.human.task_description`. Do not add an `.action.` segment without
-evidence that the checkpoint expects it. N1.5 uses flat observations; N1.6/N1.7
-use nested observations. See [the format reference](eval-format.md) and run the
-[direct policy-server test](policy-server-test.md) with the matching image.
-The workstation helper patches headless keyboard handling, not language keys.
+**LeIsaac `KeyError: 0` during eval:** If using leisaac at commit `d2cbfd2` (pre-v0.3.0),
+the `Gr00t16ServicePolicyClient` sends `annotation.human.task_description` but N1.6 expects
+`annotation.human.action.task_description`. This is fixed in leisaac v0.3.0 (the current
+default). If you're on an older commit, apply manually:
+```bash
+sed -i 's/"annotation.human.task_description"/"annotation.human.action.task_description"/' \
+  ~/isaaclab-pkgs/leisaac/policy/service_policy_clients.py
+```
+Upstream issue: https://github.com/LightwheelAI/leisaac/issues/145
 
 **LeIsaac import fails inside container:** Verify the persistent package dir is mounted:
 `ls /workspace/isaaclab-pkgs/.leisaac-installed`. If missing, the auto-install didn't run —
@@ -78,7 +78,7 @@ exit the container and run `run-isaaclab.sh` again (it retries on each launch).
 (installed by the bootstrap) retries the mount after `network-online.target`. If you deployed
 before this fix was added, mount manually:
 ```bash
-sudo mount -t nfs4 -o nfsvers=4.1 'fs-<ID>.efs.us-west-2.amazonaws.com:/' /mnt/efs
+sudo mount -t nfs4 -o nfsvers=4.1 fs-<ID>.efs.us-west-2.amazonaws.com:/ /mnt/efs
 ```
 New deployments use `nofail` in fstab (boot doesn't hang) plus `efs-ensure-mount.service`
 (retries up to 10 x 10s after the network is ready).
@@ -98,6 +98,5 @@ sudo systemctl restart dcvserver
 
 **N1.6 CodeBuild fails: `cc1plus` killed (OOM):** PyTorch3D's C++ compilation exhausts
 CodeBuild LARGE's 15 GB RAM when all 8 ninja workers run in parallel. The fix
-(`MAX_JOBS=2` in `N16/Dockerfile`) limits concurrent compilation. If you see
-`fatal error: Killed signal terminated program cc1plus`, confirm the build uses
-that Dockerfile and rebuild with the configured limit.
+(`MAX_JOBS=2` in `N16/Dockerfile`) was applied in commit `41277b3`. If you see
+`fatal error: Killed signal terminated program cc1plus`, rebuild — the fix is already in.
