@@ -36,7 +36,7 @@ An Amazon Virtual Private Cloud (VPC) is a virtual network that is used to isola
 1. Open the [VPC console](https://us-west-2.console.aws.amazon.com/vpc/home?region=us-west-2) and choose **Create VPC**.
     1. Select the **VPC and more** option.
     2. For *Name tag auto-generation*, enter `BatchVPC` (the prefix for VPC resources), for **NAT gateways**, select **In 1 AZ** (to reduce cost)
-    3. Leave the rest as default and click **Create VPC**. 
+    3. Leave the rest as default and click **Create VPC**.
     4. Make a note of the *VPC ID* (e.g. `vpc-xxxxxxxx`).
 
 2. On the left navigation pane of the VPC console, select **Security groups** and choose **Create security group**.
@@ -56,13 +56,15 @@ An Amazon Virtual Private Cloud (VPC) is a virtual network that is used to isola
 #### 2. Build the fine-tuning container and push to ECR
 
 The fine-tuning container is a Docker image that contains the GR00T dependencies and the fine-tuning workflow script. We will build the container and push it to Amazon Elastic Container Registry (ECR) so it can be used by AWS Batch. You can also customize the Dockerfile and scripts to fine-tune different models or datasets.
-> NOTE: As all G6e instance family are based on x86 as of 2025, you may need a x86 machine to build the fine-tuning container. If you encounter challenges building the container in your local machine, try cleaning up the docker cache and re-run the script, use AWS CodeBuild, or build the container on the DCV instance deployed in section 4.1 to build the container (run section 4.1 to deploy the DCV instance then come back here).
+> Building this container requires an x86 build environment. Use AWS CodeBuild,
+> a local x86 host, or deploy the [DCV workstation](#deploy-dcv-stack) before
+> returning to this build step.
 
-1. Go to [Amazon Elastic Container Registry console](https://us-west-2.console.aws.amazon.com/ecr/private-registry/repositories?region=us-west-2) and **Create repository**. Use `gr00t-finetune` as the repository name, leave the rest as default and click on **Create**. 
+1. Go to [Amazon Elastic Container Registry console](https://us-west-2.console.aws.amazon.com/ecr/private-registry/repositories?region=us-west-2) and **Create repository**. Use `gr00t-finetune` as the repository name, leave the rest as default and click on **Create**.
 
 2. Click into the newly created repository and click on **View push commands** on the top right to view the command to authenticate to ECR. The command should look like:
     ```bash
-    aws ecr get-login-password --region <REGION> | docker login --username AWS --password-stdin <YOUR_CONTAINER_REGISTRY_PREFIX>
+    aws ecr get-login-password --region '<REGION>' | docker login --username AWS --password-stdin '<YOUR_CONTAINER_REGISTRY_PREFIX>'
     ```
     Run the command to authenticate to ECR and take a note of your container registry prefix, e.g. `<YOUR_CONTAINER_REGISTRY_PREFIX>`.
 
@@ -70,9 +72,13 @@ The fine-tuning container is a Docker image that contains the GR00T dependencies
     ```bash
     cd training/gr00t
     chmod +x build_container.sh
-    export DOCKER_REGISTRY=<YOUR_CONTAINER_REGISTRY_PREFIX>
+    export DOCKER_REGISTRY='<YOUR_CONTAINER_REGISTRY_PREFIX>'
     ./build_container.sh --test --push
     ```
+
+    This builds N1.5. For N1.6 or N1.7, run the corresponding `N16/build_container.sh`
+    or `N17/build_container.sh` from that version directory and use its image in
+    the job definition. Preserve the [N1.7 model-access requirements](../N17/README.md#prerequisites).
 
     Examine the output of the script to see if the tests pass. If not, resolve the issues and run the script again.
 
@@ -94,9 +100,9 @@ An AWS Batch Compute Environment is a collection of compute resources on which j
 
 1. Open the [AWS Batch console](https://us-west-2.console.aws.amazon.com/batch/home?region=us-west-2)
 2. In the navigation pane at the left, select **Environments** and expand **Create environment** in the upper right and choose **Compute environment**.
-3. Under *Compute environment configuration*, choose **Amazon Elastic Compute Cloud (EC2)** and **Confirm** your selection. 
+3. Under *Compute environment configuration*, choose **Amazon Elastic Compute Cloud (EC2)** and **Confirm** your selection.
 4. For *Name* enter `IsaacGr00tComputeEnvironment`, select an existing *Instance role* or **Create IAM role** following the [user guide](https://docs.aws.amazon.com/batch/latest/userguide/batch-check-ecsinstancerole.html), then choose **Next**.
-5. Under *Instance configuration*, for *Allowed instance types*, select **g6e family** and uncheck **optimal**. 
+5. Under *Instance configuration*, for *Allowed instance types*, select **g6e family** and uncheck **optimal**.
 6. Under *Launch templates*, for *Default launch template*, select **BatchLaunchTemplate**, and choose **Next** at the bottom.
 > NOTE: When a compute environment is created, AWS Batch will automatically create a snapshot of the selected launch template for infrastructure stability. If you update the original launch template directly, you will need to explicitly update the compute environment too to generate a new snapshot. See [Use Amazon EC2 launch templates with AWS Batch](https://docs.aws.amazon.com/batch/latest/userguide/launch-templates.html) for more details.
 7. Under *Network configuration*, choose `BatchVPC-vpc` for *VPC*, select the private subnets for *Subnets* and the `BatchEFSSecurityGroup` for *Security groups*.

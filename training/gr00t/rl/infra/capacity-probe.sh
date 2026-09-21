@@ -10,19 +10,17 @@
 #   - RunInstances / CreateFleet DryRun report *permissions* only.
 # create-fleet --type instant actually attempts the launch and returns
 # Errors[].ErrorCode (incl. InsufficientInstanceCapacity) plus Instances[] for
-# what launched. See RESEARCH Q4.
+# what launched. Capacity is observed only at the time of this allocation.
 #
 #   SAFETY: this script LAUNCHES REAL INSTANCES for a few seconds and then
 #   SELF-TERMINATES them. A `trap ... EXIT` is armed BEFORE the launch, so an
 #   interrupt (Ctrl-C / kill) still terminates any launched instances and
 #   deletes the temporary launch template. Instances are also tagged so the
 #   cleanup can reap them by tag even if the launch response was never captured.
-#   Keep CAPACITY small (default 2) — it reliably detects a hard-zero, which is
-#   the known incident, without launching a large fleet.
+#   Keep CAPACITY small (default 2) to limit the size of the temporary fleet.
 #
-# Public-mirror-safe: NO internal subnet/AMI/VPC/CR IDs are baked in. The subnet
-# is a required argument; the AMI is either passed or resolved from a PUBLIC SSM
-# parameter. The verdict is emitted as a machine-readable line on stdout:
+# Supply the subnet and region. Pass an AMI or resolve one from the documented
+# EKS SSM parameter. The verdict is emitted as a machine-readable stdout line:
 #       CAPACITY=available     (no InsufficientInstanceCapacity, instances launched)
 #       CAPACITY=unavailable   (InsufficientInstanceCapacity present)
 # The availability verdict is carried by the CAPACITY= line, NOT the exit code:
@@ -43,15 +41,15 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
-# --- Configuration (non-secret defaults; NO internal IDs) -------------------
+# --- Configuration --------------------------------------------------------
 REGION="${REGION:-${AWS_REGION:-}}"              # REQUIRED — pass --region or export AWS_REGION (no baked default)
 SUBNET_ID="${SUBNET_ID:-}"                       # REQUIRED — the AZ subnet to probe
 INSTANCE_TYPE="${INSTANCE_TYPE:-g6e.8xlarge}"
-CAPACITY="${CAPACITY:-2}"                         # small canary (RESEARCH open-Q1)
+CAPACITY="${CAPACITY:-2}"                         # temporary probe size
 IMAGE_ID="${IMAGE_ID:-}"                          # optional; resolved from SSM if unset
 
-# Public EKS-optimized NVIDIA AMI SSM parameter (no internal ID; used only to give
-# the temporary launch template a valid image so the launch attempt is realistic).
+# EKS-optimized NVIDIA AMI used only for the temporary capacity probe.
+# This does not select or validate the image used for training.
 SSM_AMI_PARAM="/aws/service/eks/optimized-ami/1.31/amazon-linux-2023/x86_64/nvidia/recommended/image_id"
 
 while [ $# -gt 0 ]; do
@@ -61,7 +59,7 @@ while [ $# -gt 0 ]; do
     --instance-type)       INSTANCE_TYPE="$2"; shift 2 ;;
     --capacity)            CAPACITY="$2"; shift 2 ;;
     --image-id)            IMAGE_ID="$2"; shift 2 ;;
-    -h|--help)             sed -n '2,42p' "$0"; exit 0 ;;
+    -h|--help)             sed -n '2,/^set /{ /^#/p; }' "$0"; exit 0 ;;
     *) echo "unknown arg: $1 (try --help)" >&2; exit 2 ;;
   esac
 done

@@ -7,6 +7,18 @@ shared container image across its compute backends.
 This guide covers setup and operation. [Architecture](ARCHITECTURE.md) explains
 the system design, training flow, and trade-offs.
 
+## Guide map
+
+| Task | Guide |
+|---|---|
+| Understand the platform | [Architecture and backend views](ARCHITECTURE.md#backend-architecture-views) |
+| Prepare dependencies and assets | [Prerequisites](#prerequisites) and [shared image and data](#prepare-the-shared-image-and-data) |
+| Deploy compute | [EKS](#eks-and-kuberay), [HyperPod](#hyperpod-on-eks), or [classic SageMaker Training](#classic-sagemaker-training) |
+| Start with a small fleet | [Minimal HyperPod example](#minimal-hyperpod-example) |
+| Select or restore a checkpoint | [Checkpoint reference](CHECKPOINTS.md) |
+| Monitor a run | [CloudWatch dashboard](MONITORING.md#cloudwatch-operator-dashboard) and [TensorBoard](MONITORING.md#tensorboard) |
+| Evaluate and release resources | [Per-stage sweeps](#per-stage-sweeps) and [teardown](#teardown) |
+
 ## Compute backends
 
 | Backend | `compute_backend` | Compute model | Coverage |
@@ -46,6 +58,8 @@ unless a different directory is shown.
 
 ```bash
 cd training/gr00t/rl/infra
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
 
 export AWS_REGION='<region>'
@@ -216,10 +230,10 @@ The following pins are required for synthesis, dry-run, and execution:
 | `KUBERNETES_VERSION` | `kubernetes_version` | Use `1.35` for new clusters (minimum `1.34`); preserve the deployed minor on routine updates |
 | `HYPERPOD_AMI_ID` | `hyperpod_ami_id` | Regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
-The checkpoint sweep ran on EKS `1.35`, kubelet `1.35.2` and L40S driver
+The compatibility baseline is EKS `1.35`, kubelet `1.35.2` and L40S driver
 `580.167.08` with an AL2023 HyperPod AMI. The AMI guard checks that a pin is supplied;
 verify its actual driver and kubelet using the
-[HyperPod runbook](skills/deploy-hyperpod-eks-training/SKILL.md).
+[HyperPod runbook](runbooks/hyperpod-eks.md).
 Upgrade existing clusters one minor at a time, aligning node images and add-ons
 at each step.
 
@@ -273,10 +287,8 @@ Preflight checks the actual selected hardware and HyperPod quotas. A quota
 grant does not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate
 deadline for releasing compute.
 
-With four L4 learner GPUs, the recovery monitor resumed training after one
-managed learner replacement. The run completed the next PPO update and checkpoint
-export, then stayed stopped after success. Training with four L40S learner GPUs
-remains unqualified.
+The four-L40S small-profile learner is configurable but has no live training
+qualification. The minimal walkthrough uses the four-L4 learner.
 
 ### Classic SageMaker Training
 
@@ -360,6 +372,8 @@ save `global_step_1`:
 ```bash
 ./deploy-eks.sh --execute --provision-nodes \
   --context resource_profile=small-node --context mode=train \
+  --context num_rollout_workers=2 --context envs_per_worker=2 \
+  --context max_epochs=1 \
   --context "train_run_id=ppo-smoke-$(date -u +%Y%m%d-%H%M%S)" \
   --context "model_path=/mnt/fsx/models/<matching-SFT-model-directory>"
 ```
@@ -379,10 +393,8 @@ teardown after either success or failure. This prevents an automatic container
 restart from repeating training. The smaller profile is for training only and
 does not establish policy convergence.
 
-The four-L4 alternative completed one PPO iteration from the SFT model on EKS
-1.35, with finite actor/value losses and gradients, and exported a new
-`global_step_1` checkpoint to S3. The four-L40S profile still needs a live
-training check.
+For the small profile, live training coverage is limited to the four-L4 learner.
+Check the selected model's memory requirements before changing the learner.
 
 ### Checkpoint evaluation
 
@@ -416,9 +428,14 @@ not valid with 64 eval environments.
 
 ### Per-stage sweeps
 
-Both EKS backends support stages 1–4 in one invocation:
+Both EKS backends support stages 1–4 in one invocation. For HyperPod, finish
+[training teardown](#teardown), then clear the training-only settings and select
+the evaluation fleet explicitly. Keep the image, model, VPC and AMI inputs from
+deployment:
 
 ```bash
+export RESOURCE_PROFILE=full HYPERPOD_NUM_ROLLOUT_WORKERS=7
+unset TRAIN_RUN_ID MAX_EPOCHS TRAINING_PLAN_ARN LEARNER_INSTANCE_TYPE
 ./eval-checkpoint.sh --backend hyperpod-eks \
   --ckpt "s3://${S3_DATA_BUCKET}/<checkpoint-key>/full_weights.pt" --n 64
 ```
@@ -433,6 +450,11 @@ after reviewing the deployment inputs. Install `infra/requirements.txt` in the
 Python environment used by `python3`; the caller also needs ECR DescribeImages access.
 Execution checks CDK CLI/library compatibility before deployment. HyperPod also
 requires an AWS CLI v2 with the cluster event APIs and continuous-provisioning inputs.
+For eight episodes on two nodes, set the selected backend's
+`HYPERPOD_NUM_ROLLOUT_WORKERS=1` or `EKS_NUM_ROLLOUT_WORKERS=1` and use `--n 8`.
+For 64 episodes on eight nodes, set that variable to `7`. Use the deployment
+environment for the chosen backend; EKS stack/cluster overrides do not apply to
+HyperPod.
 
 The controller resolves the ECR image to a digest before deployment. Before
 opening the first stage's start gate, it checks the actual kubelet, Ray version,
@@ -442,7 +464,7 @@ termination setting. The head writes a terminal
 JSON result to `s3://<bucket>/rl-eval-results/<run-id>/stage-<N>.json`; the controller
 checks its run, stage, checkpoint, image and observed episode count before
 reporting the success rate and Wilson interval. Shared task files stay unchanged.
-The runtime is supplied through a ConfigMap, so this change needs no image rebuild.
+The evaluation runtime is supplied through a ConfigMap.
 
 HyperPod keeps its requested fleet active while continuous provisioning retries
 allocation. The controller waits for all requested nodes to register usable GPUs
@@ -493,21 +515,16 @@ The producer uses conditional S3 writes. The bucket remains linked to FSx, so
 external writes to `/mnt/fsx/rl-eval-results/` can still alter those objects; keep
 that directory reserved for evaluation results.
 
-Separate operational checks covered the following two-node L40S profiles at N=8:
+The evaluation compatibility baselines use two L40S nodes at eight episodes:
 
-| Backend | Observed platform | Coverage |
+| Backend | Kubernetes / kubelet | NVIDIA driver |
 |---|---|---|
-| Standard EKS | Kubernetes 1.35, kubelet 1.35.7, driver 580.178.04 | Fresh EKS/FSx foundation, checkpoint stages 1–4, S3/IRSA/logging, allocated-node cancellation and verified compute release |
-| HyperPod EKS | Kubernetes 1.35, kubelet 1.35.2, driver 580.167.08 | Fresh EKS/FSx foundation, new PPO checkpoint restored from S3, stages 1–4, CloudWatch delivery and controller-owned compute release |
+| Standard EKS | 1.35 / 1.35.7 | 580.178.04 |
+| HyperPod EKS | 1.35 / 1.35.2 | 580.167.08 |
 
-The HyperPod replay used the small PPO profile's new checkpoint after its training
-filesystem was deleted. It acquired two L40S nodes on demand; no training plan was
-needed for that fleet. An earlier HyperPod check covered partial-allocation cancellation.
-These checks use a prepared image, staged bucket and existing VPC. They qualify the
-listed operational profiles, not convergence. Standard EKS used the explicit
-node release `1.35.7-20260903`; recheck availability and compatibility when choosing
-an image. Managed-node termination can take over 20 minutes even after desired
-counts reach zero; use the final instance state to confirm release.
+The standard-EKS baseline uses node release `1.35.7-20260903`; verify regional
+availability and compatibility when selecting an image. Confirm final instance
+state during cleanup: desired counts reaching zero do not establish release.
 
 ## Monitor and retrieve results
 
@@ -515,18 +532,15 @@ counts reach zero; use the final instance state to confirm release.
 kubectl get pods -n training
 kubectl logs -n training -l ray.io/node-type=head -f
 kubectl exec -n training '<head-pod>' -- nvidia-smi
-
-aws s3 sync \
-  "s3://${S3_DATA_BUCKET}/rl-training/results/<run>/tensorboard/" ./tb
-tensorboard --logdir ./tb
 ```
 
-FSx is mounted inside the pods. The S3 copy is the convenient way to inspect
-TensorBoard locally. For CloudWatch pod logs, use the appropriate cluster name:
+Follow the [TensorBoard guide](MONITORING.md#tensorboard) to select the exported
+run, download its event files and open the return and loss curves locally.
+For CloudWatch pod logs, use the appropriate cluster name:
 
 ```bash
-export EKS_CLUSTER_NAME=gr00t-rl-eks  # gr00t-rl-hyperpod-eks for HyperPod
-aws logs tail "/aws/containerinsights/${EKS_CLUSTER_NAME}/application" \
+LOG_CLUSTER_NAME=gr00t-rl-eks  # gr00t-rl-hyperpod-eks for HyperPod
+aws logs tail "/aws/containerinsights/${LOG_CLUSTER_NAME}/application" \
   --region "$AWS_REGION" --follow
 ```
 
@@ -566,16 +580,6 @@ an existing one. Keep the monitor running while training.
 The monitor refuses changes to the run identity or training configuration.
 Keep the separate fleet teardown deadline: this monitor does not allocate or
 release AWS capacity.
-
-A controlled trainer failure on EKS 1.35, using four L4 learner GPUs and two
-L40S rollout nodes, verified automatic resume from a previously exported S3
-checkpoint on a fresh filesystem and one PPO update after resume. The trainer
-then stayed stopped after success.
-
-On HyperPod with EKS 1.35 and the same GPU layout, the monitor resumed a run from
-its own checkpoint after one managed learner replacement. The run completed the
-next PPO update and checkpoint export, then remained stopped for 120 seconds.
-Other failure paths remain unqualified.
 
 ## Teardown
 
@@ -694,7 +698,7 @@ Classic SageMaker uses the same `/mnt/fsx/rl-training/results/` layout.
 | [`infra/artifacts_stack.py`](infra/artifacts_stack.py) | Persistent image/staging pipeline |
 | [`infra/stage-s3-eks.sh`](infra/stage-s3-eks.sh) | Dependency pins, patch application, and S3 staging |
 | [`infra/eval-checkpoint.sh`](infra/eval-checkpoint.sh) | Evaluation lifecycle and per-stage metrics |
-| [`skills/`](skills/) | Detailed [EKS](skills/deploy-eks-training/SKILL.md) and [HyperPod](skills/deploy-hyperpod-eks-training/SKILL.md) runbooks |
+| [`runbooks/`](runbooks/) | Backend operating notes for [EKS](runbooks/eks.md) and [HyperPod](runbooks/hyperpod-eks.md) |
 
 The repository supplies a configuration overlay. Staging clones the complete
 pinned upstream workflow tree before applying it; its simulation, policy,

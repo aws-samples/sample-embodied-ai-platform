@@ -31,11 +31,10 @@
 #     deploys with the resolved --context image_uri=<digest>.
 #
 # ─────────────────────────────────────────────────────────────────────────────
-#  PUBLIC-MIRROR RULE
+#  DESTINATION
 # ─────────────────────────────────────────────────────────────────────────────
-#   NO internal IDs are baked in. Account is resolved at runtime (sts), region is
-#   REQUIRED (--region or AWS_REGION; no baked default), bucket is resolved from the
-#   stack output or passed explicitly. Nothing internal is hardcoded.
+#   STS resolves the caller account. Supply --region or AWS_REGION.
+#   The bucket comes from the stack output or an explicit --bucket argument.
 #
 # Usage:
 #   ./prepare-artifacts.sh --region <r> [--mode image|data|all] [--project <name>]

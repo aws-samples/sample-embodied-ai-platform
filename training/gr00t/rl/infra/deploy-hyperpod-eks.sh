@@ -33,7 +33,7 @@
 #   Real deploy:               ./deploy-hyperpod-eks.sh --execute
 #   Syntax check only:         bash -n ./deploy-hyperpod-eks.sh
 #
-# PREREQUISITES THAT ARE NOT AUTOMATED (see skills/deploy-hyperpod-eks-training):
+# PREREQUISITES THAT ARE NOT AUTOMATED (see ../runbooks/hyperpod-eks.md):
 #   - HyperPod "for cluster usage" quotas must cover the selected instance types
 #     and counts. These are separate from EC2 quotas and are checked before deploy.
 #   - A Flexible Training Plan for the p5 learner should be created out-of-band
@@ -56,14 +56,10 @@
 #      kube-system. SageMaker requires these to exist BEFORE cluster creation.
 #   5. Confirm no separate eks-path NVIDIA device-plugin release is installed (the
 #      DLAMI + HyperPod chart own the driver and plugins here).
-#   6. Upgrade KubeRay to the configured HyperPod-compatible version.
+#   6. Report the KubeRay version managed by CDK with its matched CRDs.
 #   7. CDK phase 2: deploy with create_hyperpod_cluster=true, adding the SageMaker
 #      CfnCluster only now that the mandatory Helm dependencies are present.
 #   8. Read-only post-deploy verification.
-#
-# (An earlier version of this comment claimed phase 1 included the CfnCluster and called
-#  the Helm race "benign". Both were wrong: the cluster is deliberately withheld until
-#  after the chart is installed.)
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -73,7 +69,7 @@ set -euo pipefail
 #  Configuration (override via env vars before invoking)
 # =============================================================================
 REGION="${AWS_REGION:-}"   # REQUIRED — no baked default (fail-closed in preflight 1a)
-ACCOUNT_ID="${CDK_DEFAULT_ACCOUNT:-}"   # REQUIRED — no baked default in this mirror script
+ACCOUNT_ID="${CDK_DEFAULT_ACCOUNT:-}"   # REQUIRED — verified caller account
 
 STACK_NAME="GR00TRLHyperPodEKSStack"
 EKS_CLUSTER_NAME="gr00t-rl-hyperpod-eks"          # from hyperpod_eks_stack.py region 2

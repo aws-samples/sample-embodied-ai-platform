@@ -6,11 +6,6 @@ simulation rollout. The [README](README.md) contains deployment commands.
 
 ## End-to-end workflow
 
-Numbers show execution order. The preparation pipeline builds the image, then
-stages data when run in `all` mode. Image-only and data-only modes are also available.
-The two EKS backends share training and evaluation; classic SageMaker uses its own
-job lifecycle with the same image and staged data.
-
 ```mermaid
 flowchart TB
     Network["0. Create network if needed"] --> Artifacts["1. Deploy artifacts stack"]
@@ -32,6 +27,13 @@ flowchart TB
     Results --> Storage["11. Verify cleanup and retire owned foundation when finished"]
 ```
 
+*Figure 1. Preparation, deployment, training, evaluation and cleanup.*
+
+The numbered workflow in Figure 1 above shows execution order. Preparation builds
+the image, then stages data when run in `all` mode. Image-only and data-only modes
+are also available. The two EKS backends share training and evaluation; classic
+SageMaker uses its own job lifecycle with the same image and staged data.
+
 Keep the VPC, artifacts and any intentionally retained storage separate from the
 run's compute lifecycle. Training-step limits do not themselves delete EKS nodes.
 
@@ -46,75 +48,38 @@ differ:
 | `hyperpod-eks` | HyperPod instance groups joined to EKS | KubeRay; FSx for Lustre linked to S3 |
 | `sagemaker` | Direct SageMaker Training job with instance groups | SageMaker host discovery forms Ray; shared FSx/S3 inputs |
 
-EKS is the reference workflow. Its default training fleet is one
-`g6e.48xlarge` learner and four `g6e.8xlarge` rollout nodes. A p5 learner can
-instead use a supplied Capacity Block reservation. The larger reference profile
-used one p5 learner and eight rollout nodes; it is not the application default.
-
-```mermaid
-flowchart TB
-    Engineer["Engineer"] --> CDK["CDK app"]
-    subgraph Artifacts["Persistent artifacts stack"]
-        Pipeline["CodeBuild<br/>build image and stage data"]
-        ECR[("ECR image")]
-    end
-    CDK --> Pipeline
-    Pipeline --> ECR
-    subgraph Control["EKS control plane and operators"]
-        EKS["EKS control plane"]
-        KubeRay["KubeRay operator"]
-        Device["NVIDIA device plugin"]
-        CSI["FSx CSI driver"]
-    end
-    CDK --> EKS
-    EKS --> KubeRay & Device & CSI
-    subgraph Nodes["EKS node groups"]
-        Learner["Learner<br/>8 GPUs"]
-        Rollout["Rollout nodes<br/>1 GPU each"]
-        Eval["Eval head node<br/>active in eval mode"]
-    end
-    EKS --> Nodes
-    subgraph Runtime["RayCluster"]
-        Head["Ray head"]
-        Workers["Ray workers"]
-    end
-    KubeRay --> Runtime
-    ECR --> Runtime
-    Head -. "train" .-> Learner
-    Head -. "eval" .-> Eval
-    Workers -. "scheduled on" .-> Rollout
-    S3[("S3 data and results")]
-    FSx[("FSx for Lustre<br/>/mnt/fsx")]
-    Pipeline --> S3
-    S3 <-->|"DRA import / export"| FSx
-    CSI -->|"mount PVC"| Runtime
-    FSx -->|"code, models, checkpoints"| Runtime
-    classDef control fill:#fce4ec,stroke:#880e4f
-    classDef compute fill:#f3e5f5,stroke:#4a148c
-    classDef storage fill:#e8f5e9,stroke:#1b5e20
-    class EKS,KubeRay,Device,CSI control
-    class Learner,Rollout,Eval,Head,Workers compute
-    class ECR,S3,FSx storage
-```
-
 ### Backend architecture views
-
-These AWS-icon views complement the workflow diagrams and show the two EKS
-deployment paths separately. Editable sources, vector exports and rendering
-instructions are in [diagrams/](diagrams/).
 
 #### Standard EKS
 
-![Standard EKS architecture with CodeBuild, ECR, managed GPU node groups, S3, FSx, CloudWatch and the customer VPC subnet and NAT layout.](diagrams/part2-03-architecture.png)
+![Standard EKS architecture with CodeBuild, ECR, managed GPU node groups, S3, FSx, CloudWatch and the customer VPC subnet and NAT layout.](diagrams/eks-architecture.png)
+
+*Figure 2. Standard EKS with managed GPU node groups and shared artifact storage. [Full-size SVG](diagrams/eks-architecture.svg).*
+
+In Figure 2 above, EKS and KubeRay schedule the learner and simulation workers
+on managed node groups. The default fleet has one `g6e.48xlarge` learner and four
+`g6e.8xlarge` rollout nodes. A p5 learner can instead use a supplied Capacity Block
+reservation. CodeBuild prepares the image and data, while ECR, S3 and FSx support
+the runtime. The VPC view shows private compute placement and outbound access.
+The GPU fleet and FSx use the selected Availability Zone; the second AZ supplies
+an additional EKS subnet, and the reference layout uses one NAT gateway.
 
 #### HyperPod with EKS orchestration
 
-![HyperPod architecture from CodeBuild and ECR preparation through learner and rollout instance groups, FSx/S3 DRA storage and CloudWatch monitoring.](diagrams/part2-03b-hyperpod.png)
+![HyperPod architecture from CodeBuild and ECR preparation through learner and rollout instance groups, FSx/S3 DRA storage and CloudWatch monitoring.](diagrams/hyperpod-architecture.png)
 
-CodeBuild builds the shared image and stages inputs. Both HyperPod instance
-groups consume the ECR image and use FSx for shared files. The DRA imports from
-and exports to S3. Node/pod telemetry and filesystem metrics reach CloudWatch;
-the optional operator-host collector publishes the RL application measurements.
+*Figure 3. HyperPod instance groups with EKS orchestration, shared artifacts and monitoring. [Full-size SVG](diagrams/hyperpod-architecture.svg).*
+
+In Figure 3 above, HyperPod manages the learner and rollout instance groups.
+CodeBuild builds the shared image and stages inputs. Both groups consume the ECR
+image and use FSx for shared files. The DRA imports from and exports to S3.
+Node/pod telemetry and filesystem metrics reach CloudWatch; the optional
+operator-host collector publishes the RL application measurements.
+The HyperPod cluster box denotes managed compute, while the customer subnet
+contains its network attachments and FSx. Connections show the logical workflow.
+
+Editable sources, vector exports, AWS icon provenance and rendering instructions
+for both views are in [diagrams/](diagrams/).
 
 ### Resource ownership
 
@@ -152,7 +117,7 @@ runtime qualification checks the actual node and container versions.
 
 KubeRay's CRDs are bundled unchanged from upstream in a companion Helm chart.
 CDK installs that chart before the operator, whose built-in CRD installation is
-skipped. Both now have an explicit lifecycle. Existing unowned CRDs require an
+skipped. Both have an explicit lifecycle. Existing unowned CRDs require an
 [inspected migration](infra/EKS-UPGRADES.md), because deleting CRDs also removes
 their custom resources. The companion package includes source hashes and license.
 
@@ -170,31 +135,7 @@ Control-plane and FSx charges continue until the foundation is destroyed.
 HyperPod replaces the EKS managed GPU node groups with SageMaker-managed instance
 groups. The container entrypoint, KubeRay orchestration, and FSx data layout are
 shared with EKS. The two backends maintain separate stack and manifest definitions.
-The diagram shows training mode.
-
-```mermaid
-flowchart TB
-    EKS["EKS and KubeRay"]
-    subgraph Ray["Ray workloads"]
-        Head["Ray head / learner"]
-        Workers["Rollout workers"]
-    end
-    EKS --> Head & Workers
-    subgraph HyperPod["HyperPod instance groups"]
-        Learner["Learner: ml.p5.48xlarge<br/>Training Plan or on-demand"]
-        Rollout["Rollout: N x ml.g6e.8xlarge<br/>on-demand"]
-    end
-    Head -. "scheduled on" .-> Learner
-    Workers -. "scheduled on" .-> Rollout
-    FSx[("FSx /mnt/fsx<br/>linked to S3")]
-    FSx --> Head & Workers
-    classDef control fill:#fce4ec,stroke:#880e4f
-    classDef compute fill:#f3e5f5,stroke:#4a148c
-    classDef storage fill:#e8f5e9,stroke:#1b5e20
-    class EKS control
-    class Learner,Rollout,Head,Workers compute
-    class FSx storage
-```
+Figure 3 above shows training mode.
 
 The learner can draw from a Flexible Training Plan; this configuration leaves
 rollout on-demand. Without a plan, the learner also uses on-demand capacity and
@@ -223,8 +164,9 @@ Three explicit inputs are required, including for the first infrastructure pass:
 | `kubernetes_version` | Selects the control plane and matching kubectl layer; use `1.35` for new clusters (minimum `1.34`) |
 | `hyperpod_ami_id` | Pins a regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
-The checkpoint sweep ran on EKS `1.35` with kubelet `1.35.2` and L40S driver
-`580.167.08`. Supplying an AMI ID does not verify its contents.
+The documented compatibility baseline is EKS `1.35`, kubelet `1.35.2` and
+L40S driver `580.167.08`. Verify the allocated nodes against that baseline;
+supplying an AMI ID does not verify its contents.
 Existing groups without an explicit `ImageId` need a separate migration
 assessment before adding a pin. Kubernetes and add-on
 upgrades also require their own plan: advance one minor at a time and align
@@ -237,10 +179,6 @@ HyperPod nodes. CDK manages the matched KubeRay operator and CRDs for both backe
 Node replacement alone does not restore PPO training state.
 
 ## Training
-
-In EKS and HyperPod train mode, the Ray head hosts the FSDP learner on eight GPUs.
-Each rollout node runs Isaac Sim environments and policy inference. The synchronous loop
-collects trajectories before starting the learner update:
 
 ```mermaid
 sequenceDiagram
@@ -260,6 +198,13 @@ sequenceDiagram
         end
     end
 ```
+
+*Figure 4. A synchronous PPO iteration and checkpoint export.*
+
+As shown in Figure 4 above, rollout collection and learner updates alternate.
+The Ray head hosts the FSDP learner on four or eight GPUs, depending on the
+resource profile. Each rollout node runs Isaac Sim environments and policy
+inference. The learner distributes updated weights for the next collection.
 
 The task supplies camera observations and robot state to GR00T. The configuration
 uses 640×480 images, four diffusion inference timesteps, an action horizon of 16,
@@ -283,8 +228,9 @@ reference profile.
 Size fleets against peak GPU and host memory during both rollout and learning.
 Parameter count alone does not account for simulator memory, activations, logits,
 or temporary collective buffers. `MICRO_BATCH_SIZE` and gradient checkpointing
-are explicit configuration choices, not automatic GPU-dependent tuning in the
-synchronous path.
+are explicit configuration choices. The small profile selects micro-batch size 8
+for a four-L40S learner or 4 for a four-L4 learner; container overrides take
+precedence over those defaults.
 
 ### Transport
 
@@ -309,11 +255,6 @@ collective paths. It would not change the single-node layout of the learner.
 
 ## Evaluation
 
-Standalone evaluation loads actor weights and runs inference without constructing
-the FSDP trainer. The head and workers all run environments on rollout-class GPUs.
-Evaluation uses only the eval head and rollout groups. The managed-node workflow
-rejects a training Capacity Block reservation in eval mode.
-
 ```mermaid
 sequenceDiagram
     participant E as Engineer
@@ -330,6 +271,14 @@ sequenceDiagram
     F->>S: DRA export
     R-->>E: eval/success_once
 ```
+
+*Figure 5. Standalone checkpoint evaluation and optional rollout video export.*
+
+Figure 5 above follows evaluation from checkpoint loading to metric export.
+Standalone evaluation runs inference without constructing the FSDP trainer.
+The head and workers all run environments on rollout-class GPUs. Evaluation
+uses only the eval head and rollout groups; the managed-node workflow rejects
+a training Capacity Block reservation in this mode.
 
 Direct CDK evaluation expects an FSx-visible `eval_ckpt` file. With it omitted,
 the entrypoint evaluates `model_path` directly. The sweep helper translates an
@@ -403,13 +352,6 @@ EKS/FSx remain. HyperPod refuses existing compute, and EKS refuses active traini
 or evaluation groups before acquiring lifecycle ownership. Keep the controller
 host available for the sweep and teardown.
 
-A fresh HyperPod EKS/FSx deployment restored the small PPO profile's new checkpoint
-from S3 and completed stages 1–4 at N=8. The training filesystem had already been
-deleted. Two on-demand L40S nodes passed the runtime checks; identified S3 results,
-CloudWatch delivery and controller-owned compute release were verified. A separate
-earlier SIGTERM test covered release after partial allocation. These checks do not
-establish convergence or qualify other fleet profiles.
-
 Controller and watchdog serialize cleanup through a shared lock and share one
 cleanup deadline. During cleanup, the work deadline no longer raises an alarm.
 Completion requires verified release; the watchdog can take over if the controller exits.
@@ -419,19 +361,6 @@ learner to a rollout-class instance. This requests a different capacity layout;
 it does not imply reuse of a held p5 allocation.
 
 ## Monitoring and recovery
-
-The optional [CloudWatch operator dashboard](MONITORING.md) combines these
-application signals with learner/rollout GPU telemetry, network traffic, FSx
-export health and checkpoint verification. Its operator-host collector follows
-the named run across head replacement and does not control training or capacity.
-
-| Signal | Use |
-|---|---|
-| Training `env/success_once` and `env/return` | Follow task performance during stochastic rollout |
-| Policy/value loss, gradient norm, clip ratio | Diagnose optimizer behavior alongside task performance |
-| Episode length and trajectory count | Check that results cover the intended evaluation workload |
-| In-training `eval/*` | Observe periodic aggregate evaluation on the same cluster |
-| Per-stage sweep | Compare checkpoints using a consistent task setup and episode count |
 
 ```mermaid
 sequenceDiagram
@@ -455,6 +384,25 @@ sequenceDiagram
     V->>V: Compute Wilson intervals
     V-->>E: Comparison against configured reference
 ```
+
+*Figure 6. Inspect training metrics, then evaluate a saved checkpoint.*
+
+Figure 6 above separates training-time monitoring from a standalone checkpoint
+comparison. Follow the [TensorBoard guide](MONITORING.md#tensorboard) to download
+and inspect a run's event files.
+
+The optional [CloudWatch operator dashboard](MONITORING.md) combines these
+application signals with learner/rollout GPU telemetry, network traffic, FSx
+export health and checkpoint verification. Its operator-host collector follows
+the named run across head replacement and does not control training or capacity.
+
+| Signal | Use |
+|---|---|
+| Training `env/success_once` and `env/return` | Follow task performance during stochastic rollout |
+| Policy/value loss, gradient norm, clip ratio | Diagnose optimizer behavior alongside task performance |
+| Episode length and trajectory count | Check that results cover the intended evaluation workload |
+| In-training `eval/*` | Observe periodic aggregate evaluation on the same cluster |
+| Per-stage sweep | Compare checkpoints using a consistent task setup and episode count |
 
 `VAL_CHECK_INTERVAL` enables evaluation during training; it must divide
 `SAVE_INTERVAL`. This adds work to the running cluster. Standalone evaluation
@@ -492,11 +440,6 @@ independently of the optional reference comparison.
   HyperPod node recovery restores capacity, while application-state recovery
   remains a checkpoint concern.
 
-A run on HyperPod with EKS 1.35, four L4 learner GPUs and two L40S rollout nodes
-verified one managed learner replacement and automatic checkpoint resume. It
-completed the next PPO update and checkpoint export, then stayed stopped for
-120 seconds.
-
 The HyperPod stack orders managed-resource deletion ahead of the network and IAM
 permissions needed for cleanup. Preserve those dependencies when editing
 security groups, kubectl resources, or the HyperPod execution role.
@@ -507,7 +450,7 @@ security groups, kubectl resources, or the HyperPod execution role.
 |---|---|---|
 | One container image | Keeps simulation and policy dependencies consistent across roles | Larger image and slower cold pulls |
 | Separate learner and rollout fleets | Allows rollout count and GPU type to be selected independently | Requires trajectory transfer and weight synchronization |
-| One eight-GPU learner | Keeps FSDP within one node | Learner size is fixed by the current placement/configuration |
+| One learner node with four or eight GPUs | Keeps FSDP within one node | Learner size is set by the selected resource profile |
 | KubeRay | Declares Ray scheduling and pod lifecycle through Kubernetes | Restarted heads and workers require coordinated recovery |
 | Separate EKS and HyperPod stacks | Allows backend-specific provisioning and lifecycle rules | Shared behavior needs regression checks to prevent drift |
 | FSx for EKS-family runs | Shared model/checkpoint access and S3 integration | Persistent storage and export lifecycle need management |
@@ -523,24 +466,16 @@ of previously observed integration hangs. The complete workflow tree is cloned
 at staging time, with this repository's configuration overlay applied afterward;
 copying only selected upstream modules can omit import dependencies.
 
-Spot rollout, alternative GPU profiles, asynchronous PPO, and other lifecycle
-changes require their own validation. They are not implied by a successful run
-of the reference configuration.
+Changing instance families, PPO mode or rollout capacity also changes memory,
+placement and lifecycle requirements. Review the relevant configuration and
+compatibility checks before deploying a different profile.
 
 ## Performance and cost boundaries
 
-Earlier validation of the p5/eight-rollout-node profile recorded roughly
-165 minutes of rollout and 30 minutes of learning per iteration. These timings
-describe that configuration, not the smaller deployment examples in the README.
-
-| Recorded learner configuration | Micro-batch | Gradient checkpointing | Learning step |
-|---|---:|---|---|
-| Eight H100 GPUs | 128 | Disabled | About 30 minutes |
-| Eight L40S GPUs | 32 | Enabled | About 3 hours 50 minutes |
-
-The batch and checkpointing settings differ, so this is not an isolated GPU
-comparison. Use measured end-to-end time, memory peaks, and capacity availability
-when evaluating another profile.
+Use the [monitoring guide](MONITORING.md) to measure collection time, PPO iteration
+time, weight synchronization and GPU memory for the selected fleet. Keep the
+model, PPO settings, environment counts and starting checkpoint consistent when
+comparing configurations. Hardware timings alone do not establish policy quality.
 
 Budget separately for learner capacity, rollout capacity, build/staging jobs,
 FSx, the EKS control plane, NAT, retained storage/logs, and data transfer.

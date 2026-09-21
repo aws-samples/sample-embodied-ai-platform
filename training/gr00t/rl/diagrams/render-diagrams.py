@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--puppeteer-config", type=Path)
     parser.add_argument(
         "--diagram", action="append",
-        choices=("part2-03-architecture", "part2-03b-hyperpod"),
+        choices=("eks-architecture", "hyperpod-architecture"),
         help="Render only the selected diagram; repeat to select more than one.",
     )
     args = parser.parse_args()
@@ -59,7 +59,7 @@ def main():
 
     try:
         jobs = [(stem, extension)
-                for stem in (args.diagram or ("part2-03-architecture", "part2-03b-hyperpod"))
+                for stem in (args.diagram or ("eks-architecture", "hyperpod-architecture"))
                 for extension in ("svg", "png")]
         failed = False
         with ThreadPoolExecutor(max_workers=2) as pool:

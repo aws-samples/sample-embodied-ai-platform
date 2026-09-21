@@ -27,9 +27,7 @@
 #   Syntax check only:         bash -n ./stage-s3-eks.sh
 #   Usage:                     ./stage-s3-eks.sh --help
 #
-# PUBLIC-MIRROR RULE:
-#   This script is destined for the public mirror. It contains NO internal IDs.
-#   Bucket + region are supplied via env; nothing internal is baked in. Region-agnostic.
+# Supply S3_DATA_BUCKET and AWS_REGION for the destination.
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -66,7 +64,7 @@ MODEL_REVISION="${MODEL_REVISION:-b54e14286ed3f8392d614741748739e09c7fefe4}"
 MODEL_DIRNAME="GR00T-N1.5-RL-Rheo-AssembleTrocar"
 
 # =============================================================================
-#  Configuration (override via env vars / args — NO internal defaults)
+#  Configuration (override via environment or arguments)
 # =============================================================================
 S3_DATA_BUCKET="${S3_DATA_BUCKET:-}"   # required
 AWS_REGION="${AWS_REGION:-}"           # required — no baked region (region-agnostic)
@@ -129,7 +127,7 @@ die()  { echo ""; echo "    [FATAL] $*" >&2; exit 1; }
 # =============================================================================
 #  Input validation (fail closed BEFORE any clone/download/upload)
 # =============================================================================
-[[ -n "$S3_DATA_BUCKET" ]] || die "S3_DATA_BUCKET is empty. Export S3_DATA_BUCKET=<bucket> (no baked default in this mirror script)."
+[[ -n "$S3_DATA_BUCKET" ]] || die "S3_DATA_BUCKET is empty. Export S3_DATA_BUCKET=<bucket> (no default bucket)."
 [[ -n "$AWS_REGION" ]]     || die "AWS_REGION is empty. Export AWS_REGION=<region> — it MUST match the S3 bucket + FSx region (DRA is same-region)."
 [[ -f "$PATCH_PATH" ]]     || die "broadcast patch not found at ${PATCH_PATH} — cannot stage RLinf without it (fail closed)."
 [[ -f "$WORKFLOWS_SRC/simulation/rl/rlinf_ext/config/isaaclab_ppo_gr00t_assemble_trocar.yaml" ]] \

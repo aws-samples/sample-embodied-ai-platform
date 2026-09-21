@@ -1,87 +1,89 @@
 # Observation and Response Format Reference
 
-## Table of Contents
-
-- [Observation Format](#observation-format)
-- [Response Format](#response-format)
-- [N1.6 vs N1.5 Key Differences](#n16-vs-n15-key-differences)
-- [LeIsaac Client Abstraction](#leisaac-client-abstraction)
-- [LeIsaac API Reference](#leisaac-api-reference)
-- [Eval Parameters](#eval-parameters)
+Use the client matching the training container and checkpoint. The workstation
+pins LeIsaac in [versions.py](../../../workstation/versions.py). At that revision,
+the [client implementations](https://github.com/LightwheelAI/leisaac/blob/ef16f985e3bb2bf6f3012d0a40c2ca5c17c31cb6/source/leisaac/leisaac/policy/service_policy_clients.py)
+and [simulation selectors](https://github.com/LightwheelAI/leisaac/blob/ef16f985e3bb2bf6f3012d0a40c2ca5c17c31cb6/scripts/evaluation/policy_inference.py)
+support N1.5 and N1.6 clients. This sample uses the N1.6 client for its N1.7
+SO-101 configuration; there is no `gr00tn1.7` selector in the pinned source.
 
 ## Observation Format
 
-The policy server (`run_gr00t_server.py`) expects nested-dict observations. The modality
-keys come from the checkpoint's `processor_config.json` — for `new_embodiment`:
+N1.6 and N1.7 policy servers accept nested dictionaries. The sample's
+[N1.6](../N16/so101_modality_config.py) and
+[N1.7](../N17/so101_modality_config.py) configurations declare the same keys:
 
 | Modality | Keys | Shape | Dtype |
 |---|---|---|---|
 | `video` | `front`, `wrist` | `(B, T, H, W, C)` | `uint8` |
 | `state` | `single_arm`, `gripper` | `(B, T, D)` | `float32` |
-| `language` | `annotation.human.action.task_description` | `list[list[str]]` | — |
+| `language` | `annotation.human.task_description` | `list[list[str]]` | text |
 
-- `B` = batch size (typically 1 for inference)
-- `T` = temporal window (typically 1)
-- `H, W, C` = height, width, channels (224, 224, 3)
-- `D` = dimensionality (5 for single_arm, 1 for gripper)
+`B` is batch size, `T` is the observation window, and `H`, `W`, `C` describe an
+image. The sample uses five arm joints and one gripper value. Consult the
+checkpoint's modality configuration when using another embodiment.
 
-Numpy arrays must be serialized using the `MsgSerializer` protocol (`np.save` to BytesIO,
-wrapped in `{"__ndarray_class__": True, "as_npy": bytes}`). See `gr00t/policy/server_client.py`.
+The N1.5 client instead sends flat keys: `video.front`, `video.wrist`,
+`state.single_arm`, `state.gripper` and `annotation.human.task_description`.
+Its image/state inputs omit the additional batch axis used by the nested client,
+and its language value is a list of strings.
 
 ## Response Format
 
-The server returns `list[action_dict, info_dict]` via msgpack.
+N1.6/N1.7 `PolicyClient.get_action()` returns `(action_dict, info_dict)`; msgpack
+transmits the pair as a list. For this SO-101 configuration, the action keys are
+`single_arm` and `gripper`, with shapes `(B, 16, 5)` and `(B, 16, 1)`.
 
-- `action_dict["single_arm"]`: shape `(1, 16, 5)` float32
-- `action_dict["gripper"]`: shape `(1, 16, 1)` float32
+N1.5 `RobotInferenceClient.get_action()` returns the action dictionary directly,
+with keys such as `action.single_arm` and `action.gripper`. Do not index its
+response with `[0]` as if it were the N1.6 pair.
 
-The 16 in the second dimension is the action horizon — the number of future action steps
-predicted per inference call.
+Use the version's GR00T client to serialize numpy arrays and wrap requests.
+See the [direct policy-server test](policy-server-test.md) for both APIs.
 
 ## N1.6 vs N1.5 Key Differences
 
-The language instruction key changed between versions:
-- **N1.6**: `annotation.human.action.task_description` (note the `.action.` segment)
-- **N1.5**: `annotation.human.task_description`
+The distinction is the request/response structure and client API, not an
+extra `.action.` segment in the language key. The pinned LeIsaac clients and
+this sample's N16/N17 modality configurations use
+`annotation.human.task_description`.
 
-Using the wrong key causes the server's strict validation to fail with `{"error": "..."}`,
-which the client then raises as `KeyError: 0` (see troubleshooting).
+If evaluation fails, compare the client payload with the actual checkpoint's
+configuration before changing keys. A custom or older checkpoint may have a
+different schema; a version label alone does not establish compatibility.
 
 ## LeIsaac Client Abstraction
 
-The leisaac `Gr00t16ServicePolicyClient` abstracts the raw observation format. It accepts
-a simpler observation dict with:
-- `front`, `wrist` — camera images
-- `joint_pos` — 6D state
-- `task_description` — string
-
-It handles the conversion to the nested format internally. `policy_inference.py` uses this
-client under the hood.
+The LeIsaac clients accept simulation observations with `front`, `wrist`,
+`joint_pos` and `task_description`. They convert joint conventions and construct
+the appropriate GR00T request. `policy_inference.py` selects the client through
+`--policy_type`.
 
 ## LeIsaac API Reference
 
-Available policy clients in `leisaac.policy.service_policy_clients`:
-
-| Client | Protocol | Version |
+| Client | Protocol | Sample use |
 |---|---|---|
-| `Gr00t16ServicePolicyClient` | ZMQ | N1.6 (requires `main` branch commit) |
-| `Gr00tServicePolicyClient` | ZMQ | N1.5 (in v0.3.0 tag) |
+| `Gr00tServicePolicyClient` | ZMQ | N1.5, `gr00tn1.5` |
+| `Gr00t16ServicePolicyClient` | ZMQ | N1.6 and this N1.7 SO-101 configuration, `gr00tn1.6` |
 | `LeRobotServicePolicyClient` | gRPC | LeRobot |
 | `OpenPIServicePolicyClient` | WebSocket | OpenPI |
 
+N1.7's policy server still requires `HF_TOKEN` and access to its gated backbone;
+using the shared client does not remove those requirements.
+
 ## Eval Parameters
 
-Key parameters for `policy_inference.py`:
+Parameters from the pinned `policy_inference.py`:
 
-| Parameter | Description | Default |
-|---|---|---|
-| `--task` | LeIsaac task name (e.g. `LeIsaac-SO101-PickOrange-v0`) | required |
-| `--eval_rounds` | Number of episodes (0 = run indefinitely, press R to reset) | required |
-| `--policy_type` | `gr00tn1.6` for N1.6, `gr00tn1.5` for N1.5 | required |
-| `--policy_host` | Policy server hostname | `localhost` |
-| `--policy_port` | Policy server port | `5555` |
-| `--policy_timeout_ms` | Timeout per inference call | `5000` |
-| `--policy_action_horizon` | Action steps per inference (16 for GR00T) | required |
-| `--policy_language_instruction` | Natural language task description | required |
-| `--device` | `cuda` or `cpu` | `cuda` |
-| `--enable_cameras` | Required for vision-based policies | flag |
+| Parameter | Use / default |
+|---|---|
+| `--task` | Select the task, for example `LeIsaac-SO101-PickOrange-v0` |
+| `--eval_rounds` | Select the episode count; 0 runs until stopped |
+| `--policy_type` | `gr00tn1.5` for N1.5; `gr00tn1.6` for the sample's N1.6/N1.7 configuration |
+| `--policy_host` | `localhost` |
+| `--policy_port` | `5555` |
+| `--policy_timeout_ms` | `15000` |
+| `--policy_action_horizon` | `16` |
+| `--policy_language_instruction` | Supply the task instruction |
+| `--device` | Select the simulation device, for example `cuda` |
+| `--enable_cameras` | Required for vision-based policies |

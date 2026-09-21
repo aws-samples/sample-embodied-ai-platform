@@ -4,12 +4,11 @@
 #
 # At a hard DEADLINE it scales every GPU node group of the EKS training cluster
 # to 0, so an unattended / crashed-but-Running run cannot overrun the wall-clock
-# budget and keep burning on-demand g6e (the "~20h idle GPU" lesson). The p5
-# learner is Capacity-Block-prepaid (sunk), but scaling it to 0 releases it too.
+# budget. Scaling down compute does not cancel a prepaid Capacity Block
+# reservation or refund its unused time.
 #
 # Durable: designed to run under nohup/setsid so it survives terminal
-# disconnect. Idempotent: repeated scale-to-0 is a no-op. Public-mirror-safe:
-# NO internal IDs are baked in — cluster/region come from env or args.
+# disconnect. Supply the intended cluster and region through environment or arguments.
 #
 #   SAFETY: this script only ever SCALES NODE GROUPS TO 0 (never launches).
 #
@@ -37,7 +36,7 @@ while [ $# -gt 0 ]; do
     --region)     REGION="$2"; shift 2 ;;
     --nodegroups) NODEGROUPS="$2"; shift 2 ;;
     --stop-file)  STOP_FILE="$2"; shift 2 ;;
-    -h|--help)    sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help)    sed -n '2,/^set /{ /^#/p; }' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done

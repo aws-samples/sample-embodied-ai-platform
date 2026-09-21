@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# build_unified_and_push.sh — EKS-correct MANUAL self-build of the unified image.
+# build_unified_and_push.sh — build the shared runtime image locally and push to ECR.
 #
 # Builds docker/Dockerfile.unified and pushes it to the ECR repo the EKS stack uses
 # (gr00t-rl-unified), then prints the exact `--context image_uri=<repo>@sha256:<digest>`
@@ -9,10 +9,9 @@
 # All supported backends use this image for learner and rollout processes.
 #
 # ─────────────────────────────────────────────────────────────────────────────
-#  PUBLIC-MIRROR RULE
+#  DESTINATION
 # ─────────────────────────────────────────────────────────────────────────────
-#   NO internal IDs are baked in. Region is REQUIRED (--region or AWS_REGION; no
-#   baked default). The repository URI is either passed (--repository-uri) or
+#   Supply --region or AWS_REGION. The repository URI is passed or
 #   resolved from the GR00TRLArtifactsStack output UnifiedECRUri at runtime; with
 #   --create-repository it is derived from the caller's account+region if that
 #   output does not exist yet (bootstrap before the artifacts stack is deployed).
@@ -35,7 +34,7 @@
 set -euo pipefail
 
 # =============================================================================
-#  Configuration (no internal IDs; region required)
+#  Configuration (region required)
 # =============================================================================
 REGION="${AWS_REGION:-}"                       # REQUIRED — --region or AWS_REGION
 REPO_URI="${REPOSITORY_URI:-}"                 # resolved from stack UnifiedECRUri if empty
@@ -47,14 +46,14 @@ DOCKERFILE="docker/Dockerfile.unified"         # relative to CWD (training/gr00t
 DOCKER_CONTEXT="docker"
 
 # =============================================================================
-#  Echo helpers (house style, mirrors eval-checkpoint.sh)
+#  Output helpers
 # =============================================================================
 say()  { echo ""; echo "==> $*"; }
 ok()   { echo "    [OK]   $*"; }
 warn() { echo "    [WARN] $*"; }
 die()  { echo ""; echo "    [FATAL] $*" >&2; exit 1; }
 
-usage() { sed -n '2,36p' "$0"; }
+usage() { sed -n '2,/^set /{ /^#/p; }' "$0"; }
 
 # =============================================================================
 #  Arg parse

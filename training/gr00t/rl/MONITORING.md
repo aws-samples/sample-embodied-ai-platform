@@ -1,4 +1,9 @@
-# CloudWatch operator dashboard
+# Monitoring GR00T post-training
+
+Use the CloudWatch operator dashboard for fleet activity and checkpoint health,
+and [TensorBoard](#tensorboard) for the training scalars exported by RLinf.
+
+## CloudWatch operator dashboard
 
 The optional operator-host collector combines RLinf measurements with the
 Container Insights and FSx metrics already produced by either EKS backend.
@@ -177,3 +182,80 @@ Run the local contract checks with:
 ```bash
 python -m unittest discover -s ../scripts/tests -v
 ```
+
+## TensorBoard
+
+Use TensorBoard to inspect rollout returns and policy and value losses.
+Retained event files can be viewed after training compute has stopped.
+The training configuration enables the TensorBoard logger; the EKS/HyperPod
+entrypoint sets its output directory to:
+
+```text
+/mnt/fsx/rl-training/results/<config>_<backend>_train/<run-id-or-timestamp>/tensorboard/
+```
+
+FSx exports this directory to the matching S3 prefix. Use the deployment's actual
+results bucket, which may differ from a bucket in an older shell environment.
+From the repository root, prepare a local Python environment and list retained
+runs using your configured AWS CLI credentials with S3 list/read access:
+
+```bash
+cd training/gr00t/rl/infra
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r ../scripts/requirements-monitoring.txt
+
+export AWS_REGION='<AWS_REGION>'
+export S3_DATA_BUCKET='<BUCKET_WITH_RETAINED_RESULTS>'
+RUN_GROUP='isaaclab_ppo_gr00t_assemble_trocar_hyperpod-eks_train'
+aws s3 ls "s3://${S3_DATA_BUCKET}/rl-training/results/${RUN_GROUP}/"
+```
+
+The example selects synchronous HyperPod training. For standard EKS, use the
+`_eks_train` suffix; for an async or custom configuration, use its actual config
+name. Select the run ID or timestamp directory from the listing. It must match
+the training head's logged `Log dir`; a resume using `RESUME_LOG_DIR` keeps the
+original prefix.
+
+Download all event files for that one run, inspect the available tags, and start
+TensorBoard bound to loopback:
+
+```bash
+TRAIN_RUN_ID='<RUN_ID_OR_TIMESTAMP>'
+S3_RUN_URI="s3://${S3_DATA_BUCKET}/rl-training/results/${RUN_GROUP}/${TRAIN_RUN_ID}"
+TB_DIR="$PWD/.monitoring/tensorboard/${RUN_GROUP}/${TRAIN_RUN_ID}"
+mkdir -p "$TB_DIR"
+aws s3 sync "${S3_RUN_URI}/tensorboard/" "$TB_DIR/" \
+  --exclude "*" --include "events.out.tfevents.*"
+tensorboard --inspect --logdir "$TB_DIR"
+tensorboard --logdir "$TB_DIR" --host 127.0.0.1 --port 6006
+```
+
+Open `http://127.0.0.1:6006`. If the commands run on a remote operator host,
+keep TensorBoard running there and open this tunnel from your laptop:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:6006:127.0.0.1:6006 '<USER>@<OPERATOR_HOST>'
+```
+
+Then open the same local address on your laptop. In **Scalars**, select the
+downloaded run and these tags:
+
+- `env/return`
+- `train/actor/policy_loss`
+- `train/actor/total_loss`
+- `train/critic/value_loss`
+
+Set the horizontal axis to **Step**, **Smoothing** to **0**, and turn off
+**Ignore outliers in chart scaling** to view the recorded values without smoothing.
+Your curves reflect your selected run's measurements.
+
+To refresh during training, rerun the `aws s3 sync` command in another terminal
+with the same variables, then reload the Scalars view. This refreshes the local
+copy; it does not force an FSx export. Allow for event flushing and FSx-to-S3
+export delay if files or recent steps are missing.
+Keep all event files from the selected prefix together, including files created
+after a restart. Use a separate local directory for each run and match its run ID,
+configuration and PPO mode when comparing TensorBoard with the dashboard or
+checkpoint/recovery logs.

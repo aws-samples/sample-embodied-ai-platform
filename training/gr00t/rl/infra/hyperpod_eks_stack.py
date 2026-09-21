@@ -1,73 +1,25 @@
-"""SageMaker HyperPod-on-EKS CDK stack for GR00T RL heterogeneous training.
+"""SageMaker HyperPod with EKS orchestration for GR00T RL training.
 
-This is the THIRD, ADDITIVE compute backend (`compute_backend=hyperpod-eks`),
-alongside `sagemaker` and `eks`. It is a DELTA from
-`EKSKubeRayStack` (eks_kuberay_stack.py), but is a fully independent stack:
-by design it NEVER imports EKSKubeRayStack, so the
-existing `eks` flow stays byte-for-byte untouched. Construct duplication is the
-accepted cost of that isolation.
+HyperPod manages separate learner and rollout instance groups joined to the
+stack's EKS cluster. KubeRay schedules the shared learner and simulation runtime
+using their role labels. Resource profiles select the learner size and rollout
+count; the learner can use a supplied training plan or on-demand capacity.
 
-What HyperPod-on-EKS changes vs the `eks` path:
-  - Compute is provisioned by a SageMaker HyperPod ``CfnCluster`` (L1) whose
-    ``orchestrator.eks.cluster_arn`` points at this stack's EKS cluster. HyperPod
-    launches its own DLAMI-backed EC2 instances and registers them as ordinary
-    EKS worker nodes (region 5's self-managed capacity-block / on-demand
-    nodegroups are GONE).
-  - Two instance groups: a training-plan-backed ``ml.p5.48xlarge`` learner and an
-    on-demand ``ml.g6e.8xlarge`` rollout fleet. Both carry ``node-role`` labels via
-    ``kubernetes_config.labels`` so the RayCluster manifest schedules
-    UNCHANGED.
-  - ``node_recovery="Automatic"`` + ``node_provisioning_mode="Continuous"`` give
-    self-healing nodes.
-  - The NVIDIA driver + GPU/EFA device plugins come from the HyperPod DLAMI + the
-    mandatory HyperPod Helm chart, so the `eks` path's self-installed
-    nvidia-device-plugin (region 7) is NOT installed here.
-  - The RayCluster head + worker pods gain a toleration for the
-    ``sagemaker.amazonaws.com/node-health-status`` taint — the single
-    manifest addition vs the `eks` path; it only bites on faulted nodes.
+Initial deployment uses deploy-hyperpod-eks.sh in two passes: create EKS, FSx
+and the operators; install the HyperPod dependencies and stage on_create.sh;
+then create the HyperPod cluster. The dependencies provide GPU/EFA device plugins
+and health agents. Do not install the standard-EKS device plugin on these nodes.
 
-STATUS: validated end-to-end on a real deploy — PPO training ran from an SFT base
-across a p5 learner + a cross-AZ g6e rollout fleet, wrote periodic checkpoints to
-FSx, and a checkpoint was then evaluated in ``mode=eval``.
+Required inputs include an image URI, regional HyperPod AMI, Kubernetes version,
+private FSx subnet and sufficient SageMaker cluster-usage quotas. EKS and
+HyperPod use separate compute provisioning rules and share runtime components.
 
-PREREQUISITES (deploy fails without these — all are one-time, human-gated):
-  1. HyperPod "for cluster usage" service quotas must be > 0 in your region. They
-     start at 0.0 and are SEPARATE from ordinary EC2 quotas:
-       ``ml.p5.48xlarge for cluster usage``   (needed only for an on-demand learner)
-       ``ml.g6e.8xlarge for cluster usage``   (needed for the rollout fleet)
-     The g6e one typically needs a support case.
-  2. The mandatory HyperPod dependencies Helm chart must be installed into
-     ``kube-system``. It is auto-installed only by the CloudFormation/console path,
-     NOT by the CDK/API path, so it is a step in ``deploy-hyperpod-eks.sh`` and is
-     deliberately NOT wired through CDK. Without it, nodes join but have no GPU/EFA
-     device plugins or health agent and never become schedulable.
-  3. Every instance group needs a LifeCycleConfig ``on_create.sh`` on S3 (mandatory
-     for EKS-orchestrated clusters). A minimal succeed-and-exit script suffices; the
-     deploy script stages one.
+Automatic node replacement restores capacity. Application training recovery
+requires a saved checkpoint and the separate operator-host recovery monitor.
+Delete HyperPod compute and verify release before destroying its foundation.
+The stack retains network and IAM dependencies until their consumers are deleted.
 
-CAPACITY MODEL (hybrid, and the reason this backend exists): ``ml.p5.48xlarge`` is
-Flexible-Training-Plan eligible, so the learner can hold reserved capacity instead of
-fighting for on-demand H100s. ``ml.g6e.8xlarge`` is NOT plan-eligible, so the rollout
-fleet is on-demand. A single reservation covering the whole heterogeneous cluster is
-not achievable today — a documented limitation, not an oversight.
-
-Deploy — use ``deploy-hyperpod-eks.sh`` (it enforces the ordering above and is
-dry-run by default). Inspect a configured template with:
-  cdk synth GR00TRLHyperPodEKSStack --context compute_backend=hyperpod-eks \\
-    --context vpc_id=<your-vpc-id> \\
-    --context s3_data_bucket=<your-s3-bucket> \\
-    --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag> \\
-    --context fsx_subnet_id=<private-subnet-id> \\
-    --context kubernetes_version=<supported-minor> \\
-    --context hyperpod_ami_id=<compatible-regional-ami-id> \\
-    --context training_plan_arn=<arn-of-flexible-training-plan-for-learner>
-  # omit training_plan_arn => the learner falls back to on-demand.
-
-TEARDOWN: ``aws sagemaker delete-cluster --cluster-name <name>`` BEFORE
-``cdk destroy``. Deleting the stack while the HyperPod cluster still exists can hang
-for hours (the cluster deletes its VPC ENIs asynchronously using the execution role,
-so CFN must not remove that role's EC2 permissions first — hence the explicit
-policy + ``add_dependency`` in this stack).
+Deployment and update procedures: ../runbooks/hyperpod-eks.md.
 """
 
 import pathlib
@@ -290,47 +242,14 @@ class HyperPodEKSStack(Stack):
         # ingress rules already exist above; standalone duplicates are rejected.
         fsx_sg_id = fsx_sg.attr_group_id
 
-        # EFA self-referencing EGRESS (a real root cause we hit). The EKS-managed
-        # cluster SG ships a self-referencing ALL-traffic INGRESS rule + a 0.0.0.0/0
-        # egress, but NOT a self-referencing all-traffic EGRESS rule. AWS's EFA
-        # prerequisites require BOTH inbound AND outbound rules in SELF-REFERENCING
-        # form (a CIDR egress does NOT satisfy the EFA admission check). g6e (1 EFA
-        # interface) slips through, but the p5.48xlarge learner exercises all 32 EFA
-        # interfaces and FAILS HyperPod's non-disableable EFA health check
-        # ("EFA health checks did not run successfully") -> instance replaced -> loop.
-        # This rule is a strict subset of the existing 0.0.0.0/0 egress (no new real
-        # access) and cannot be turned off via OnStartDeepHealthChecks.
-        # ---------------------------------------------------------------------
-        # MUST COME WITH THE SELF-EGRESS RULE BELOW. DO NOT DELETE.
-        #
-        # When CloudFormation manages egress on a security group, declaring an explicit
-        # egress rule causes it to revoke the group's default all-outbound rules
-        # (0.0.0.0/0 and ::/0) -- CloudTrail shows the revoke happening as the
-        # standalone egress resource is created. The self-referencing EFA rule below is
-        # such a rule, so adding it alone silently strips all-outbound from the
-        # EKS-managed cluster security group -- and that group is attached to the CDK
-        # kubectl/provider Lambdas, every managed node, and every HyperPod node.
-        # (This is a CloudFormation-semantics effect, NOT a blanket EC2 rule: calling
-        # AuthorizeSecurityGroupEgress directly only adds.)
-        #
-        # Observed failure (2026-09-05): with only the EFA self-egress present, phase 1
-        # wedged for over an hour. The kubectl provider Lambda could not reach STS, the
-        # EKS API or the Lambda API, so it was never even invoked: four
-        # Custom::AWSCDK-EKS-* resources sat in CREATE_IN_PROGRESS, the handler produced
-        # no log group at all, and the NAT gateway showed literally zero bytes from the
-        # VPC. There is no error message anywhere -- the connections just hang -- which
-        # makes this extremely expensive to diagnose after the fact.
-        #
-        # So restore explicitly what the default rule used to provide. This is not a
-        # widening: it is the same all-outbound access the group had before any explicit
-        # egress rule existed.
-        #
-        # TIGHTER ALTERNATIVE, not taken here: put the self-referencing EFA ingress and
-        # egress on a DEDICATED security group attached alongside the EKS cluster SG.
-        # The cluster SG then keeps its untouched defaults and the EFA group needs no
-        # internet egress at all. Worth doing if this rule pair ever causes trouble
-        # again; it changes the SG topology, so it is a deliberate follow-up rather than
-        # a drive-by edit.
+        # HyperPod EFA health checks require self-referencing ingress and egress.
+        # Keep both egress resources below: CloudFormation can remove a security
+        # group's default outbound rule when explicit egress is introduced.
+        # The cluster group also serves kubectl/provider Lambdas and GPU nodes,
+        # which need outbound access to AWS APIs and runtime dependencies.
+        # Declaring all-outbound explicitly preserves that access alongside the
+        # self-referencing EFA rule. A CIDR rule alone does not satisfy the EFA
+        # self-reference requirement.
         all_outbound = ec2.CfnSecurityGroupEgress(
             self, "HyperPodClusterSgAllOutbound",
             group_id=cluster.cluster_security_group_id,
@@ -346,19 +265,9 @@ class HyperPodEKSStack(Stack):
             description="Mandatory self-referencing egress for EFA (p5 32-interface)",
         )
         self._efa_self_egress = efa_self_egress
-        # TEARDOWN ORDERING — load-bearing, learned the hard way on 2026-09-05.
-        #
-        # CloudFormation deletes in reverse dependency order, and by default these two
-        # egress rules have NO relationship to the kubectl-managed resources. On the
-        # first successful teardown CFN deleted BOTH egress rules first, which stripped
-        # all outbound from the cluster SG while `Custom::AWSCDK-EKS-*` deletes were
-        # still pending -- so the kubectl provider Lambda lost its route to STS/EKS and
-        # the stack sat in DELETE_IN_PROGRESS on aws-auth and the RayCluster until the
-        # 0.0.0.0/0 rule was re-added by hand. Exactly the create-time failure, mirrored.
-        #
-        # Making every kubectl resource depend on the egress rules forces CFN to delete
-        # the kubectl resources FIRST and tear the rules down afterwards. Same trick the
-        # CfnCluster already uses for its VPC/ENI policy below.
+        # CloudFormation deletes in reverse dependency order. Kubectl resources
+        # and the HyperPod cluster depend on both rules so their deletion can
+        # finish while the provider and nodes still have outbound access.
         self._sg_egress_rules = [all_outbound, efa_self_egress]
         # endregion
 

@@ -1,118 +1,45 @@
 # NVIDIA Isaac GR00T N1.6 Training Component
 
-Fine-tune NVIDIA Isaac GR00T N1.6 VLA models using teleoperation/simulation datasets. Supports AWS Batch training with GPU and Amazon DCV for monitoring/evaluation. Use this README as a bridge: high-level usage and structure here; detailed infrastructure/deployment in `infra/README.md`.
+Fine-tune GR00T N1.6 on demonstration datasets with AWS Batch, then evaluate
+checkpoints using the shared DCV workstation.
 
 ## Links
 
-- Component docs (this): [README.md](README.md)
-- Infrastructure and deployment: [infra/README.md](infra/README.md)
-- Workflow scripts: [run_finetune_workflow.sh](run_finetune_workflow.sh), [finetune_gr00t.py](finetune_gr00t.py), [so101_modality_config.py](so101_modality_config.py)
+- [Shared training and job guide](../README.md)
+- [Infrastructure and deployment](../infra/README.md)
+- [N1.6 deployment and evaluation workflow](SKILL.md)
+- [Environment variables](env.example) and [SO-101 modality configuration](so101_modality_config.py)
+- [Observation/response format](../references/eval-format.md) and [troubleshooting](../references/troubleshooting.md)
 
 ## Deployment
 
-See [infra/README.md](infra/README.md).
+Follow the [shared prerequisites](../infra/README.md#prerequisites), then select
+this version when deploying from the repository root:
 
-## Module Structure
-
-```text
-training/gr00t/
-├── README.md                  # GR00T training overview
-├── Dockerfile                 # Training container (N1.6, NGC base)
-├── build_container.sh         # Build/test/push helper
-├── env.example                # Example environment variables
-├── finetune_gr00t.py          # GR00T N1.6 training script
-├── so101_modality_config.py   # SO-ARM101 modality config for N1.6
-├── run_finetune_workflow.sh   # Entrypoint: dataset, auth, uploads
-└── infra/                     # AWS CDK stacks for Batch and DCV
-    ├── README.md              # Deployment guide (paths 1–3, troubleshooting)
-    ├── app.py
-    ├── batch_stack.py
-    ├── dcv_stack.py
-    ├── configure_dcv_instance.sh
-    ├── requirements.txt
-    ├── cdk.json               # Context (VPC/EFS/SG IDs) when importing existing resources
-    └── architecture.drawio.png
+```bash
+cd training/gr00t/infra
+cdk deploy IsaacGr00tBatchStack IsaacLabDcvStack --context build_target=n16
 ```
+
+Retain `build_target=n16` on subsequent deployments of either stack. The
+DCV stack depends on Batch, whose default build target is N1.5. The workstation
+uses the same IsaacLab container for all three GR00T training versions.
+
+This directory contains the version's Dockerfile, build/workflow scripts,
+`env.example`, modality configuration and deployment skill. Infrastructure is
+shared in [`../infra/`](../infra/); workstation code is in
+[`../../../workstation/`](../../../workstation/).
 
 ## Submitting Jobs
 
-After deploying the infrastructure (see [infra/README.md](infra/README.md)), submit training jobs to AWS Batch:
+Use the [shared Batch job instructions](../README.md#submitting-jobs) after
+building the N1.6 image. For N1.6, use `GLOBAL_BATCH_SIZE` in place of the
+N1.5 `BATCH_SIZE` setting. The default modality configuration is
+`/workspace/scripts/so101_modality_config.py`.
 
-**AWS CLI:**
-```bash
-aws batch submit-job \
-  --job-name "IsaacGr00tFinetuning" \
-  --job-queue "IsaacGr00tJobQueue" \
-  --job-definition "IsaacGr00tJobDefinition"
-```
-
-**With custom environment variables:**
-```bash
-aws batch submit-job \
-  --job-name "IsaacGr00tFinetuning" \
-  --job-queue "IsaacGr00tJobQueue" \
-  --job-definition "IsaacGr00tJobDefinition" \
-  --container-overrides 'environment=[
-    {name=HF_DATASET_ID,value=lerobot/your-dataset},
-    {name=MAX_STEPS,value=6000},
-    {name=SAVE_STEPS,value=2000},
-    {name=MODALITY_CONFIG_PATH,value=/workspace/scripts/so101_modality_config.py}
-  ]'
-```
-
-**Multi-GPU training (e.g. 4 GPUs with g6e.12xlarge):**
-```bash
-aws batch submit-job \
-  --job-name "IsaacGr00tFinetuning" \
-  --job-queue "IsaacGr00tJobQueue" \
-  --job-definition "IsaacGr00tJobDefinition" \
-  --container-overrides '{
-    "environment": [
-      {"name":"NUM_GPUS","value":"4"},
-      {"name":"GLOBAL_BATCH_SIZE","value":"64"},
-      {"name":"DATALOADER_NUM_WORKERS","value":"2"}
-    ],
-    "resourceRequirements": [
-      {"type":"GPU","value":"4"},
-      {"type":"VCPU","value":"48"},
-      {"type":"MEMORY","value":"393216"}
-    ]
-  }'
-```
-
-> [!IMPORTANT]
-> **Multi-GPU Shared Memory**: When using multiple GPUs, you may need to reduce `DATALOADER_NUM_WORKERS` (from default of 4) to avoid shared memory exhaustion. In the provided [batch stack](infra/batch_stack.py), the job definition sets shared memory to 64GB, which is sufficient with reduced workers. Alternatively, you can set the shared memory size to a larger value that your selected instances can support in the job definition. For example with a g6e.12xlarge instance:
-> ```python
-> ...
-> linux_parameters=batch.LinuxParameters(
->     ...
->     shared_memory_size=Size.gibibytes(384),
->     ...
-> )
-> ...
-> ```
-
-**AWS Console:**
-1. Go to AWS Batch → Jobs → Submit new job
-2. Select `IsaacGr00tJobDefinition` and `IsaacGr00tJobQueue`
-3. Add environment variables and select the number of GPUs you want to use as needed
-4. Submit the job
-
-> [!NOTE]
-> If you use a custom dataset in [LerobotDataset:v3.0 format](https://huggingface.co/blog/lerobot-datasets-v3), you need to first convert it back to v2.1. LerobotDataset:v3.0 support is coming soon.
-
-**Monitor progress:**
-```bash
-# Check status
-aws batch describe-jobs --jobs <JOB_ID>
-
-# Stream logs (once RUNNING)
-aws logs tail /aws/batch/job --follow \
-  --log-stream-names "$(aws batch describe-jobs --jobs <JOB_ID> \
-  --query 'jobs[0].container.logStreamName' --output text)"
-```
-
-> Default: 6000 steps (~2 hours on g6e.4xlarge using the provided dataset). Checkpoints saved every 2000 steps at `/mnt/efs/gr00t/checkpoints/<JOB_ID>/` (each job gets its own subdirectory).
+Training defaults to 6000 steps and saves every 2000 steps under
+`/mnt/efs/gr00t/checkpoints/<JOB_ID>/`. See the shared guide for dataset format,
+GPU/shared-memory sizing and CloudWatch job logs.
 
 ## Loss Curve Visualization (W&B Offline)
 
@@ -124,7 +51,7 @@ Batch container exits. No server is needed during training.
 
 1. **Start the W&B local server** on the DCV instance:
 
-       ssh ubuntu@<DCV_IP>
+       ssh 'ubuntu@<DCV_IP>'
        docker run -d --name wandb-local -p 8080:8080 -v wandb-data:/vol wandb/local:latest
 
 2. **Create a local account** at `http://<DCV_IP>:8080` and generate an API key
@@ -133,9 +60,9 @@ Batch container exits. No server is needed during training.
 3. **Sync offline runs** from EFS into the local server:
 
        export WANDB_BASE_URL=http://localhost:8080
-       export WANDB_API_KEY=<your-local-api-key>
+       export WANDB_API_KEY='<your-local-api-key>'
        source ~/.venv/bin/activate
-       wandb sync /mnt/efs/gr00t/checkpoints/<JOB_ID>/wandb/offline-run-*
+       wandb sync '/mnt/efs/gr00t/checkpoints/<JOB_ID>/wandb/'offline-run-*
 
 4. **View loss curves** at `http://<DCV_IP>:8080` in your browser.
 
@@ -145,36 +72,19 @@ Batch container exits. No server is needed during training.
 
 ### Online mode (optional)
 
-To log directly to a W&B server during training, override the defaults:
-
-```bash
-aws batch submit-job ... --container-overrides '{
-  "environment": [
-    {"name": "WANDB_MODE", "value": "online"},
-    {"name": "WANDB_BASE_URL", "value": "http://<DCV_PRIVATE_IP>:8080"},
-    {"name": "WANDB_API_KEY", "value": "<your-local-api-key>"}
-  ]
-}'
-```
-
-Use the DCV instance's **private IP** since Batch jobs run in the same VPC.
+Set `WANDB_MODE=online`, `WANDB_BASE_URL` and `WANDB_API_KEY` in the job's
+container overrides. Use the DCV instance's private IP for Batch-to-server
+traffic. Follow the [W&B workflow](SKILL.md#phase-7a-visualize-training-metrics-wb)
+for server setup and access.
 
 ## Evaluation
 
 ### Open-loop evaluation
 
-Run open-loop evaluation against a held-out dataset to compute action prediction
-metrics (MSE, cosine similarity). This requires a checkpoint and a dataset with
-`stats.json`:
-
-```bash
-# On DCV instance (inside the training container)
-python -m gr00t.eval.robot_eval \
-  --model-path /mnt/efs/gr00t/checkpoints/<JOB_ID>/checkpoint-6000 \
-  --embodiment-tag new_embodiment \
-  --dataset-path /path/to/eval-dataset \
-  --modality-config-path /workspace/scripts/so101_modality_config.py
-```
+Start the policy server below, then follow the
+[open-loop evaluation workflow](SKILL.md#phase-8a-open-loop-evaluation-optional)
+to prepare the dataset metadata and run `gr00t.eval.open_loop_eval`. It reports
+MSE and MAE against the selected dataset.
 
 ### Closed-loop evaluation (policy server)
 
@@ -184,14 +94,14 @@ On the DCV instance:
 ```bash
 # Authenticate to ECR (instance profile provides credentials)
 aws ecr get-login-password --region us-west-2 | \
-  docker login --username AWS --password-stdin <ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com
+  docker login --username AWS --password-stdin '<ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com'
 
 # Pull the training image (contains gr00t eval server)
-docker pull <ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com/gr00t-finetune:latest
+docker pull '<ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com/gr00t-finetune:latest'
 
 # Start the policy server
-CHECKPOINT_PATH=/mnt/efs/gr00t/checkpoints/<JOB_ID>/checkpoint-6000
-ECR_URI=<ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com/gr00t-finetune:latest
+CHECKPOINT_PATH='/mnt/efs/gr00t/checkpoints/<JOB_ID>/checkpoint-6000'
+ECR_URI='<ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com/gr00t-finetune:latest'
 docker run --gpus all -d \
   --name gr00t-policy-server \
   --shm-size=8g \
@@ -199,16 +109,16 @@ docker run --gpus all -d \
   --entrypoint /bin/sh \
   -v "$CHECKPOINT_PATH:/workspace/checkpoint" \
   $ECR_URI \
-  -c '/workspace/gr00t-repo/.venv/bin/python gr00t/eval/run_gr00t_server.py \
-    --model_path /workspace/checkpoint \
-    --embodiment_tag NEW_EMBODIMENT \
+  -c 'cd /workspace/gr00t-repo && python3 -m gr00t.eval.run_gr00t_server \
+    --model-path /workspace/checkpoint \
+    --embodiment-tag NEW_EMBODIMENT \
     --host 0.0.0.0'
 ```
 
 > [!IMPORTANT]
-> - Use `--entrypoint /bin/sh` — the NGC base image's `/usr/bin/bash` is broken.
+> - Use `--entrypoint /bin/sh` for the documented container command.
 > - The server CLI expects **uppercase** `NEW_EMBODIMENT` (tyro parses enum names, not values).
-> - Pass `--host 0.0.0.0` to allow remote clients. The default is `127.0.0.1` (localhost only).
+> - `--host 0.0.0.0` listens on all container interfaces; control access with the workstation network settings.
 
 Ensure the DCV security group allows inbound TCP 5555 from the client IP. Clients send observations as msgpack-serialized numpy arrays over ZMQ REQ/REP. See the [SKILL.md](SKILL.md) evaluation section for the full observation/response format specification.
 
@@ -245,15 +155,10 @@ run-isaaclab.sh
     --enable_cameras
 ```
 
-> [!WARNING]
-> **LeIsaac N1.6 language key bug**: The `Gr00t16ServicePolicyClient` at the pinned commit
-> sends the wrong language key (`annotation.human.task_description` instead of
-> `annotation.human.action.task_description`). This causes a cryptic `KeyError: 0` during
-> evaluation. `run-isaaclab.sh` auto-patches this after install. If you installed leisaac
-> manually, see the troubleshooting section in [SKILL.md](SKILL.md).
-
-See [SKILL.md](SKILL.md) Phase 8a for detailed setup instructions, troubleshooting,
-and the observation/response format reference.
+The pinned LeIsaac client uses `annotation.human.task_description`, matching
+this sample's SO-101 configuration. See the shared
+[format reference](../references/eval-format.md) for the request shape and
+[SKILL.md](SKILL.md#phase-8b-closed-loop-smoke-test-headless) for the full simulation workflow.
 
 ## Configuration (env vars)
 
