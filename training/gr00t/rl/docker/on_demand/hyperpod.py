@@ -34,6 +34,12 @@ def group_request(detail, count):
     image = detail.get("DesiredImageId") or detail.get("CurrentImageId")
     if image:
         request["ImageId"] = image
+    kubernetes = detail.get("KubernetesConfig")
+    if kubernetes is not None:
+        request["KubernetesConfig"] = {
+            name: copy.deepcopy(kubernetes.get("Desired" + name, kubernetes.get("Current" + name, default)))
+            for name, default in (("Labels", {}), ("Taints", []))
+        }
     return request
 
 
@@ -96,8 +102,11 @@ class HyperPod:
             raise StoreError("This mode supports on-demand capacity, not reserved training plans")
         if detail.get("MinCount", 0) != 0:
             raise StoreError("Instance-group minimum must allow scale-to-zero")
-        labels = detail.get("KubernetesConfig", {}).get("Labels", {})
-        if labels.get("node-role") != group:
+        kubernetes = detail.get("KubernetesConfig", {})
+        current_labels = kubernetes.get("CurrentLabels", {})
+        desired_labels = kubernetes.get("DesiredLabels", current_labels)
+        if (desired_labels.get("node-role") != group
+                or (detail["CurrentCount"] and current_labels.get("node-role") != group)):
             raise StoreError("Instance-group role labels do not match the deployment")
 
     def wait(self, group, count, deadline, *, ready=None, aborted=None):

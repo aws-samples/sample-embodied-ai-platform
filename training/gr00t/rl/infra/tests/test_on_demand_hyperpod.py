@@ -43,7 +43,9 @@ class Service:
             "CurrentImageId": "ami-0123456789abcdef0", "DesiredImageId": "ami-0123456789abcdef0",
             "ExecutionRole": ROLE,
             "LifeCycleConfig": {"SourceS3Uri": "s3://example-bucket/lifecycle", "OnCreate": "on_create.sh"},
-            "KubernetesConfig": {"Labels": {"node-role": name}},
+            "KubernetesConfig": {"CurrentLabels": {"node-role": name},
+                                 "DesiredLabels": {"node-role": name},
+                                 "CurrentTaints": [], "DesiredTaints": []},
         }
 
     def describe_cluster(self, **request):
@@ -91,6 +93,7 @@ class HyperPodContracts(unittest.TestCase):
         self.assertEqual(group["ImageId"], self.settings["image_id"])
         self.assertEqual(group["ExecutionRole"], ROLE)
         self.assertEqual(group["LifeCycleConfig"]["OnCreate"], "on_create.sh")
+        self.assertEqual(group["KubernetesConfig"], {"Labels": {"node-role": "learner"}, "Taints": []})
         self.assertNotIn("CurrentCount", group)
         self.assertEqual(self.service.response["InstanceGroups"][1]["TargetCount"], 2)
 
@@ -161,6 +164,23 @@ class HyperPodContracts(unittest.TestCase):
         request = {"ClusterName": ARN,
                    "InstanceGroups": [group_request(self.service.response["InstanceGroups"][0], 0)]}
         validate_parameters(request, shape)
+
+    def test_response_fixture_matches_describe_model(self):
+        from botocore.session import get_session
+        from botocore.validate import validate_parameters
+        model = get_session().get_service_model("sagemaker")
+        shape = model.operation_model("DescribeCluster").output_shape.members["InstanceGroups"].member
+        validate_parameters(self.service.response["InstanceGroups"][0], shape)
+
+    def test_desired_empty_taints_are_preserved(self):
+        detail = self.service.response["InstanceGroups"][0]
+        detail["KubernetesConfig"]["CurrentTaints"] = [
+            {"Key": "old", "Value": "true", "Effect": "NoSchedule"}]
+        request = group_request(detail, 0)
+        self.assertEqual(request["KubernetesConfig"]["Taints"], [])
+        detail["KubernetesConfig"]["DesiredLabels"] = {}
+        with self.assertRaises(StoreError):
+            self.backend.compatible(detail, "learner")
 
 
 if __name__ == "__main__":
