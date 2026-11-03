@@ -1,0 +1,15 @@
+{
+  "commit": "649e7579775997ade74efff33a7c23e90c61e60a",
+  "files": {
+    "rlinf/data/embodied_io_struct.py": "b667391095bb77cd9b2e105c1e77b1188934ff1b7138b6aad751d0eeaa844532",
+    "rlinf/workers/env/env_worker.py": "39f360891d701fdc2131cf03fd78e07790fdace121483b18f508ca913619ad08",
+    "rlinf/workers/rollout/hf/huggingface_worker.py": "bc906e89c7bb23db036f9214f3294db618cc5bb8518364742535305f6032de57",
+    "rlinf/workers/actor/fsdp_actor_worker.py": "34491ab9b755f6e357be3bb60a9b134e0d5a4756434ccce0d591dcbb9bd1698a",
+    "rlinf/hybrid_engines/fsdp/fsdp_model_manager.py": "b4114a6450293cd981a93dda4e2cf33eabadbe62280043fe40b23e769061a8a2",
+    "rlinf/hybrid_engines/fsdp/strategy/base.py": "22cd071a988ca9833a694885ce1e1b7b41a2a811d62fa1bccf8f05829c0b864b",
+    "rlinf/hybrid_engines/fsdp/strategy/checkpoint.py": "498052ef5761d55659c54198ebef99cbea7ece7b75085d309d2b3766bede770f",
+    "rlinf/scheduler/cluster/cluster.py": "72cd3ea57ec9c2d29036231a694ae18c63ed218f8f4da3d398bb67eb4c8bdb44",
+    "rlinf/scheduler/cluster/node.py": "801febac8f0afd7cc51151154bb1d6705e3a4c7175611197672f2463c85d26d2",
+    "rlinf/scheduler/placement/placement.py": "775989eff31ab8a9a73cb9a4285cf80d8d0cc4379548e6bccd5bdc698752ebaa"
+  }
+}
