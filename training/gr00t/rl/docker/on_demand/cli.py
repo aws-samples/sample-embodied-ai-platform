@@ -10,6 +10,7 @@ import time
 import uuid
 
 from .config import fingerprint_inputs, validate_request, validate_training_config, verify_upstream
+from .aws_sdk import contract as sdk_contract
 from .controller import Controller, SubprocessPhases, request_stop, stop_phase
 from .hyperpod import HyperPod
 from .store import Store, StoreError, publish_json
@@ -39,6 +40,7 @@ def compose_training_config(config_dir, rlinf):
 def prepare_spec(args, settings):
     from omegaconf import OmegaConf, open_dict
 
+    sdk = sdk_contract()
     limits = {
         "work_seconds": args.work_seconds, "acquire_seconds": args.acquire_seconds,
         "phase_seconds": args.phase_seconds, "cleanup_seconds": args.cleanup_seconds,
@@ -76,6 +78,7 @@ def prepare_spec(args, settings):
     validate_training_config(training, settings["learner_gpus"], settings["rollout_workers"])
     return {
         "run_id": args.run_id, "run_directory": str(directory), "steps": args.steps,
+        "aws_sdk": sdk,
         "cluster_arn": settings["cluster_arn"], "capacity": {**settings, "poll_seconds": args.poll_seconds},
         "image_uri": settings["image_uri"], "training": training,
         "learner_gpus": settings["learner_gpus"], "rollout_workers": settings["rollout_workers"],
@@ -92,6 +95,7 @@ def prepare_spec(args, settings):
 
 
 def capacity_client(settings):
+    sdk_contract()
     import boto3
     from botocore.config import Config
     session = boto3.Session(region_name=settings["region"])

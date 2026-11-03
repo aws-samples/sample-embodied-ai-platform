@@ -103,7 +103,9 @@ RUN /isaac-sim/python.sh -m pip install --no-cache-dir "lightwheel-sdk==1.0.3" \
     && /isaac-sim/python.sh -c "from lightwheel_sdk.loader import object_loader; print('lightwheel_sdk import OK (object_loader present)')"
 
 # AWS utilities
-RUN /isaac-sim/python.sh -m pip install --no-cache-dir awscli boto3
+# HyperPod lifecycle control needs the current instance-group/AMI API fields.
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir \
+    awscli==1.46.2 boto3==1.43.123 botocore==1.43.123
 
 # Importing Ray alone does not exercise its agents. This catches generated
 # protobuf/runtime incompatibilities before the image reaches a GPU node.
