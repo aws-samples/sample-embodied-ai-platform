@@ -50,6 +50,17 @@ class ConfigurationContracts(unittest.TestCase):
     def test_minimal_profile_is_valid(self):
         self.assertEqual(validate_training_config(self.config(), 4, 2)["environments"], 4)
 
+    def test_short_smoke_still_contains_a_complete_optimizer_batch(self):
+        from on_demand.cli import parser
+        args = parser().parse_args(["run", "--run-id", "smoke"])
+        self.assertIsNone(args.rollout_rounds)
+        cfg = self.config()
+        cfg["algorithm"]["rollout_epoch"] = 2
+        self.assertEqual(validate_training_config(cfg, 4, 2)["rounds"], 2)
+        cfg["algorithm"]["rollout_epoch"] = 1
+        with self.assertRaises(StoreError):
+            validate_training_config(cfg, 4, 2)
+
     def test_nonfinite_phase_metrics_cannot_be_published(self):
         from on_demand.phase import plain_metrics
         self.assertEqual(plain_metrics({"loss": 0.25}), {"loss": 0.25})

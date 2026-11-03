@@ -71,6 +71,10 @@ def prepare_spec(args, settings):
         cfg.env.train.total_num_envs = int(settings["rollout_workers"]) * int(settings["envs_per_worker"])
         cfg.runner.max_epochs = args.steps
         cfg.runner.val_check_interval = -1
+        if args.rollout_rounds is not None:
+            if args.rollout_rounds < 1:
+                raise StoreError("rollout-rounds must be positive")
+            cfg.algorithm.rollout_epoch = args.rollout_rounds
         cfg.runner.logger.log_path = str(directory / "logs")
         if settings.get("task_description"):
             cfg.env.train.init_params.task_description = settings["task_description"]
@@ -191,6 +195,8 @@ def parser():
     run.add_argument("--settings", default="/opt/gr00t-runtime/on_demand/deployment.json")
     run.add_argument("--run-id", required=True)
     run.add_argument("--steps", type=int, default=2)
+    run.add_argument("--rollout-rounds", type=int,
+                     help="Override collection rounds per update; must still satisfy batch divisibility")
     run.add_argument("--model-path")
     run.add_argument("--work-seconds", type=int, default=21600)
     run.add_argument("--hard-deadline-epoch", type=int,
