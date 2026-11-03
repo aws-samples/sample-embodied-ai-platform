@@ -73,6 +73,11 @@ Context parameters:
                           set 2 for one-NAT-per-AZ resilience)
   resource_profile      - EKS-family training: full (default) or small-node. Small uses
                           four L40S learner GPUs, two rollout nodes, one PPO step and save interval one.
+  learner_lifecycle     - HyperPod train only: always-on (default) or experimental on-demand.
+                          On-demand adds a CPU Ray head and starts both GPU groups at zero;
+                          use the separate controller described in runbooks/on-demand-ppo-learner.md.
+  control_node_ami_release - Explicit matching EKS AL2023 STANDARD release for the CPU
+                          head, required with learner_lifecycle=on-demand.
   max_epochs            - EKS-family train only. Bound the run to N global_steps (default: entrypoint's 1000). The default save interval is two; this limits steps, not resource lifetime.
   "mode"                - "train" (default) or "eval" — routes the EKS backend to training or standalone eval
   "eval_ckpt"           - Full path to actor checkpoint (.pt) for mode=eval; ignored for mode=train
@@ -350,6 +355,8 @@ elif compute_backend == "hyperpod-eks":
         image_uri=app.node.try_get_context("image_uri"),
         resource_profile=app.node.try_get_context("resource_profile") or "full",
         train_run_id=app.node.try_get_context("train_run_id"),
+        learner_lifecycle=app.node.try_get_context("learner_lifecycle") or "always-on",
+        control_node_ami_release=app.node.try_get_context("control_node_ami_release"),
         max_epochs=app.node.try_get_context("max_epochs"),
         num_rollout_workers=(int(app.node.try_get_context("num_rollout_workers"))
                              if app.node.try_get_context("num_rollout_workers") is not None else None),

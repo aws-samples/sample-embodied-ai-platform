@@ -4,6 +4,12 @@ The platform runs GR00T N1.5 post-training with RLinf and Isaac Sim. It separate
 image/data preparation from compute, and separates policy learning from
 simulation rollout. The [README](README.md) contains deployment commands.
 
+The default lifecycle keeps the learner allocated throughout training. An
+experimental [on-demand learner](runbooks/on-demand-ppo-learner.md) uses a
+persistent CPU Ray head, durable rollout batches and full-state checkpoint
+restoration to release the HyperPod learner between updates. Its offline
+contracts are tested; GPU behavior and economic benefit need live qualification.
+
 ## End-to-end workflow
 
 ```mermaid

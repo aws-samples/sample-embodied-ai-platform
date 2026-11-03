@@ -23,7 +23,9 @@ def plain_metrics(value):
         number = float(value)
     except (ValueError, TypeError):
         return str(value)
-    return number if math.isfinite(number) else None
+    if not math.isfinite(number):
+        raise StoreError("A phase reported non-finite metrics; refusing checkpoint publication")
+    return number
 
 
 def environment():

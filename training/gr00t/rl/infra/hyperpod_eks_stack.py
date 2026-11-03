@@ -39,6 +39,7 @@ from aws_cdk import (
 )
 from constructs import Construct
 from eval_runtime import EvalRuntime
+from on_demand_runtime import OnDemandRuntime
 import eks_platform
 from eks_platform import KUBECTL_LAYERS
 import platform_config
@@ -96,6 +97,8 @@ class HyperPodEKSStack(Stack):
         resource_profile: str = "full",
         train_run_id: str = None,
         max_epochs: str = None,
+        learner_lifecycle: str = "always-on",
+        control_node_ami_release: str = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -104,6 +107,13 @@ class HyperPodEKSStack(Stack):
         if mode not in ("train", "eval"):
             raise ValueError(f"Unknown mode: {mode}. Expected 'train' or 'eval'.")
         is_eval = mode == "eval"
+        if learner_lifecycle not in ("always-on", "on-demand"):
+            raise ValueError("learner_lifecycle must be always-on or on-demand")
+        on_demand = learner_lifecycle == "on-demand"
+        if on_demand and (is_eval or training_plan_arn):
+            raise ValueError("on-demand learner requires training without a reserved training plan")
+        if on_demand and not control_node_ami_release:
+            raise ValueError("on-demand learner requires an explicit control_node_ami_release")
         import resource_profiles
         import re
         if train_run_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", train_run_id):
@@ -118,6 +128,14 @@ class HyperPodEKSStack(Stack):
             profile.rollout_workers if resource_profile == "small-node" else 8)
         if num_rollout_workers < 1:
             raise ValueError("num_rollout_workers must be positive")
+        if on_demand:
+            if num_rollout_workers > 16:
+                raise ValueError("on-demand learner supports at most 16 rollout workers")
+            envs_per_worker = envs_per_worker or ("2" if resource_profile == "small-node" else "8")
+            if not str(envs_per_worker).isdigit() or int(envs_per_worker) < 1:
+                raise ValueError("on-demand envs_per_worker must be positive")
+            if val_check_interval and int(val_check_interval) > 0:
+                raise ValueError("on-demand learner uses separate checkpoint evaluation")
         if resource_profile == "small-node":
             if is_eval:
                 raise ValueError("small-node is a PPO training profile; use full for evaluation")
@@ -709,7 +727,8 @@ class HyperPodEKSStack(Stack):
         learner_group = sagemaker.CfnCluster.ClusterInstanceGroupProperty(
             instance_group_name=head_group_name,
             instance_type=head_instance_type,
-            instance_count=1,
+            instance_count=0 if on_demand else 1,
+            min_instance_count=0 if on_demand else None,
             execution_role=hyperpod_execution_role.role_arn,
             life_cycle_config=lifecycle_config,
             on_start_deep_health_checks=DEEP_HEALTH_CHECKS,
@@ -742,7 +761,8 @@ class HyperPodEKSStack(Stack):
         rollout_group = sagemaker.CfnCluster.ClusterInstanceGroupProperty(
             instance_group_name="rollout",
             instance_type=rollout_instance_type,
-            instance_count=num_rollout_workers,
+            instance_count=0 if on_demand else num_rollout_workers,
+            min_instance_count=0 if on_demand else None,
             execution_role=hyperpod_execution_role.role_arn,
             life_cycle_config=lifecycle_config,
             on_start_deep_health_checks=DEEP_HEALTH_CHECKS,
@@ -795,7 +815,11 @@ class HyperPodEKSStack(Stack):
             # HyperPod nodes need the EKS cluster reachable and the access entry present
             # before they can register.
             hyperpod_cluster.node.add_dependency(hyperpod_access_entry)
-            hyperpod_cluster.node.add_dependency(cluster)
+            # The on-demand head's scoped IAM policy references the HyperPod ARN.
+            # Its EKS ARN/access entry already establish the required cluster
+            # dependency; a blanket construct dependency would create a cycle.
+            if not on_demand:
+                hyperpod_cluster.node.add_dependency(cluster)
             # TEARDOWN-RACE FIX: make the cluster depend on the VPC/ENI policy so
             # CFN deletes the cluster (and its async ENI cleanup) BEFORE removing the
             # ec2:Delete* permissions. Without this, CFN removed the policy first and the
@@ -902,9 +926,30 @@ class HyperPodEKSStack(Stack):
             gate_timeout=eval_start_gate_timeout,
             run_id=eval_run_id, bucket=s3_data_bucket, image=image_uri, backend="hyperpod-eks",
         )
+        on_demand_runtime = OnDemandRuntime(
+            self, cluster, training_ns, enabled=on_demand, subnet=fsx_subnet,
+            control_node_ami_release=control_node_ami_release,
+            kubernetes_version=kubernetes_version,
+            hyperpod_cluster=hyperpod_cluster, hyperpod_role=hyperpod_execution_role,
+            settings={
+                "image_uri": image_uri, "image_id": hyperpod_ami_id,
+                "learner_instance_type": learner_instance_type,
+                "rollout_instance_type": rollout_instance_type,
+                "learner_gpus": profile.learner_gpus,
+                "rollout_workers": num_rollout_workers,
+                "envs_per_worker": int(envs_per_worker or "8") if on_demand else None,
+                "micro_batch_size": profile.micro_batch_size,
+                "model_path": model_path or "/mnt/fsx/models/GR00T-N1.5-RL-Rheo-AssembleTrocar",
+                "task_description": task_description,
+            },
+        )
+
+        def configure_runtime(manifest):
+            return on_demand_runtime.configure(eval_runtime.configure(manifest))
+
         raycluster = cluster.add_manifest(
             "RayClusterTraining",
-            eval_runtime.configure({
+            configure_runtime({
                 "apiVersion": "ray.io/v1",
                 "kind": "RayCluster",
                 "metadata": {
@@ -1181,6 +1226,7 @@ class HyperPodEKSStack(Stack):
         raycluster.node.add_dependency(fsx_pvc)
         raycluster.node.add_dependency(training_ns)
         raycluster.node.add_dependency(entrypoint_cm)
+        on_demand_runtime.dependencies(raycluster, self._sg_egress_rules)
         # endregion
 
         # ==============================================================

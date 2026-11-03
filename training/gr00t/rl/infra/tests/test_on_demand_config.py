@@ -50,6 +50,13 @@ class ConfigurationContracts(unittest.TestCase):
     def test_minimal_profile_is_valid(self):
         self.assertEqual(validate_training_config(self.config(), 4, 2)["environments"], 4)
 
+    def test_nonfinite_phase_metrics_cannot_be_published(self):
+        from on_demand.phase import plain_metrics
+        self.assertEqual(plain_metrics({"loss": 0.25}), {"loss": 0.25})
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(StoreError):
+                plain_metrics({"training": [{"grad_norm": value}]})
+
     def test_rejects_changed_algorithm_or_incompatible_batch(self):
         for section, key, value in [("algorithm", "loss_type", "decoupled_actor_critic"),
                                      ("actor", "global_batch_size", 13),

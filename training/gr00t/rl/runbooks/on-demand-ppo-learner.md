@@ -1,0 +1,183 @@
+# Experimental on-demand PPO learner
+
+This opt-in HyperPod path releases the learner during synchronous rollout
+collection. A CPU Ray head stays available, trajectories are committed to FSx,
+and a newly allocated learner restores full training state to consume the batch.
+The default training path remains always on.
+
+**Qualification:** the artifact protocol, native CPU tensor/placement contracts,
+failure handling and infrastructure templates have offline tests. Real HyperPod
+zero-to-one transitions, GPU numerical equivalence and cost savings are not yet
+qualified. Start with a separately authorized, bounded small-profile test.
+
+## Lifecycle
+
+```mermaid
+flowchart LR
+    B["Bootstrap full training state"] --> R["Release learner"]
+    R --> C["Collect with committed policy"]
+    C --> D["Commit trajectories on FSx"]
+    D --> A["Acquire learner"]
+    A --> L["Restore and run native PPO"]
+    L --> S["Commit next full checkpoint"]
+    S --> R
+```
+
+Bootstrap is required once, including the value head and optimizer state. Each
+subsequent update restores model, optimizer, scheduler and per-rank random state.
+The payload retains actions, old log probabilities, bootstrap values, exact
+policy inputs and termination information. Native RLinf code computes masks,
+advantages and PPO updates.
+
+An interrupted update can be recomputed from its parent checkpoint. Immutable
+records prevent two committed state advances for one batch; they do not guarantee
+that an interrupted computation executes only once. Each collection starts new
+episodes. This is not mid-episode environment recovery or a bitwise reproduction
+of an uninterrupted always-on run.
+
+The initial implementation supports synchronous GR00T FSDP, one learner with
+four or eight GPUs, and up to 16 single-GPU rollout nodes. It rejects training
+plans, asynchronous PPO, actor CPU offload and in-training evaluation. Preserve
+the learner GPU count, image digest, model directory and configuration for a run.
+
+## Prepare a dedicated deployment
+
+Follow [HyperPod setup](../README.md#hyperpod-on-eks), including image and
+code/model staging, compatible GPU AMI, EKS version and subnet pins. The controller
+owns both `learner` and `rollout` groups. Do not switch the lifecycle of an active
+training deployment.
+
+```bash
+# From training/gr00t/rl/infra, with standard HyperPod inputs configured.
+export LEARNER_LIFECYCLE=on-demand
+export CONTROL_NODE_AMI_RELEASE='<verified EKS AL2023 STANDARD release>'
+export RESOURCE_PROFILE=small-node
+export LEARNER_INSTANCE_TYPE=ml.g6.24xlarge
+export NUM_ROLLOUT_WORKERS=2 ENVS_PER_WORKER=2
+unset TRAINING_PLAN_ARN
+./deploy-hyperpod-eks.sh
+```
+
+Review before adding `--execute`. This adds one `m7i.2xlarge` CPU node with an
+explicit EKS AMI release, Lustre client and a 200 GiB volume. Both GPU groups start
+at zero; deployment does not start PPO. The unified image is reused with the
+runtime mounted from a ConfigMap on every Ray pod.
+
+The CPU node, EKS, FSx and networking incur charges while retained. Zero GPU
+targets do not mean zero infrastructure cost. Verify the CPU image, Lustre mount
+and pod readiness before allocating GPUs.
+
+## Preview and arm the independent deadline
+
+Use the infrastructure Python environment on an operator host that remains
+available. Select the CPU head:
+
+```bash
+HEAD="$(kubectl get pods -n training \
+  -l ray.io/cluster=gr00t-rl-training,ray.io/node-type=head \
+  -o jsonpath='{.items[0].metadata.name}')"
+kubectl wait -n training --for=condition=Ready "pod/${HEAD}" --timeout=600s
+RUN_ID="ondemand-$(date -u +%Y%m%d-%H%M%S)"
+HARD_DEADLINE="$(( $(date +%s) + 21600 ))"
+kubectl exec -n training "$HEAD" -c ray-head -- \
+  /isaac-sim/python.sh -m on_demand.cli run \
+  --run-id "$RUN_ID" --steps 2 --hard-deadline-epoch "$HARD_DEADLINE"
+```
+
+The preview validates staged configuration without acquiring capacity. It
+requires the pinned synchronous RLinf interfaces. Shared RLinf/GR00T/workflow
+source and model metadata are hashed; changes during a run fail validation.
+
+Before execution, export the exact deployment identity and arm the external
+guard. Its credentials need `DescribeCluster`, `ListClusterNodes`, `UpdateCluster`
+and permission to pass the existing execution role.
+
+```bash
+GUARD_DIR="$(mktemp -d)"
+kubectl get configmap gr00t-on-demand-runtime -n training -o json \
+  | jq -r '.data["deployment.json"]' > "$GUARD_DIR/deployment.json"
+PYTHONPATH="$(cd ../docker && pwd)${PYTHONPATH:+:$PYTHONPATH}" \
+  nohup python3 -m on_demand.deadline_guard \
+    --settings "$GUARD_DIR/deployment.json" \
+    --deadline-epoch "$HARD_DEADLINE" --cleanup-seconds 3600 \
+    --receipt "$GUARD_DIR/armed.json" --execute \
+    > "$GUARD_DIR/guard.log" 2>&1 < /dev/null &
+GUARD_PID=$!
+for attempt in $(seq 1 30); do
+  test -s "$GUARD_DIR/armed.json" && break
+  kill -0 "$GUARD_PID" || break
+  sleep 1
+done
+test -s "$GUARD_DIR/armed.json" && cat "$GUARD_DIR/armed.json"
+```
+
+Continue only after the receipt identifies the intended cluster and deadline.
+The guard only releases the two GPU groups. It can operate without Ray or FSx;
+it does not delete the cluster, CPU node or storage.
+
+## Run and inspect
+
+```bash
+kubectl exec -n training "$HEAD" -c ray-head -- \
+  /isaac-sim/python.sh -m on_demand.cli run \
+  --run-id "$RUN_ID" --steps 2 --hard-deadline-epoch "$HARD_DEADLINE" --execute
+```
+
+The controller also arms a separate deadline process on the CPU head before
+allocation. It checks HyperPod counts, node status and Ray membership before each
+phase. Collection requires the learner to be absent. Pending capacity consumes
+the existing budget. Default work/acquisition/phase/cleanup limits are
+six/one/three/one hours.
+
+Artifacts live at `/mnt/fsx/rl-training/on-demand/<run-id>/`:
+
+| Path | Contents |
+|---|---|
+| `run.json` | Frozen configuration, source/metadata hashes, image and cluster identity |
+| `batches/`, `checkpoints/` | Immutable version records and parent linkage |
+| `objects/` | Trajectory parts, full checkpoints and phase metrics |
+| `attempts/` | Incomplete work retained for inspection |
+| `events.jsonl`, `logs/` | Controller transitions and native phase logs |
+| `result.json` | Completed steps, final artifact and release status |
+
+On success or failure, the controller attempts to release both GPU groups.
+Success requires the requested updates to be committed and release confirmed.
+`compute_released` refers to GPU groups, not the foundation. After a controller
+process loss, restart the same command with identical settings and deadline.
+A terminal failed run does not resume training; repeating it can only retry
+unconfirmed cleanup within the original cleanup budget.
+
+Do not start another run while the previous operator guard is armed. Let it
+finish at the deadline and check its `.result.json`, or, after independently
+confirming zero current/target nodes in both groups, stop that specific guard
+PID. An old guard must never be left to stop a later run.
+
+Keep FSx until required artifacts have exported to S3 and sizes/hashes have been
+checked. GPU release does not establish S3 export completion. All versions and
+failed attempts remain on FSx; there is no automatic retention cleanup. The
+per-artifact size limit rejects oversized publication after writing and is not
+a filesystem quota.
+
+## Qualification and performance
+
+Before treating this as a supported training mode, record:
+
+1. Empty-group creation and real `0 → 1 → 0 → 1` transitions with the chosen
+   AMI, including actual node removal and Ray membership.
+2. Two small PPO updates and a comparison of an identical saved batch through
+   always-on and restored GPU learners: losses, updated parameters, optimizer,
+   scheduler, masks and random state within defined tolerances.
+3. Failures before/after commit, during allocation, and loss of the CPU head.
+   Confirm bounded GPU release and no duplicate committed update.
+4. Collection, batch write/read, allocation, model-load, PPO-update and checkpoint
+   times, plus billed instance time for each role.
+
+Saved learner time must exceed provisioning, restore, serialization and retained
+CPU/storage overhead for the workload to benefit. Capacity may be unavailable
+after collection, extending rollout-node idle time. The offline tests establish
+neither speedup nor cost reduction.
+
+Run `python -m unittest discover -s tests -v` from `infra` with its requirements
+and the test dependency `PyYAML` installed. For native CPU adapter checks, also install the runtime's pinned Ray,
+PyTorch, Hydra and OmegaConf versions and set `RLINF_SOURCE` to the qualified
+synchronous RLinf checkout. These checks do not allocate AWS resources.

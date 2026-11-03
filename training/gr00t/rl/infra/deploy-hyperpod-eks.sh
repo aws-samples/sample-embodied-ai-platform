@@ -84,6 +84,17 @@ S3_DATA_BUCKET="${S3_DATA_BUCKET:-}"
 IMAGE_URI="${IMAGE_URI:-}"
 # Optional: Flexible Training Plan ARN for the p5 learner (reserved capacity).
 TRAINING_PLAN_ARN="${TRAINING_PLAN_ARN:-}"
+LEARNER_LIFECYCLE="${LEARNER_LIFECYCLE:-always-on}"
+CONTROL_NODE_AMI_RELEASE="${CONTROL_NODE_AMI_RELEASE:-}"
+case "$LEARNER_LIFECYCLE" in
+  always-on) ;;
+  on-demand)
+    [[ -n "$CONTROL_NODE_AMI_RELEASE" ]] || { echo "[FATAL] On-demand learning requires CONTROL_NODE_AMI_RELEASE." >&2; exit 2; }
+    [[ -z "$TRAINING_PLAN_ARN" ]] || { echo "[FATAL] On-demand learning does not use a training plan." >&2; exit 2; }
+    [[ "${MODE:-train}" == "train" ]] || { echo "[FATAL] On-demand learning requires MODE=train." >&2; exit 2; }
+    ;;
+  *) echo "[FATAL] LEARNER_LIFECYCLE must be always-on or on-demand." >&2; exit 2 ;;
+esac
 
 RESOURCE_PROFILE="${RESOURCE_PROFILE:-full}"
 TRAIN_RUN_ID="${TRAIN_RUN_ID:-}"
@@ -408,6 +419,10 @@ CDK_CONTEXT_ARGS=(
   --context "learner_instance_type=${LEARNER_INSTANCE_TYPE}"
   --context "mode=${MODE}"
 )
+if [[ "$LEARNER_LIFECYCLE" == "on-demand" ]]; then
+  CDK_CONTEXT_ARGS+=( --context "learner_lifecycle=on-demand" )
+  CDK_CONTEXT_ARGS+=( --context "control_node_ami_release=${CONTROL_NODE_AMI_RELEASE}" )
+fi
 if [[ -n "$ROLLOUT_SUBNET_IDS" ]]; then
   CDK_CONTEXT_ARGS+=( --context "rollout_subnet_ids=${ROLLOUT_SUBNET_IDS}" )
 fi
@@ -507,7 +522,11 @@ echo "    'missing required dependencies'. ~depends on node provisioning."
 # Report actual readiness, not just acceptance by CloudFormation. The evaluation
 # controller performs the bounded wait and owns teardown when invoked through it.
 say "STEP 8 — GPU readiness"
-if [[ "$EXECUTE" -eq 1 && "${HYPERPOD_DEFER_READINESS:-0}" != "1" ]]; then
+if [[ "$LEARNER_LIFECYCLE" == "on-demand" ]]; then
+  echo "    On-demand mode starts with both GPU groups at zero."
+  echo "    Training has not started. Preview the controller on the CPU head as described in:"
+  echo "    runbooks/on-demand-ppo-learner.md"
+elif [[ "$EXECUTE" -eq 1 && "${HYPERPOD_DEFER_READINESS:-0}" != "1" ]]; then
   _ready_rc=0
   python3 "${SCRIPT_DIR}/hyperpod_readiness.py" --region "$REGION" --mode "$MODE" \
     --head-gpus "$LEARNER_GPUS" \
