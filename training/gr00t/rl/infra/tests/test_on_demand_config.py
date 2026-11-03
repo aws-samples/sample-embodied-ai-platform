@@ -53,6 +53,7 @@ class ConfigurationContracts(unittest.TestCase):
     def test_rejects_changed_algorithm_or_incompatible_batch(self):
         for section, key, value in [("algorithm", "loss_type", "decoupled_actor_critic"),
                                      ("actor", "global_batch_size", 13),
+                                     ("env", "enable_offload", True),
                                      ("rollout", "pipeline_stage_num", 2),
                                      ("runner", "val_check_interval", 1)]:
             cfg = self.config()

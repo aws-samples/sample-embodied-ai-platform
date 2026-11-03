@@ -42,6 +42,8 @@ def validate_training_config(cfg, learner_gpus, rollout_workers):
         raise StoreError("Preserve the fixed-window training termination semantics")
     if actor.get("enable_offload") or actor["fsdp_config"].get("cpu_offload"):
         raise StoreError("Learner CPU offload is not part of this profile")
+    if cfg["env"].get("enable_offload"):
+        raise StoreError("Environment process offload is not part of this profile")
     integer_fields = {
         "environments": env["total_num_envs"], "horizon": env["max_steps_per_rollout_epoch"],
         "episode_limit": env["max_episode_steps"], "rounds": algorithm["rollout_epoch"],
@@ -88,6 +90,30 @@ def verify_upstream(path):
         source = Path(path) / relative
         if not source.is_file() or file_digest(source) != expected:
             raise StoreError(f"Unqualified RLinf source: {relative}; expected {PINNED_RLINF}")
+
+
+def fingerprint_inputs(roots):
+    """Freeze shared executable source and model/processor metadata for a run."""
+    files = {}
+    for root in roots:
+        root = Path(root)
+        if not root.is_dir():
+            raise StoreError(f"Required input directory is missing: {root}")
+        for path in sorted(root.rglob("*")):
+            if (path.suffix in {".py", ".json", ".yaml", ".yml"}
+                    and not any(part.startswith(".") for part in path.relative_to(root).parts)
+                    and path.is_file()):
+                if path.is_symlink():
+                    raise StoreError(f"Input source must not be a symlink: {path}")
+                files[str(path)] = file_digest(path)
+    if not files:
+        raise StoreError("Input provenance contains no source or metadata files")
+    return {"roots": list(map(str, roots)), "files": files}
+
+
+def verify_inputs(expected):
+    if fingerprint_inputs(expected["roots"]) != expected:
+        raise StoreError("Shared code or model metadata changed during the run")
 
 
 def phase_placement(nodes, phase, learner_gpus, rollout_workers):
