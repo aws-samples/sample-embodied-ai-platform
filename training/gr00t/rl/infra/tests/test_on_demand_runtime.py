@@ -149,12 +149,22 @@ class OnDemandRuntimeTests(unittest.TestCase):
                              for r in self.resources["false"].values()))
 
     def test_controller_policy_is_scoped_to_created_cluster(self):
-        statements = [s for r in self.resources["true"].values()
-                      if r["Type"] == "AWS::IAM::Policy"
-                      for s in r["Properties"]["PolicyDocument"]["Statement"]]
+        resources = self.resources["true"]
+        policy = next(r for name, r in resources.items()
+                      if r["Type"] == "AWS::IAM::Policy" and "OnDemandController" in name)
+        statements = policy["Properties"]["PolicyDocument"]["Statement"]
         statement = next(s for s in statements if "sagemaker:UpdateCluster" in s["Action"])
         self.assertEqual(statement["Resource"], {"Fn::GetAtt": ["HyperPodCluster", "ClusterArn"]})
         self.assertNotIn("sagemaker:DeleteCluster", statement["Action"])
+        eks_read = next(s for s in statements if s["Action"] == "eks:DescribeCluster")
+        cluster = resources["HyperPodCluster"]["Properties"]["Orchestrator"]["Eks"]["ClusterArn"]
+        self.assertEqual(eks_read["Resource"], cluster)
+        pass_role = next(s for s in statements if s["Action"] == "iam:PassRole")
+        self.assertEqual(pass_role["Condition"], {
+            "StringEquals": {"iam:PassedToService": "sagemaker.amazonaws.com"},
+        })
+        self.assertNotEqual(pass_role["Resource"], "*")
+        self.assertFalse(any(s["Resource"] == "*" for s in statements))
 
     def test_resource_dependency_graph_is_acyclic(self):
         for resources in self.resources.values():

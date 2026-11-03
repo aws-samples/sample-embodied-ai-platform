@@ -5,10 +5,11 @@ collection. A CPU Ray head stays available, trajectories are committed to FSx,
 and a newly allocated learner restores full training state to consume the batch.
 The default training path remains always on.
 
-**Qualification:** the artifact protocol, native CPU tensor/placement contracts,
-failure handling and infrastructure templates have offline tests. Real HyperPod
-zero-to-one transitions, GPU numerical equivalence and cost savings are not yet
-qualified. Start with a separately authorized, bounded small-profile test.
+**Qualification:** live checks cover the CPU head, empty HyperPod groups,
+rollout-node allocation and release, and FSx/S3 commits of test artifacts.
+End-to-end PPO with a released and reacquired learner, GPU numerical equivalence
+and cost savings remain unqualified. Use a bounded small-profile test before
+relying on this mode for training.
 
 ## Lifecycle
 
@@ -92,8 +93,10 @@ requires the pinned synchronous RLinf interfaces. Shared RLinf/GR00T/workflow
 source and model metadata are hashed; changes during a run fail validation.
 
 Before execution, export the exact deployment identity and arm the external
-guard. Its credentials need `DescribeCluster`, `ListClusterNodes`, `UpdateCluster`
-and permission to pass the existing execution role.
+guard. Its credentials need SageMaker `DescribeCluster`, `ListClusterNodes`
+and `UpdateCluster`, plus `eks:DescribeCluster` on the associated EKS cluster
+and permission to pass the existing execution role to SageMaker. HyperPod
+validates the EKS association when processing an update.
 
 ```bash
 GUARD_DIR="$(mktemp -d)"
@@ -183,7 +186,7 @@ Before treating this as a supported training mode, record:
 
 Saved learner time must exceed provisioning, restore, serialization and retained
 CPU/storage overhead for the workload to benefit. Capacity may be unavailable
-after collection, extending rollout-node idle time. The offline tests establish
+after collection, extending rollout-node idle time. These checks establish
 neither speedup nor cost reduction.
 
 Run `python -m unittest discover -s tests -v` from `infra` with its requirements

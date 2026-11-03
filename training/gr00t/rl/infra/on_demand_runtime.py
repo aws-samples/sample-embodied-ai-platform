@@ -51,6 +51,10 @@ class OnDemandRuntime:
                 actions=["sagemaker:DescribeCluster", "sagemaker:ListClusterNodes", "sagemaker:UpdateCluster"],
                 resources=[hyperpod_cluster.attr_cluster_arn],
             ))
+            # HyperPod validates its EKS association when processing UpdateCluster.
+            service_account.add_to_principal_policy(iam.PolicyStatement(
+                actions=["eks:DescribeCluster"], resources=[cluster.cluster_arn],
+            ))
             service_account.add_to_principal_policy(iam.PolicyStatement(
                 actions=["iam:PassRole"], resources=[hyperpod_role.role_arn],
                 conditions={"StringEquals": {"iam:PassedToService": "sagemaker.amazonaws.com"}},
