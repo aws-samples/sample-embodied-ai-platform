@@ -202,7 +202,7 @@ class Controller:
                 committed = self.store.load(kind, output)
                 group = "rollout" if name == "collect" else "learner"
                 count = self.store.spec["rollout_workers"] if group == "rollout" else 1
-                if (isinstance(exc, StoreError) or self.aborted()
+                if (isinstance(exc, StoreError) or self.aborted() or self.clock() >= deadline
                         or (committed is None and attempt_number + 1 >= self.max_attempts)):
                     raise
                 # Recycle only the phase's owned group before retry/continuation.

@@ -9,6 +9,7 @@ import time
 
 from .checkpoint import required_native_files
 from .config import partition, phase_config, verify_inputs, verify_upstream
+from .scheduler import create_cluster
 from .store import Store, StoreError, publish_json
 
 
@@ -66,7 +67,7 @@ def execute(spec, phase, version, attempt):
     import ray
     from omegaconf import OmegaConf
     from rlinf.config import validate_cfg
-    from rlinf.scheduler import Channel, Cluster
+    from rlinf.scheduler import Channel
     from rlinf.utils.metric_utils import compute_evaluate_metrics
     from rlinf.utils.placement import HybridComponentPlacement
     from .workers import CollectEnvWorker, CollectWorker, LearnWorker
@@ -81,8 +82,7 @@ def execute(spec, phase, version, attempt):
     if phase != "bootstrap" and parent is None:
         raise StoreError("The requested parent checkpoint is not committed")
     weights = parent["directory"] / "actor/model_state_dict/full_weights.pt" if phase == "collect" else None
-    Cluster.NAMESPACE = "gr00t_ondemand_" + Path(attempt).name
-    cluster = Cluster(num_nodes=0)
+    cluster = create_cluster("gr00t_ondemand_" + Path(attempt).name)
     nodes = observed_nodes(cluster)
     cfg = OmegaConf.create(phase_config(spec, nodes, phase, version, weights))
     cfg = validate_cfg(cfg)

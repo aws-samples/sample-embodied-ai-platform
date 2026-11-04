@@ -10,6 +10,8 @@
     "rlinf/hybrid_engines/fsdp/strategy/checkpoint.py": "498052ef5761d55659c54198ebef99cbea7ece7b75085d309d2b3766bede770f",
     "rlinf/scheduler/cluster/cluster.py": "72cd3ea57ec9c2d29036231a694ae18c63ed218f8f4da3d398bb67eb4c8bdb44",
     "rlinf/scheduler/cluster/node.py": "801febac8f0afd7cc51151154bb1d6705e3a4c7175611197672f2463c85d26d2",
-    "rlinf/scheduler/placement/placement.py": "775989eff31ab8a9a73cb9a4285cf80d8d0cc4379548e6bccd5bdc698752ebaa"
+    "rlinf/scheduler/placement/placement.py": "775989eff31ab8a9a73cb9a4285cf80d8d0cc4379548e6bccd5bdc698752ebaa",
+    "rlinf/scheduler/manager/manager.py": "dd6f4c720e308724d4d63c65d467ca0a4f432890c4b11981ef884a10efcd2fa7",
+    "rlinf/scheduler/manager/lock_manager.py": "a5bf02dbdeda1694ec48379581a8149bf459ddb3a5e28cccbccc38a9e4a32644"
   }
 }

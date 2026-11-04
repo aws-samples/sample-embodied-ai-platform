@@ -115,6 +115,23 @@ class ControllerContracts(unittest.TestCase):
         self.assertTrue(result["compute_released"])
         self.assertEqual(self.capacity.counts, {"learner": 0, "rollout": 0})
 
+    def test_phase_deadline_preserves_original_failure_without_retrying_capacity(self):
+        normal_wait = self.capacity.wait
+        def wait(group, count, deadline, **kwargs):
+            if self.clock() >= deadline:
+                raise TimeoutError("capacity deadline expired")
+            return normal_wait(group, count, deadline, **kwargs)
+        self.capacity.wait = wait
+        def phases(phase, version, attempt, deadline):
+            self.clock.sleep(deadline - self.clock())
+            raise TimeoutError("bootstrap deadline expired")
+        result = self.controller(phases).run()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("bootstrap deadline expired", result["error"])
+        self.assertNotIn("capacity deadline expired", result["error"])
+        self.assertTrue(result["compute_released"])
+        self.assertEqual(sum(count == 1 for _, count, _ in self.capacity.calls), 1)
+
     def test_no_watchdog_no_allocation(self):
         with self.assertRaises(StoreError):
             self.controller(arm=False).run()
