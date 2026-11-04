@@ -52,6 +52,21 @@ class EksCapacityBlockTemplates(unittest.TestCase):
         self.assertEqual(template["InstanceMarketOptions"]["MarketType"], "capacity-block")
         self.assertEqual(template["InstanceType"], "p5en.48xlarge")
 
+    def test_lustre_callbacks_remain_until_all_client_nodes_are_deleted(self):
+        rules = {name: value for name, value in self.resources.items()
+                 if name.startswith("OnDemandFsxClientIngress")}
+        self.assertEqual({(r["Properties"]["FromPort"], r["Properties"]["ToPort"])
+                          for r in rules.values()}, {(988, 988), (1018, 1023)})
+        for rule in rules.values():
+            self.assertEqual(rule["Type"], "AWS::EC2::SecurityGroupIngress")
+            self.assertEqual(rule["Properties"]["IpProtocol"], "tcp")
+            self.assertEqual(rule["Properties"]["SourceSecurityGroupId"],
+                             {"Fn::GetAtt": ["FsxLustreSG", "GroupId"]})
+            self.assertIn("GroupId", rule["Properties"])
+        for resource in self.resources.values():
+            if resource["Type"] == "AWS::EKS::Nodegroup":
+                self.assertTrue(set(rules) <= set(resource["DependsOn"]))
+
     def test_controller_mutations_target_only_two_created_nodegroups(self):
         policy = next(r for name, r in self.resources.items()
                       if r["Type"] == "AWS::IAM::Policy" and "OnDemandController" in name)

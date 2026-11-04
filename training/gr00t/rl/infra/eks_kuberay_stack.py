@@ -233,6 +233,16 @@ class EKSKubeRayStack(Stack):
             description="Lustre OST/MDT (self)",
         )
         fsx_sg_id = fsx_sg.attr_group_id
+        client_ingress = []
+        if on_demand:
+            for first, last in ((988, 988), (1018, 1023)):
+                client_ingress.append(ec2.CfnSecurityGroupIngress(
+                    self, f"OnDemandFsxClientIngress{first}",
+                    group_id=cluster.cluster_security_group_id,
+                    ip_protocol="tcp", from_port=first, to_port=last,
+                    source_security_group_id=fsx_sg_id,
+                    description="Lustre server callbacks to on-demand clients",
+                ))
         # endregion
 
         # ==============================================================
@@ -429,7 +439,7 @@ class EKSKubeRayStack(Stack):
         )
         for group in (learner_ng, eval_learner_ng, rollout_ng):
             if group is not None:
-                group.node.add_dependency(*core_addons)
+                group.node.add_dependency(*core_addons, *client_ingress)
         # endregion
 
         # ==============================================================
@@ -756,6 +766,8 @@ class EKSKubeRayStack(Stack):
                 "task_description": task_description,
             },
         )
+        for resource in on_demand_runtime.resources:
+            resource.node.add_dependency(*client_ingress)
         raycluster = cluster.add_manifest(
             "RayClusterTraining",
             on_demand_runtime.configure(eval_runtime.configure({
