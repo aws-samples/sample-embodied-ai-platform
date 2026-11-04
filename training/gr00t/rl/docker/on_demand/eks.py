@@ -1,8 +1,19 @@
 """Bounded scaling of dedicated EKS groups backed by one EC2 Capacity Block."""
+import re
 import time
 
 from .hyperpod import RETRYABLE, TRANSPORT_ERRORS
 from .store import StoreError
+
+
+def capacity_shortage(group):
+    """Recognize the actual EKS health report for transient EC2 capacity loss."""
+    issues = (group.get("health") or {}).get("issues") or []
+    return bool(issues) and all(
+        issue.get("code") == "AsgInstanceLaunchFailures"
+        and re.search(r"\bInsufficientInstanceCapacity\b", issue.get("message") or "")
+        for issue in issues
+    )
 
 
 class EksCapacityBlock:
@@ -128,11 +139,25 @@ class EksCapacityBlock:
                 group = self.group(role)
                 if count:
                     self.compatible(group, role)
-                allowed = ("ACTIVE", "UPDATING") if count else ("ACTIVE", "UPDATING", "DEGRADED")
-                if group["status"] not in allowed:
-                    raise StoreError("EKS node group cannot scale in state " + group["status"])
-                eligible = not count or role != "learner" or self.block_ready()
                 scaling = group["scalingConfig"]
+                # EKS can mark a correctly configured group DEGRADED while its
+                # ASG retries InsufficientInstanceCapacity. Continue observing
+                # that existing target within the same deadline. Other health
+                # failures still stop allocation, and this exception never
+                # permits changing the target of a degraded group.
+                waiting_for_capacity = (
+                    count and group["status"] == "DEGRADED"
+                    and scaling["desiredSize"] == count and scaling["minSize"] == 0
+                    and capacity_shortage(group)
+                )
+                allowed = ("ACTIVE", "UPDATING", "DEGRADED") if (
+                    not count or waiting_for_capacity) else ("ACTIVE", "UPDATING")
+                if group["status"] not in allowed:
+                    codes = [i.get("code", "unknown")
+                             for i in (group.get("health") or {}).get("issues") or []]
+                    raise StoreError(
+                        f"EKS node group cannot scale in state {group['status']}; health: {codes}")
+                eligible = not count or role != "learner" or self.block_ready()
                 settled = group["status"] in ("ACTIVE", "DEGRADED")
                 if (eligible and settled
                         and (scaling["desiredSize"] != count or scaling["minSize"] != 0)):

@@ -27,6 +27,10 @@ SETTINGS = {
     "node_ami_release": "1.35.7-20260903", "kubernetes_version": "1.35",
     "hard_deadline_epoch": 5000, "poll_seconds": 1,
 }
+CAPACITY_ISSUE = {
+    "code": "AsgInstanceLaunchFailures",
+    "message": "Could not launch On-Demand Instances. InsufficientInstanceCapacity - unavailable.",
+}
 
 
 class Clock:
@@ -195,6 +199,56 @@ class EksTests(unittest.TestCase):
         self.service.groups["learner"]["status"] = "DEGRADED"
         self.service.groups["learner"]["scalingConfig"]["desiredSize"] = 1
         self.assertEqual(self.backend.wait("learner", 0, 1003)["count"], 0)
+
+    def test_capacity_shortage_waits_for_actual_instances_despite_stale_health(self):
+        group = self.service.groups["rollout"]
+        group.update(status="DEGRADED", health={"issues": [CAPACITY_ISSUE]})
+        original = self.service.describe_instances
+        def acquire_later(**args):
+            if self.clock() < 1002:
+                return {"Reservations": []}
+            return original(**args)
+        self.service.describe_instances = acquire_later
+        readiness = []
+        def ready(role, count):
+            readiness.append((role, count))
+            return True
+        self.assertEqual(self.backend.wait("rollout", 2, 1010, ready=ready)["count"], 2)
+        self.assertEqual(self.clock(), 1002)
+        self.assertEqual(readiness, [("rollout", 2)])
+        self.assertFalse(self.service.calls)
+
+    def test_capacity_shortage_keeps_original_deadline(self):
+        self.service.groups["rollout"].update(
+            status="DEGRADED", health={"issues": [CAPACITY_ISSUE]})
+        self.service.describe_instances = lambda **args: {"Reservations": []}
+        with self.assertRaisesRegex(TimeoutError, "capacity deadline expired"):
+            self.backend.wait("rollout", 2, 1003)
+        self.assertEqual(self.clock(), 1003)
+        self.assertFalse(self.service.calls)
+
+    def test_degraded_unknown_or_mixed_health_prevents_allocation(self):
+        cases = [
+            [], [{"code": "AsgInstanceLaunchFailures", "message": "AccessDenied"}],
+            [{"code": "NodeCreationFailure", "message": "InsufficientInstanceCapacity"}],
+            [{"code": "AsgInstanceLaunchFailures", "message": "NotInsufficientInstanceCapacity"}],
+            [CAPACITY_ISSUE, {"code": "IamNodeRoleNotFound", "message": "Role missing"}],
+            [{"code": "AsgInstanceLaunchFailures", "message": None}],
+        ]
+        for issues in cases:
+            with self.subTest(issues=issues):
+                self.service.groups["rollout"].update(status="DEGRADED", health={"issues": issues})
+                with self.assertRaisesRegex(StoreError, "DEGRADED"):
+                    self.backend.wait("rollout", 2, 1003)
+                self.assertFalse(self.service.calls)
+
+    def test_degraded_capacity_issue_does_not_allow_changing_target(self):
+        group = self.service.groups["rollout"]
+        group.update(status="DEGRADED", health={"issues": [CAPACITY_ISSUE]})
+        group["scalingConfig"]["desiredSize"] = 0
+        with self.assertRaisesRegex(StoreError, "DEGRADED"):
+            self.backend.wait("rollout", 2, 1003)
+        self.assertFalse(self.service.calls)
 
     def test_ray_readiness_is_required(self):
         with self.assertRaises(TimeoutError):
