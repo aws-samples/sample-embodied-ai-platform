@@ -147,10 +147,38 @@ class EksTests(unittest.TestCase):
 
     def test_pending_block_does_not_request_nodes(self):
         self.service.block["State"] = "scheduled"
+        self.service.block["TotalInstanceCount"] = 0
         self.service.block["StartDate"] = datetime.fromtimestamp(5000, timezone.utc)
         with self.assertRaises(TimeoutError):
             self.backend.wait("learner", 1, 1003)
         self.assertFalse(self.service.calls)
+
+    def test_scheduled_zero_count_waits_for_confirmed_active_capacity(self):
+        self.service.block.update(State="scheduled", TotalInstanceCount=0)
+        self.service.block["StartDate"] = datetime.fromtimestamp(1002, timezone.utc)
+        original = self.service.describe_capacity_reservations
+        def activate(**kwargs):
+            if self.clock() >= 1002:
+                self.service.block.update(State="active", TotalInstanceCount=1)
+            return original(**kwargs)
+        self.service.describe_capacity_reservations = activate
+        self.assertEqual(self.backend.wait("learner", 1, 1010)["count"], 1)
+        self.assertGreaterEqual(self.clock(), 1002)
+        self.assertEqual(len(self.service.calls), 1)
+
+    def test_active_zero_count_cannot_allocate(self):
+        self.service.block["TotalInstanceCount"] = 0
+        with self.assertRaises(TimeoutError):
+            self.backend.wait("learner", 1, 1003)
+        self.assertFalse(self.service.calls)
+
+    def test_wrong_reservation_quantity_prevents_allocation(self):
+        for count in (None, 2):
+            with self.subTest(count=count):
+                self.service.block["TotalInstanceCount"] = count
+                with self.assertRaises(StoreError):
+                    self.backend.wait("learner", 1, 1003)
+                self.assertFalse(self.service.calls)
 
     def test_deadline_must_leave_hour_for_managed_shutdown(self):
         self.settings["hard_deadline_epoch"] = 9000

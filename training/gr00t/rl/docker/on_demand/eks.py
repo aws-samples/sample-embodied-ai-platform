@@ -72,7 +72,7 @@ class EksCapacityBlock:
         block = rows[0]
         if (block["CapacityReservationId"] != self.settings["capacity_reservation_id"]
                 or block.get("InstanceType") != self.settings["learner_instance_type"]
-                or block.get("TotalInstanceCount") != 1
+                or block.get("TotalInstanceCount") not in (0, 1)
                 or block.get("ReservationType") != "capacity-block"):
             raise StoreError("Capacity reservation does not match the single-node learner")
         deadline = self.settings.get("hard_deadline_epoch")
@@ -82,7 +82,10 @@ class EksCapacityBlock:
             raise StoreError("The Capacity Block is too close to its managed shutdown")
         if block["State"] not in ("active", "scheduled", "pending", "payment-pending"):
             raise StoreError("Capacity Block is unavailable: " + block["State"])
-        return block["State"] == "active" and self.wall() >= block["StartDate"].timestamp()
+        # A purchased, scheduled block can report zero instances until activation.
+        # Do not request a node until EC2 confirms the single-instance capacity.
+        return (block["State"] == "active" and block["TotalInstanceCount"] == 1
+                and self.wall() >= block["StartDate"].timestamp())
 
     def instances(self, group, deadline):
         names = [value["name"] for value in group.get("resources", {}).get("autoScalingGroups", [])]
