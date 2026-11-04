@@ -157,6 +157,41 @@ class TensorContracts(unittest.TestCase):
         with self.assertRaises(StoreError):
             self.codec.validate(payload, **self.identity, **self.shape)
 
+    def gr00t_payload(self):
+        self.trajectory.actions = None
+        self.trajectory.intervene_flags = None
+        self.trajectory.forward_inputs.update(
+            chains=torch.arange(64).reshape(8, 2, 4).float(),
+            denoise_inds=torch.zeros(8, 2, 1, dtype=torch.long))
+        return self.codec.pack(self.trajectory, **self.identity)
+
+    def test_gr00t_none_fields_roundtrip_without_fabricating_actions(self):
+        path = Path(self.tmp.name) / "gr00t.pt"
+        self.codec.save(path, self.gr00t_payload())
+        fields = self.codec.validate(self.codec.load(path), **self.identity, **self.shape)
+        self.assertIsNone(fields["actions"])
+        self.assertIsNone(fields["intervene_flags"])
+        self.assertTrue(torch.equal(fields["forward_inputs"]["chains"],
+                                    self.trajectory.forward_inputs["chains"]))
+
+    def test_absent_generic_actions_require_diffusion_inputs(self):
+        payload = self.gr00t_payload()
+        for name in ("chains", "denoise_inds"):
+            value = payload["trajectory"]["forward_inputs"].pop(name)
+            with self.assertRaisesRegex(StoreError, "diffusion"):
+                self.codec.validate(payload, **self.identity, **self.shape)
+            payload["trajectory"]["forward_inputs"][name] = value
+
+    def test_optional_fields_do_not_relax_required_ppo_fields(self):
+        payload = self.gr00t_payload()
+        payload["trajectory"]["rewards"] = None
+        with self.assertRaisesRegex(StoreError, "rewards must be a CPU tensor"):
+            self.codec.validate(payload, **self.identity, **self.shape)
+        payload = self.gr00t_payload()
+        payload["trajectory"]["intervene_flags"] = torch.zeros(8, 2, 1, dtype=torch.bool)
+        with self.assertRaisesRegex(StoreError, "present or absent together"):
+            self.codec.validate(payload, **self.identity, **self.shape)
+
     def test_nonfinite_or_incomplete_inputs_fail(self):
         payload = self.codec.pack(self.trajectory, **self.identity)
         payload["trajectory"]["prev_logprobs"][0, 0, 0] = float("nan")

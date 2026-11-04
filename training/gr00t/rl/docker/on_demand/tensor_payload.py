@@ -16,6 +16,7 @@ TENSORS = {
     "actions", "intervene_flags", "rewards", "terminations", "truncations",
     "dones", "prev_logprobs", "prev_values",
 }
+OPTIONAL_TENSORS = {"actions", "intervene_flags"}
 NESTED = {"forward_inputs", "curr_obs", "next_obs"}
 
 
@@ -68,8 +69,14 @@ def validate(payload, *, run_hash, policy, producer, part, target,
         raise StoreError("Wrong collection policy or horizon")
     steps = rounds * (horizon // action_chunks)
     bootstrap_steps = steps + rounds
+    if (t["actions"] is None) != (t["intervene_flags"] is None):
+        raise StoreError("Generic actions and intervention flags must be present or absent together")
     for name in TENSORS:
         value = t[name]
+        if name in OPTIONAL_TENSORS and value is None:
+            # Native GR00T stores its action information in diffusion chains,
+            # leaving the generic trajectory action/intervention fields empty.
+            continue
         if not isinstance(value, torch.Tensor) or value.device.type != "cpu":
             raise StoreError(f"{name} must be a CPU tensor")
         count = bootstrap_steps if name in {"dones", "terminations", "truncations", "prev_values"} else steps
@@ -90,6 +97,8 @@ def validate(payload, *, run_hash, policy, producer, part, target,
                 raise StoreError(f"Invalid tensor in {name}")
     if not t["forward_inputs"]:
         raise StoreError("Exact policy forward inputs are required for PPO")
+    if t["actions"] is None and not {"chains", "denoise_inds"} <= t["forward_inputs"].keys():
+        raise StoreError("GR00T diffusion chains and indices are required when generic actions are absent")
     return t
 
 
