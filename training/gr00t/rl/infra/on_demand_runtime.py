@@ -1,4 +1,4 @@
-"""Opt-in CPU control head and separate learner worker for HyperPod PPO."""
+"""Opt-in CPU control head and separate learner worker for Kubernetes PPO."""
 import copy
 import json
 from pathlib import Path
@@ -11,7 +11,8 @@ import platform_config
 class OnDemandRuntime:
     def __init__(self, scope, cluster, namespace, *, enabled, subnet=None,
                  control_node_ami_release=None, kubernetes_version=None,
-                 hyperpod_cluster=None, hyperpod_role=None, settings=None):
+                 hyperpod_cluster=None, hyperpod_role=None, settings=None,
+                 eks_nodegroups=None):
         self.enabled = enabled
         self.resources = []
         if not enabled:
@@ -59,6 +60,20 @@ class OnDemandRuntime:
                 actions=["iam:PassRole"], resources=[hyperpod_role.role_arn],
                 conditions={"StringEquals": {"iam:PassedToService": "sagemaker.amazonaws.com"}},
             ))
+        if eks_nodegroups is not None:
+            service_account.add_to_principal_policy(iam.PolicyStatement(
+                actions=["eks:DescribeCluster"], resources=[cluster.cluster_arn],
+            ))
+            service_account.add_to_principal_policy(iam.PolicyStatement(
+                actions=["eks:DescribeNodegroup", "eks:UpdateNodegroupConfig"],
+                resources=[group.nodegroup_arn for group in eks_nodegroups.values()],
+            ))
+            service_account.add_to_principal_policy(iam.PolicyStatement(
+                actions=["ec2:DescribeInstances", "ec2:DescribeCapacityReservations",
+                         "ec2:DescribeLaunchTemplateVersions",
+                         "autoscaling:DescribeAutoScalingGroups"],
+                resources=["*"],
+            ))
         payload = Path(__file__).resolve().parent.parent / "docker" / "on_demand"
         data = {p.name: p.read_text() for p in payload.iterdir() if p.suffix in {".py", ".json"}}
         deployment = {
@@ -70,6 +85,13 @@ class OnDemandRuntime:
             "account": Stack.of(scope).account,
             "ppo_mode": "sync",
         }
+        if eks_nodegroups is not None:
+            deployment.update(
+                backend="eks-capacity-block", cluster_arn=cluster.cluster_arn,
+                cluster_name=cluster.cluster_name,
+                nodegroups={name: {"name": group.nodegroup_name, "arn": group.nodegroup_arn}
+                            for name, group in eks_nodegroups.items()},
+            )
         data["deployment.json"] = json.dumps(deployment, sort_keys=True)
         config_map = cluster.add_manifest("OnDemandRuntimeConfigMap", {
             "apiVersion": "v1", "kind": "ConfigMap",

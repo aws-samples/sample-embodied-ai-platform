@@ -15,7 +15,7 @@ the system design, training flow, and trade-offs.
 | Prepare dependencies and assets | [Prerequisites](#prerequisites) and [shared image and data](#prepare-the-shared-image-and-data) |
 | Deploy compute | [EKS](#eks-and-kuberay), [HyperPod](#hyperpod-on-eks), or [classic SageMaker Training](#classic-sagemaker-training) |
 | Start with a small fleet | [Minimal HyperPod example](#minimal-hyperpod-example) |
-| Experiment with releasing the learner during collection | [On-demand PPO learner](runbooks/on-demand-ppo-learner.md) (GPU qualification pending) |
+| Experiment with releasing the learner during collection | [HyperPod](runbooks/on-demand-ppo-learner.md) or [EKS Capacity Block](runbooks/eks-capacity-block-learner.md) (GPU qualification pending) |
 | Select or restore a checkpoint | [Checkpoint reference](CHECKPOINTS.md) |
 | Monitor a run | [CloudWatch dashboard](MONITORING.md#cloudwatch-operator-dashboard) and [TensorBoard](MONITORING.md#tensorboard) |
 | Evaluate and release resources | [Per-stage sweeps](#per-stage-sweeps) and [teardown](#teardown) |

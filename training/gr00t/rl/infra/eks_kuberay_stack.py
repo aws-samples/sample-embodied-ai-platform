@@ -33,6 +33,7 @@ from aws_cdk import (
 )
 from constructs import Construct
 from eval_runtime import EvalRuntime
+from on_demand_runtime import OnDemandRuntime
 import eks_platform
 import platform_config
 import resource_profiles
@@ -86,6 +87,8 @@ class EKSKubeRayStack(Stack):
         provision_nodes: bool = True,
         resource_profile: str = "full",
         train_run_id: str = None,
+        learner_lifecycle: str = "always-on",
+        control_node_ami_release: str = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -96,6 +99,21 @@ class EKSKubeRayStack(Stack):
         if mode not in ("train", "eval"):
             raise ValueError(f"Unknown mode: {mode}. Expected 'train' or 'eval'.")
         is_eval = mode == "eval"
+        if learner_lifecycle not in ("always-on", "on-demand"):
+            raise ValueError("learner_lifecycle must be always-on or on-demand")
+        on_demand = learner_lifecycle == "on-demand"
+        if on_demand:
+            if is_eval or not capacity_reservation_id:
+                raise ValueError("EKS on-demand learner requires train mode and an explicit Capacity Block")
+            if not control_node_ami_release:
+                raise ValueError("EKS on-demand learner requires a pinned control_node_ami_release")
+            if not 1 <= num_rollout_workers <= 16:
+                raise ValueError("EKS on-demand learner requires 1..16 rollout workers")
+            if rollout_instance_type != "g6e.8xlarge":
+                raise ValueError("EKS on-demand learner initially supports g6e.8xlarge rollout workers")
+            if val_check_interval not in (None, "-1", -1):
+                raise ValueError("EKS on-demand learner uses separate checkpoint evaluation")
+            provision_nodes = False
 
         if train_run_id:
             import re
@@ -718,9 +736,28 @@ class EKSKubeRayStack(Stack):
             gate_timeout=eval_start_gate_timeout,
             run_id=eval_run_id, bucket=s3_data_bucket, image=image_uri, backend="eks",
         )
+        on_demand_runtime = OnDemandRuntime(
+            self, cluster, training_ns, enabled=on_demand, subnet=fsx_subnet,
+            control_node_ami_release=control_node_ami_release,
+            kubernetes_version=kubernetes_version,
+            eks_nodegroups={"learner": learner_ng, "rollout": rollout_ng} if on_demand else None,
+            settings={
+                "image_uri": image_uri, "node_ami_release": node_ami_release,
+                "kubernetes_version": kubernetes_version,
+                "capacity_reservation_id": capacity_reservation_id,
+                "learner_instance_type": learner_instance_type,
+                "rollout_instance_type": rollout_instance_type,
+                "learner_gpus": profile.learner_gpus,
+                "rollout_workers": num_rollout_workers,
+                "micro_batch_size": 4,
+                "envs_per_worker": int(envs_per_worker or "4"),
+                "model_path": model_path or "/mnt/fsx/models/GR00T-N1.5-3B_Assemble_Trocar",
+                "task_description": task_description,
+            },
+        )
         raycluster = cluster.add_manifest(
             "RayClusterTraining",
-            eval_runtime.configure({
+            on_demand_runtime.configure(eval_runtime.configure({
                 "apiVersion": "ray.io/v1",
                 "kind": "RayCluster",
                 "metadata": {
@@ -958,7 +995,7 @@ class EKSKubeRayStack(Stack):
                         }
                     ],
                 },
-            }),
+            })),
         )
         for resource in eval_runtime.dependencies:
             raycluster.node.add_dependency(resource)
@@ -977,6 +1014,7 @@ class EKSKubeRayStack(Stack):
         # start, or the first pod to read /mnt/fsx mounts an un-linked filesystem and
         # sees none of the S3-staged code/model (the DRA is what lazily imports it).
         raycluster.node.add_dependency(fsx_dra)
+        on_demand_runtime.dependencies(raycluster, [])
         # endregion
 
         # NOTE: the image build + S3 staging pipeline (ECR repo gr00t-rl-unified +

@@ -5,6 +5,9 @@ collection. A CPU Ray head stays available, trajectories are committed to FSx,
 and a newly allocated learner restores full training state to consume the batch.
 The default training path remains always on.
 
+For the same application workflow on EKS managed node groups, see
+[EKS Capacity Block learner](eks-capacity-block-learner.md).
+
 **Qualification:** live checks cover the CPU head, empty HyperPod groups,
 rollout-node allocation and release, and FSx/S3 commits of test artifacts.
 End-to-end PPO with a released and reacquired learner, GPU numerical equivalence

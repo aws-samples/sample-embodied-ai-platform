@@ -1,0 +1,78 @@
+import json
+import unittest
+
+from test_on_demand_runtime import compute_context, manifests, run_app
+
+
+class EksCapacityBlockTemplates(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.context = compute_context(
+            backend="eks", learner_lifecycle="on-demand",
+            control_node_ami_release="1.35.7-20260903",
+            capacity_reservation_id="cr-" + "4" * 17,
+            learner_instance_type="p5en.48xlarge",
+            num_rollout_workers="2", envs_per_worker="4")
+        process, templates, missing = run_app(cls.context)
+        if process.returncode or missing:
+            raise AssertionError(process.stderr + str(missing))
+        cls.resources = templates["GR00TRLEKSStack"]["Resources"]
+
+    def test_cpu_head_and_separate_eight_gpu_learner(self):
+        ray = next(item for item in manifests(self.resources) if item["kind"] == "RayCluster")
+        head = ray["spec"]["headGroupSpec"]
+        self.assertEqual(head["rayStartParams"]["num-gpus"], "0")
+        self.assertEqual(head["template"]["spec"]["nodeSelector"], {"node-role": "on-demand-control"})
+        learner = next(g for g in ray["spec"]["workerGroupSpecs"] if g["groupName"] == "learner-workers")
+        self.assertEqual(learner["rayStartParams"]["num-gpus"], "8")
+        self.assertEqual(learner["template"]["spec"]["nodeSelector"], {"node-role": "learner"})
+        self.assertEqual(head["template"]["spec"]["serviceAccountName"], "gr00t-on-demand-controller")
+
+    def test_gpu_groups_are_empty_and_capacity_block_is_explicit(self):
+        groups = [r["Properties"] for r in self.resources.values() if r["Type"] == "AWS::EKS::Nodegroup"]
+        gpu = [g for g in groups if g["AmiType"] == "AL2023_x86_64_NVIDIA"]
+        self.assertEqual(len(gpu), 3)  # learner, idle eval learner, rollout
+        self.assertTrue(all(g["ScalingConfig"]["DesiredSize"] == 0 for g in gpu))
+        learner = next(g for g in gpu if g.get("CapacityType") == "CAPACITY_BLOCK")
+        self.assertEqual(learner["ScalingConfig"]["MaxSize"], 1)
+        cpu = next(g for g in groups if g["AmiType"] == "AL2023_x86_64_STANDARD")
+        self.assertEqual(cpu["ScalingConfig"]["DesiredSize"], 1)
+        templates = [r["Properties"]["LaunchTemplateData"] for r in self.resources.values()
+                     if r["Type"] == "AWS::EC2::LaunchTemplate"]
+        template = next(t for t in templates if "InstanceMarketOptions" in t)
+        self.assertEqual(template["InstanceMarketOptions"]["MarketType"], "capacity-block")
+        self.assertEqual(template["InstanceType"], "p5en.48xlarge")
+
+    def test_controller_mutations_target_only_two_created_nodegroups(self):
+        policy = next(r for name, r in self.resources.items()
+                      if r["Type"] == "AWS::IAM::Policy" and "OnDemandController" in name)
+        statements = policy["Properties"]["PolicyDocument"]["Statement"]
+        mutate = next(s for s in statements if "eks:UpdateNodegroupConfig" in s["Action"])
+        self.assertEqual(len(mutate["Resource"]), 2)
+        for resource in mutate["Resource"]:
+            target = resource["Fn::GetAtt"][0]
+            self.assertEqual(self.resources[target]["Type"], "AWS::EKS::Nodegroup")
+            self.assertNotIn("Eval", target)
+            self.assertNotIn("Control", target)
+        self.assertNotIn("iam:PassRole", json.dumps(statements))
+        read = next(s for s in statements if s["Resource"] == "*")
+        self.assertTrue(all(":Describe" in action for action in read["Action"]))
+
+    def test_runtime_configuration_selects_eks(self):
+        cm = next(m for m in manifests(self.resources)
+                  if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "gr00t-on-demand-runtime")
+        config = json.loads(cm["data"]["deployment.json"])
+        self.assertEqual(config["backend"], "eks-capacity-block")
+        self.assertEqual(set(config["nodegroups"]), {"learner", "rollout"})
+        self.assertEqual(config["learner_gpus"], 8)
+        self.assertEqual(config["envs_per_worker"], 4)
+        self.assertEqual(config["micro_batch_size"], 4)
+
+    def test_no_capacity_block_or_eval_is_rejected(self):
+        for change in ({"capacity_reservation_id": None}, {"mode": "eval"}):
+            process, _, _ = run_app({**self.context, **change})
+            self.assertNotEqual(process.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

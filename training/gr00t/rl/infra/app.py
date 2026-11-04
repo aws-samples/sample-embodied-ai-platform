@@ -73,7 +73,7 @@ Context parameters:
                           set 2 for one-NAT-per-AZ resilience)
   resource_profile      - EKS-family training: full (default) or small-node. Small uses
                           four L40S learner GPUs, two rollout nodes, one PPO step and save interval one.
-  learner_lifecycle     - HyperPod train only: always-on (default) or experimental on-demand.
+  learner_lifecycle     - Kubernetes train: always-on (default) or experimental on-demand.
                           On-demand adds a CPU Ray head and starts both GPU groups at zero;
                           use the separate controller described in runbooks/on-demand-ppo-learner.md.
   control_node_ami_release - Explicit matching EKS AL2023 STANDARD release for the CPU
@@ -290,6 +290,8 @@ elif compute_backend == "eks":
         app.node.try_get_context("eks_stack_name") or "GR00TRLEKSStack",
         resource_profile=resource_profile,
         train_run_id=app.node.try_get_context("train_run_id"),
+        learner_lifecycle=app.node.try_get_context("learner_lifecycle") or "always-on",
+        control_node_ami_release=app.node.try_get_context("control_node_ami_release"),
         cluster_name=app.node.try_get_context("eks_cluster_name") or "gr00t-rl-eks",
         kubernetes_version=app.node.try_get_context("kubernetes_version") or platform_config.DEFAULT_KUBERNETES_VERSION,
         node_ami_release=app.node.try_get_context("node_ami_release"),

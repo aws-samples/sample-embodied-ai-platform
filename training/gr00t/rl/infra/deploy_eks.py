@@ -30,6 +30,8 @@ ENV_CONTEXT = {
     "EVAL_ACTOR_GBS": "eval_actor_gbs", "ENVS_PER_WORKER": "envs_per_worker",
     "MAX_EPOCHS": "max_epochs", "VAL_CHECK_INTERVAL": "val_check_interval",
     "CAPACITY_RESERVATION_ID": "capacity_reservation_id",
+    "LEARNER_LIFECYCLE": "learner_lifecycle",
+    "CONTROL_NODE_AMI_RELEASE": "control_node_ami_release",
 }
 
 
@@ -70,6 +72,15 @@ def settings(argv=None, environment=None):
         raise ValueError("mode must be train or eval")
     if mode == "eval" and context.get("capacity_reservation_id"):
         raise ValueError("Unset capacity_reservation_id before eval deployment")
+    lifecycle = context.get("learner_lifecycle", "always-on")
+    if lifecycle not in ("always-on", "on-demand"):
+        raise ValueError("learner_lifecycle must be always-on or on-demand")
+    if lifecycle == "on-demand":
+        if mode != "train" or not context.get("capacity_reservation_id"):
+            raise ValueError("EKS on-demand learner requires train mode and a Capacity Block")
+        config.node_ami_release(context.get("control_node_ami_release"), minor)
+        if args.provision_nodes:
+            raise ValueError("The on-demand controller owns GPU allocation; omit --provision-nodes")
     operator = config.kuberay_version(context.get("kuberay_version") or config.operator_version(env))
     context.update(compute_backend="eks", eks_stack_name=stack, eks_cluster_name=cluster,
                    kubernetes_version=minor, node_ami_release=release, kuberay_version=operator,
@@ -96,7 +107,10 @@ def main(argv=None):
     if a.force:
         command.append("--force")
     print(f"{'EXECUTE' if a.execute else 'DRY-RUN'}: {a.stack}, EKS {a.kubernetes_version}, cluster {a.cluster}")
-    print("GPU nodes requested." if a.provision_nodes else "Foundation only: node groups have desired size zero. EKS and FSx still incur charges.")
+    if a.context.get("learner_lifecycle") == "on-demand":
+        print("CPU control head requested; GPU groups start at zero. The controller owns GPU allocation.")
+    else:
+        print("GPU nodes requested." if a.provision_nodes else "Foundation only: node groups have desired size zero. EKS and FSx still incur charges.")
     print(shlex.join(command))
     if not a.execute:
         return

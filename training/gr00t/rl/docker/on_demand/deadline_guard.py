@@ -8,8 +8,7 @@ import json
 from pathlib import Path
 import time
 
-from .cli import capacity_client, load_settings
-from .hyperpod import HyperPod
+from .cli import capacity_backend, load_settings
 from .store import StoreError, publish_json
 
 
@@ -53,7 +52,8 @@ def main(argv=None):
                           "deadline_epoch": args.deadline_epoch,
                           "action": "release learner and rollout groups at the deadline"}))
         return 0
-    backend = HyperPod(capacity_client(settings), settings)
+    settings["hard_deadline_epoch"] = args.deadline_epoch
+    backend = capacity_backend(settings)
     result = guard(backend, args.deadline_epoch, args.cleanup_seconds, args.receipt)
     print(json.dumps(result, sort_keys=True), flush=True)
     return 0

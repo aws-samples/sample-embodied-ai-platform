@@ -19,11 +19,18 @@ from .store import Store, StoreError, publish_json
 def load_settings(path):
     settings = json.loads(Path(path).read_text())
     arn = settings.get("cluster_arn", "")
-    match = re.fullmatch(r"arn:aws(?:-us-gov|-cn)?:sagemaker:([a-z0-9-]+):(\d{12}):cluster/([A-Za-z0-9-]+)", arn)
+    backend = settings.get("backend", "hyperpod")
+    if backend not in ("hyperpod", "eks-capacity-block"):
+        raise StoreError("Unknown on-demand capacity backend")
+    service = "eks" if backend == "eks-capacity-block" else "sagemaker"
+    match = re.fullmatch(r"arn:aws(?:-us-gov|-cn)?:" + service
+                        + r":([a-z0-9-]+):(\d{12}):cluster/([A-Za-z0-9_-]+)", arn)
     if not match:
         raise StoreError("Finish the compute deployment before starting the on-demand controller")
     if settings["region"] != match[1] or settings["account"] != match[2]:
         raise StoreError("Deployment region/account and cluster ARN do not match")
+    if backend == "eks-capacity-block" and settings["cluster_name"] != match[3]:
+        raise StoreError("EKS cluster name and ARN do not match")
     if settings.get("ppo_mode", "sync") != "sync" or os.environ.get("PPO_MODE", "sync") != "sync":
         raise StoreError("The on-demand learner supports synchronous PPO only")
     return settings
@@ -83,7 +90,9 @@ def prepare_spec(args, settings):
     return {
         "run_id": args.run_id, "run_directory": str(directory), "steps": args.steps,
         "aws_sdk": sdk,
-        "cluster_arn": settings["cluster_arn"], "capacity": {**settings, "poll_seconds": args.poll_seconds},
+        "cluster_arn": settings["cluster_arn"], "capacity": {
+            **settings, "poll_seconds": args.poll_seconds,
+            "hard_deadline_epoch": args.hard_deadline_epoch},
         "image_uri": settings["image_uri"], "training": training,
         "learner_gpus": settings["learner_gpus"], "rollout_workers": settings["rollout_workers"],
         "limits": limits, "max_phase_attempts": args.max_phase_attempts,
@@ -108,7 +117,17 @@ def capacity_client(settings):
     identity = session.client("sts", config=config).get_caller_identity()
     if identity["Account"] != settings["account"]:
         raise StoreError("AWS caller account does not match the deployment")
+    if settings.get("backend") == "eks-capacity-block":
+        return {service: session.client(service, config=config)
+                for service in ("eks", "ec2", "autoscaling")}
     return session.client("sagemaker", config=config)
+
+
+def capacity_backend(settings):
+    if settings.get("backend") == "eks-capacity-block":
+        from .eks import EksCapacityBlock
+        return EksCapacityBlock(capacity_client(settings), settings)
+    return HyperPod(capacity_client(settings), settings)
 
 
 def ray_readiness(settings):
@@ -134,7 +153,7 @@ def watchdog(run_directory, token):
         raise StoreError("Watchdog run directory does not match its specification")
     store = Store(directory, spec)
     settings = spec["capacity"]
-    backend = HyperPod(capacity_client(settings), settings)
+    backend = capacity_backend(settings)
     control = Controller(store, backend, None)
     ready_file = directory / f"watchdog-{token}.json"
     publish_json(ready_file, {"token": token, "pid": os.getpid(),
@@ -227,7 +246,7 @@ def main(argv=None):
                          indent=2, sort_keys=True))
         return 0
     store = Store(spec["run_directory"], spec)
-    backend = HyperPod(capacity_client(settings), spec["capacity"])
+    backend = capacity_backend(spec["capacity"])
     readiness = ray_readiness(settings)
     watched = []
 
