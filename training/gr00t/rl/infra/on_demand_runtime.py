@@ -92,7 +92,8 @@ class OnDemandRuntime:
             deployment.update(
                 backend="eks-capacity-block", cluster_arn=cluster.cluster_arn,
                 cluster_name=cluster.cluster_name,
-                nodegroups={name: {"name": group.nodegroup_name, "arn": group.nodegroup_arn}
+                nodegroups={name: {"name": group.node.default_child.attr_nodegroup_name,
+                                  "arn": group.nodegroup_arn}
                             for name, group in eks_nodegroups.items()},
             )
         data["deployment.json"] = json.dumps(deployment, sort_keys=True)

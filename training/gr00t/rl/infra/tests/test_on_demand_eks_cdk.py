@@ -76,6 +76,14 @@ class EksCapacityBlockTemplates(unittest.TestCase):
         self.assertEqual(config["learner_gpus"], 8)
         self.assertEqual(config["envs_per_worker"], 4)
         self.assertEqual(config["micro_batch_size"], 4)
+        resource = next(value for name, value in self.resources.items()
+                        if "OnDemandRuntimeConfigMap" in name)
+        tokens = resource["Properties"]["Manifest"]["Fn::Join"][1]
+        for name, value in self.resources.items():
+            if (value["Type"] == "AWS::EKS::Nodegroup"
+                    and value["Properties"].get("Labels", {}).get("node-role") in ("learner", "rollout")):
+                self.assertIn({"Fn::GetAtt": [name, "NodegroupName"]}, tokens)
+                self.assertNotIn({"Ref": name}, tokens)
 
     def test_no_capacity_block_or_eval_is_rejected(self):
         for change in ({"capacity_reservation_id": None}, {"mode": "eval"}):
