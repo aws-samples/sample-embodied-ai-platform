@@ -738,6 +738,7 @@ class EKSKubeRayStack(Stack):
         )
         on_demand_runtime = OnDemandRuntime(
             self, cluster, training_ns, enabled=on_demand, subnet=fsx_subnet,
+            enable_cloudwatch_logs=enable_cloudwatch_logs,
             control_node_ami_release=control_node_ami_release,
             kubernetes_version=kubernetes_version,
             eks_nodegroups={"learner": learner_ng, "rollout": rollout_ng} if on_demand else None,

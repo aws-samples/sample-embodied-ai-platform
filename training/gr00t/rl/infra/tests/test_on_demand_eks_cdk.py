@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from test_on_demand_runtime import compute_context, manifests, run_app
+from test_on_demand_runtime import compute_context, control_node_role, manifests, run_app
 
 
 class EksCapacityBlockTemplates(unittest.TestCase):
@@ -27,6 +27,15 @@ class EksCapacityBlockTemplates(unittest.TestCase):
         self.assertEqual(learner["rayStartParams"]["num-gpus"], "8")
         self.assertEqual(learner["template"]["spec"]["nodeSelector"], {"node-role": "learner"})
         self.assertEqual(head["template"]["spec"]["serviceAccountName"], "gr00t-on-demand-controller")
+
+    def test_control_node_logging_permission_respects_configuration(self):
+        self.assertIn("CloudWatchAgentServerPolicy",
+                      json.dumps(control_node_role(self.resources)["ManagedPolicyArns"]))
+        process, templates, missing = run_app({**self.context, "enable_cloudwatch_logs": "false"})
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertFalse(missing)
+        self.assertNotIn("CloudWatchAgentServerPolicy", json.dumps(control_node_role(
+            templates["GR00TRLEKSStack"]["Resources"])["ManagedPolicyArns"]))
 
     def test_gpu_groups_are_empty_and_capacity_block_is_explicit(self):
         groups = [r["Properties"] for r in self.resources.values() if r["Type"] == "AWS::EKS::Nodegroup"]

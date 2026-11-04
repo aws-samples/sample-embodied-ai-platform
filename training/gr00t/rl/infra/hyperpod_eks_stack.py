@@ -928,6 +928,7 @@ class HyperPodEKSStack(Stack):
         )
         on_demand_runtime = OnDemandRuntime(
             self, cluster, training_ns, enabled=on_demand, subnet=fsx_subnet,
+            enable_cloudwatch_logs=enable_cloudwatch_logs,
             control_node_ami_release=control_node_ami_release,
             kubernetes_version=kubernetes_version,
             hyperpod_cluster=hyperpod_cluster, hyperpod_role=hyperpod_execution_role,

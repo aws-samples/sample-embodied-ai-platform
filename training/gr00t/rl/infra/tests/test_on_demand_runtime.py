@@ -103,6 +103,13 @@ def manifests(resources):
             yield from json.loads(value)
 
 
+def control_node_role(resources):
+    node = next(r["Properties"] for r in resources.values()
+                if r["Type"] == "AWS::EKS::Nodegroup"
+                and r["Properties"].get("Labels", {}).get("node-role") == "on-demand-control")
+    return resources[node["NodeRole"]["Fn::GetAtt"][0]]["Properties"]
+
+
 class OnDemandRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -147,6 +154,18 @@ class OnDemandRuntimeTests(unittest.TestCase):
         self.assertEqual(node["Properties"]["ScalingConfig"]["MaxSize"], 1)
         self.assertFalse(any(r["Type"] == "AWS::SageMaker::Cluster"
                              for r in self.resources["false"].values()))
+
+    def test_control_node_logging_permission_respects_configuration(self):
+        for resources in self.resources.values():
+            self.assertIn("CloudWatchAgentServerPolicy",
+                          json.dumps(control_node_role(resources)["ManagedPolicyArns"]))
+        process, templates, missing = run_app(compute_context(
+            learner_lifecycle="on-demand", control_node_ami_release="1.35.7-20260903",
+            create_hyperpod_cluster="false", enable_cloudwatch_logs="false"))
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertFalse(missing)
+        self.assertNotIn("CloudWatchAgentServerPolicy", json.dumps(control_node_role(
+            templates["GR00TRLHyperPodEKSStack"]["Resources"])["ManagedPolicyArns"]))
 
     def test_controller_policy_is_scoped_to_created_cluster(self):
         resources = self.resources["true"]

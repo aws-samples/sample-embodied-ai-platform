@@ -12,7 +12,7 @@ class OnDemandRuntime:
     def __init__(self, scope, cluster, namespace, *, enabled, subnet=None,
                  control_node_ami_release=None, kubernetes_version=None,
                  hyperpod_cluster=None, hyperpod_role=None, settings=None,
-                 eks_nodegroups=None):
+                 eks_nodegroups=None, enable_cloudwatch_logs=False):
         self.enabled = enabled
         self.resources = []
         if not enabled:
@@ -42,6 +42,9 @@ class OnDemandRuntime:
                 version=launch_template.latest_version_number,
             ),
         )
+        if enable_cloudwatch_logs:
+            control.role.add_managed_policy(iam.ManagedPolicy.from_aws_managed_policy_name(
+                "CloudWatchAgentServerPolicy"))
         service_account = eks.ServiceAccount(
             scope, "OnDemandControllerAccount", cluster=cluster,
             name="gr00t-on-demand-controller", namespace="training",
