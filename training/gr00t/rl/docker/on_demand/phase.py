@@ -61,10 +61,32 @@ def observed_nodes(cluster):
     return nodes
 
 
+def cleanup_phase(groups, env_group=None):
+    """Release phase workers only while their Ray driver is still connected."""
+    import ray
+
+    # The pinned RLinf worker-failure handler disconnects Ray before raising
+    # SystemExit. Calling ray.kill afterward auto-connects a new driver whose
+    # core worker does not own these handles and can abort the process.
+    if not ray.is_initialized():
+        return
+    try:
+        if env_group is not None:
+            try:
+                env_group.close_environments().wait()
+            except Exception:
+                pass
+        if ray.is_initialized():
+            for group in reversed(groups):
+                for worker in group.worker_info_list:
+                    ray.kill(worker.worker, no_restart=True)
+    finally:
+        ray.shutdown()
+
+
 def execute(spec, phase, version, attempt):
     verify_inputs(spec["inputs"])
     environment()
-    import ray
     from omegaconf import OmegaConf
     from rlinf.config import validate_cfg
     from rlinf.scheduler import Channel
@@ -143,17 +165,9 @@ def execute(spec, phase, version, attempt):
                                  metadata={"phase": phase, "nodes": nodes})
         return {"artifact": committed["id"], "kind": kind, "version": output_version}
     finally:
-        if env_group is not None:
-            try:
-                env_group.close_environments().wait()
-            except Exception:
-                pass
         # Kill only workers owned by this phase. A subsequent driver process
         # obtains a fresh inventory and fresh communication managers.
-        for group in reversed(groups):
-            for worker in group.worker_info_list:
-                ray.kill(worker.worker, no_restart=True)
-        ray.shutdown()
+        cleanup_phase(groups, env_group)
 
 
 def main(argv=None):

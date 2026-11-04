@@ -1,6 +1,7 @@
 """Initialize the pinned RLinf scheduler inside one isolated phase namespace."""
 import os
 import re
+import tempfile
 
 from .store import StoreError
 
@@ -13,11 +14,17 @@ MANAGERS = (
 
 def configure_worker_namespace():
     """Run before Ray tasks/actors import or construct RLinf managers."""
-    from rlinf.scheduler import Cluster
-
     namespace = os.environ.get(NAMESPACE_ENV, "")
     if not re.fullmatch(r"[A-Za-z0-9_]{1,128}", namespace):
         raise StoreError("Missing or invalid RLinf phase namespace")
+    # Transformers copies trusted local Python modules into this cache without
+    # a cross-process lock. Concurrent cold Eagle imports can observe a truncated
+    # module. Set a private cache before importing RLinf or Transformers; model
+    # weights and the shared staged source remain in their original locations.
+    os.environ["HF_MODULES_CACHE"] = tempfile.mkdtemp(
+        prefix=f"gr00t-hf-{namespace}-{os.getpid()}-", dir="/tmp")
+    from rlinf.scheduler import Cluster
+
     Cluster.NAMESPACE = namespace
 
 
