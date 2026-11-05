@@ -6,7 +6,12 @@ and a newly allocated learner restores full training state to consume the batch.
 The default training path remains always on.
 
 For the same application workflow on EKS managed node groups, see
-[EKS Capacity Block learner](eks-capacity-block-learner.md).
+[EKS learner lifecycle](eks-capacity-block-learner.md), using ordinary On-Demand
+capacity or an existing Capacity Block. Its canonical runtime backend is `eks`,
+with `learner_capacity_mode=on-demand|capacity-block`; the old
+`eks-capacity-block` backend name remains an alias. Omitting the mode infers
+block capacity only when a reservation ID is supplied. The G-family EKS path
+has not yet been exercised live; the HyperPod observations below do not qualify it.
 
 **Qualification:** live checks cover the CPU head, empty HyperPod groups,
 rollout-node allocation and release, and FSx/S3 commits of test artifacts.
@@ -40,7 +45,7 @@ episodes. This is not mid-episode environment recovery or a bitwise reproduction
 of an uninterrupted always-on run.
 
 The initial implementation supports synchronous GR00T FSDP, one learner with
-four or eight GPUs, and up to 16 single-GPU rollout nodes. It rejects training
+four or eight GPUs, and up to 16 single-GPU rollout nodes. The HyperPod path rejects training
 plans, asynchronous PPO, actor CPU offload and in-training evaluation. Preserve
 the learner GPU count, image digest, model directory and configuration for a run.
 Build the unified image with its pinned Boto3/Botocore 1.43.123 dependencies.

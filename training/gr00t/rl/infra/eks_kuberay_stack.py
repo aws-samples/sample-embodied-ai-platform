@@ -88,6 +88,7 @@ class EKSKubeRayStack(Stack):
         resource_profile: str = "full",
         train_run_id: str = None,
         learner_lifecycle: str = "always-on",
+        learner_capacity_mode: str = None,
         control_node_ami_release: str = None,
         cross_region_role: str = None,
         cross_region_peer_bucket: str = None,
@@ -122,9 +123,18 @@ class EKSKubeRayStack(Stack):
                 raise ValueError("A rollout-only deployment must not specify a learner Capacity Block")
         elif cross_region_peer_bucket is not None or cross_region_peer_prefix is not None:
             raise ValueError("Peer permissions require an explicit cross_region_role")
+        if learner_capacity_mode not in (None, "on-demand", "capacity-block"):
+            raise ValueError("learner_capacity_mode must be on-demand or capacity-block")
+        learner_capacity_mode = learner_capacity_mode or (
+            "capacity-block" if capacity_reservation_id else "on-demand")
+        if learner_capacity_mode == "on-demand" and capacity_reservation_id:
+            raise ValueError("learner_capacity_mode=on-demand conflicts with capacity_reservation_id")
+        if (learner_capacity_mode == "capacity-block" and not capacity_reservation_id
+                and not is_eval and cross_region_role != "rollout"):
+            raise ValueError("learner_capacity_mode=capacity-block requires capacity_reservation_id for a learner group")
         if on_demand:
-            if is_eval or (cross_region_role != "rollout" and not capacity_reservation_id):
-                raise ValueError("EKS on-demand learner requires train mode and an explicit Capacity Block")
+            if is_eval:
+                raise ValueError("EKS on-demand learner requires train mode")
             if not control_node_ami_release:
                 raise ValueError("EKS on-demand learner requires a pinned control_node_ami_release")
             if not 1 <= num_rollout_workers <= 16:
@@ -145,8 +155,6 @@ class EKSKubeRayStack(Stack):
                 raise ValueError("small-node is a PPO training profile; use full for the separate evaluation fleet")
             if learner_instance_type != profile.learner_instance_type or num_rollout_workers != 2:
                 raise ValueError("small-node requires its selected four-GPU learner and two rollout workers")
-            if capacity_reservation_id:
-                raise ValueError("small-node uses on-demand G instances, not a capacity reservation")
             envs_per_worker = envs_per_worker or "2"
             max_epochs = max_epochs or "1"
             if int(envs_per_worker) < 1 or int(max_epochs) < 1:
@@ -321,14 +329,9 @@ class EKSKubeRayStack(Stack):
         # ==============================================================
         # region 5. Node groups (pinned to FSx subnet for single-AZ alignment)
         # ==============================================================
-        # Training learner NG: capacity-block-backed H100 fleet.
-        # Gated on capacity_reservation_id: no CR → no NG created. Once a CR
-        # expires or is not supplied, the whole CB-bound NG (and its launch
-        # template) drops out of synth so CFN can cleanly remove them without
-        # trying to validate an expired CapacityReservationSpecification.
-        # This unblocks on-demand eval-mode deploys after a training CR ends
-        # without booking a fresh block. Training deploys still require a CR
-        # anyway, so this is functionally equivalent for that path.
+        # A reservation selects the Capacity Block launch template. Unreserved
+        # training uses an ordinary On-Demand group; eval omits that training
+        # group when no reservation is supplied.
         learner_ng = None
         if capacity_reservation_id:
             learner_ng_kwargs = dict(
@@ -791,6 +794,7 @@ class EKSKubeRayStack(Stack):
                 "image_uri": image_uri, "node_ami_release": node_ami_release,
                 "kubernetes_version": kubernetes_version,
                 "capacity_reservation_id": capacity_reservation_id,
+                "learner_capacity_mode": learner_capacity_mode,
                 "learner_instance_type": learner_instance_type,
                 "rollout_instance_type": rollout_instance_type,
                 "learner_gpus": profile.learner_gpus,

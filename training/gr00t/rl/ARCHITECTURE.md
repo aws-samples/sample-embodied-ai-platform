@@ -5,10 +5,11 @@ image/data preparation from compute, and separates policy learning from
 simulation rollout. The [README](README.md) contains deployment commands.
 
 The default lifecycle keeps the learner allocated throughout training. An
-experimental [on-demand learner](runbooks/on-demand-ppo-learner.md) uses a
-persistent CPU Ray head, durable rollout batches and full-state checkpoint
-restoration to release the HyperPod learner between updates. Its offline
-contracts are tested; GPU behavior and economic benefit need live qualification.
+experimental on-demand lifecycle uses a persistent CPU Ray head, durable rollout
+batches and full-state checkpoint restoration to release the learner between
+updates. It is available through [HyperPod](runbooks/on-demand-ppo-learner.md) or
+[EKS managed node groups](runbooks/eks-capacity-block-learner.md). GPU groups start
+at zero. The new generic EKS/G-family path remains untested live.
 
 ## End-to-end workflow
 
@@ -69,6 +70,14 @@ reservation. CodeBuild prepares the image and data, while ECR, S3 and FSx suppor
 the runtime. The VPC view shows private compute placement and outbound access.
 The GPU fleet and FSx use the selected Availability Zone; the second AZ supplies
 an additional EKS subnet, and the reference layout uses one NAT gateway.
+
+For the opt-in EKS lifecycle, the runtime uses `backend=eks` with
+`learner_capacity_mode=on-demand|capacity-block`. An omitted mode selects block
+capacity when a reservation ID is supplied, otherwise ordinary On-Demand;
+`eks-capacity-block` remains a compatibility alias. The same checkpoint protocol
+supports known four- and eight-GPU G profiles and an existing block reservation,
+without purchasing capacity. G-family wiring qualification does not establish
+H100/H200 performance or Capacity Block lifecycle qualification.
 
 #### HyperPod with EKS orchestration
 

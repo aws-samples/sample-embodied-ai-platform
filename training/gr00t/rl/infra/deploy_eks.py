@@ -31,6 +31,7 @@ ENV_CONTEXT = {
     "MAX_EPOCHS": "max_epochs", "VAL_CHECK_INTERVAL": "val_check_interval",
     "CAPACITY_RESERVATION_ID": "capacity_reservation_id",
     "LEARNER_LIFECYCLE": "learner_lifecycle",
+    "LEARNER_CAPACITY_MODE": "learner_capacity_mode",
     "CONTROL_NODE_AMI_RELEASE": "control_node_ami_release",
 }
 
@@ -75,16 +76,26 @@ def settings(argv=None, environment=None):
     lifecycle = context.get("learner_lifecycle", "always-on")
     if lifecycle not in ("always-on", "on-demand"):
         raise ValueError("learner_lifecycle must be always-on or on-demand")
+    capacity_mode = context.get("learner_capacity_mode")
+    if capacity_mode not in (None, "on-demand", "capacity-block"):
+        raise ValueError("learner_capacity_mode must be on-demand or capacity-block")
+    reservation = context.get("capacity_reservation_id")
+    capacity_mode = capacity_mode or ("capacity-block" if reservation else "on-demand")
+    if capacity_mode == "on-demand" and reservation:
+        raise ValueError("learner_capacity_mode=on-demand conflicts with capacity_reservation_id")
+    if capacity_mode == "capacity-block" and mode == "train" and not reservation:
+        raise ValueError("learner_capacity_mode=capacity-block requires capacity_reservation_id for a learner group")
     if lifecycle == "on-demand":
-        if mode != "train" or not context.get("capacity_reservation_id"):
-            raise ValueError("EKS on-demand learner requires train mode and a Capacity Block")
+        if mode != "train":
+            raise ValueError("EKS on-demand learner requires train mode")
         config.node_ami_release(context.get("control_node_ami_release"), minor)
         if args.provision_nodes:
             raise ValueError("The on-demand controller owns GPU allocation; omit --provision-nodes")
     operator = config.kuberay_version(context.get("kuberay_version") or config.operator_version(env))
     context.update(compute_backend="eks", eks_stack_name=stack, eks_cluster_name=cluster,
                    kubernetes_version=minor, node_ami_release=release, kuberay_version=operator,
-                   mode=mode, provision_nodes=str(args.provision_nodes).lower())
+                   mode=mode, learner_capacity_mode=capacity_mode,
+                   provision_nodes=str(args.provision_nodes).lower())
     profile = resource_profiles.profile(context.get("resource_profile", "full"), context.get("learner_instance_type"))
     context.setdefault("num_rollout_workers", str(profile.rollout_workers)); context.setdefault("fsx_capacity_gib", "1200")
     if int(context["num_rollout_workers"]) < 1:

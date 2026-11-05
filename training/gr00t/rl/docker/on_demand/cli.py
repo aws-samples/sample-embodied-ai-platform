@@ -20,17 +20,20 @@ def load_settings(path):
     settings = json.loads(Path(path).read_text())
     arn = settings.get("cluster_arn", "")
     backend = settings.get("backend", "hyperpod")
-    if backend not in ("hyperpod", "eks-capacity-block"):
+    if backend not in ("hyperpod", "eks", "eks-capacity-block"):
         raise StoreError("Unknown on-demand capacity backend")
-    service = "eks" if backend == "eks-capacity-block" else "sagemaker"
+    service = "eks" if backend in ("eks", "eks-capacity-block") else "sagemaker"
     match = re.fullmatch(r"arn:aws(?:-us-gov|-cn)?:" + service
                         + r":([a-z0-9-]+):(\d{12}):cluster/([A-Za-z0-9_-]+)", arn)
     if not match:
         raise StoreError("Finish the compute deployment before starting the on-demand controller")
     if settings["region"] != match[1] or settings["account"] != match[2]:
         raise StoreError("Deployment region/account and cluster ARN do not match")
-    if backend == "eks-capacity-block" and settings["cluster_name"] != match[3]:
-        raise StoreError("EKS cluster name and ARN do not match")
+    if backend in ("eks", "eks-capacity-block"):
+        if settings["cluster_name"] != match[3]:
+            raise StoreError("EKS cluster name and ARN do not match")
+        from .eks import learner_capacity_mode
+        learner_capacity_mode(settings)
     if settings.get("ppo_mode", "sync") != "sync" or os.environ.get("PPO_MODE", "sync") != "sync":
         raise StoreError("The on-demand learner supports synchronous PPO only")
     return settings
@@ -117,16 +120,16 @@ def capacity_client(settings):
     identity = session.client("sts", config=config).get_caller_identity()
     if identity["Account"] != settings["account"]:
         raise StoreError("AWS caller account does not match the deployment")
-    if settings.get("backend") == "eks-capacity-block":
+    if settings.get("backend") in ("eks", "eks-capacity-block"):
         return {service: session.client(service, config=config)
                 for service in ("eks", "ec2", "autoscaling")}
     return session.client("sagemaker", config=config)
 
 
 def capacity_backend(settings):
-    if settings.get("backend") == "eks-capacity-block":
-        from .eks import EksCapacityBlock
-        return EksCapacityBlock(capacity_client(settings), settings)
+    if settings.get("backend") in ("eks", "eks-capacity-block"):
+        from .eks import EksCapacity
+        return EksCapacity(capacity_client(settings), settings)
     return HyperPod(capacity_client(settings), settings)
 
 

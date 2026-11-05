@@ -301,7 +301,8 @@ class RegionalTemplates(unittest.TestCase):
             with self.subTest(changes=changes):
                 process, _, _ = run_app({**context("rollout"), **changes})
                 self.assertNotEqual(process.returncode, 0)
-        process, _, _ = run_app({**context("learner"), "capacity_reservation_id": None})
+        process, _, _ = run_app({**context("learner"), "capacity_reservation_id": None,
+                                 "learner_capacity_mode": "capacity-block"})
         self.assertNotEqual(process.returncode, 0)
 
 

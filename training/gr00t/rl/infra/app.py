@@ -76,6 +76,9 @@ Context parameters:
   learner_lifecycle     - Kubernetes train: always-on (default) or experimental on-demand.
                           On-demand adds a CPU Ray head and starts both GPU groups at zero;
                           use the separate controller described in runbooks/on-demand-ppo-learner.md.
+  learner_capacity_mode - EKS only: on-demand or capacity-block. Omitted means capacity-block
+                          when capacity_reservation_id is set, otherwise on-demand.
+                          Explicit on-demand conflicts with a capacity reservation.
   control_node_ami_release - Explicit matching EKS AL2023 STANDARD release for the CPU
                           head, required with learner_lifecycle=on-demand.
   max_epochs            - EKS-family train only. Bound the run to N global_steps (default: entrypoint's 1000). The default save interval is two; this limits steps, not resource lifetime.
@@ -171,6 +174,10 @@ env = cdk.Environment(
 
 _raw_backend = app.node.try_get_context("compute_backend")
 compute_backend = _raw_backend or "eks"
+learner_capacity_mode = app.node.try_get_context("learner_capacity_mode")
+if learner_capacity_mode is not None and (
+        compute_backend != "eks" or learner_capacity_mode not in ("on-demand", "capacity-block")):
+    raise SystemExit("learner_capacity_mode requires compute_backend=eks and on-demand or capacity-block")
 cross_region_role = app.node.try_get_context("cross_region_role")
 if cross_region_role is not None and (
         compute_backend != "eks" or cross_region_role not in ("rollout", "learner")):
@@ -199,6 +206,8 @@ _create_network = str(
 ).lower() in ("1", "true", "yes")
 
 if _create_network or compute_backend == "network":
+    if learner_capacity_mode is not None:
+        raise SystemExit("learner_capacity_mode applies to EKS compute, not network bootstrap")
     # Conflict guard: create_network + an EXPLICIT non-network backend is ambiguous.
     # (A bare default compute_backend is NOT explicit — the network selector wins.)
     if _create_network and _raw_backend and _raw_backend != "network":
@@ -298,6 +307,7 @@ elif compute_backend == "eks":
         resource_profile=resource_profile,
         train_run_id=app.node.try_get_context("train_run_id"),
         learner_lifecycle=app.node.try_get_context("learner_lifecycle") or "always-on",
+        learner_capacity_mode=learner_capacity_mode,
         control_node_ami_release=app.node.try_get_context("control_node_ami_release"),
         cross_region_role=cross_region_role,
         cross_region_peer_bucket=app.node.try_get_context("cross_region_peer_bucket"),

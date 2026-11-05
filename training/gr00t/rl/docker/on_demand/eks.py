@@ -1,4 +1,4 @@
-"""Bounded scaling of dedicated EKS groups backed by one EC2 Capacity Block."""
+"""Bounded EKS scaling with ordinary On-Demand or Capacity Block learners."""
 import re
 import time
 
@@ -16,22 +16,45 @@ def capacity_shortage(group):
     )
 
 
-class EksCapacityBlock:
+def learner_capacity_mode(settings):
+    """Resolve a capacity source without coupling it to a GPU family."""
+    reservation = settings.get("capacity_reservation_id")
+    legacy = settings.get("backend") == "eks-capacity-block"
+    mode = settings.get("learner_capacity_mode")
+    if mode is None:
+        mode = "capacity-block" if reservation or legacy else "on-demand"
+    if mode not in ("on-demand", "capacity-block"):
+        raise StoreError("learner_capacity_mode must be on-demand or capacity-block")
+    if legacy and mode != "capacity-block":
+        raise StoreError("The legacy eks-capacity-block backend requires capacity-block mode")
+    if mode == "on-demand" and reservation:
+        raise StoreError("An On-Demand learner must not specify a Capacity Block reservation")
+    has_learner = "learner" in settings.get("nodegroups", {})
+    if mode == "capacity-block" and has_learner and (
+            not isinstance(reservation, str) or not reservation):
+        raise StoreError("Capacity Block learners require an explicit reservation ID")
+    return mode
+
+
+class EksCapacity:
     def __init__(self, clients, settings, *, clock=time.monotonic, wall=time.time,
                  sleep=time.sleep, emit=None):
         self.clients, self.settings = clients, settings
         self.arn = settings["cluster_arn"]
         self.clock, self.wall, self.sleep = clock, wall, sleep
         self.emit = emit or (lambda value: None)
+        self.learner_capacity_mode = learner_capacity_mode(settings)
 
-    def describe(self):
+    def describe(self, *, for_allocation=True):
         cluster = self.clients["eks"].describe_cluster(
             name=self.settings["cluster_name"])["cluster"]
-        if (cluster["arn"] != self.arn or cluster["name"] != self.settings["cluster_name"]
-                or cluster["version"] != self.settings["kubernetes_version"]):
-            raise StoreError("EKS cluster identity/version differs from the deployment")
-        if cluster["status"] != "ACTIVE":
-            raise StoreError("The EKS control plane is not active")
+        if cluster["arn"] != self.arn or cluster["name"] != self.settings["cluster_name"]:
+            raise StoreError("EKS cluster identity differs from the deployment")
+        if for_allocation:
+            if cluster["version"] != self.settings["kubernetes_version"]:
+                raise StoreError("EKS cluster version differs from the deployment")
+            if cluster["status"] != "ACTIVE":
+                raise StoreError("The EKS control plane is not active")
         return cluster
 
     def group(self, role):
@@ -50,7 +73,8 @@ class EksCapacityBlock:
 
     def compatible(self, group, role):
         expected_type = self.settings[role + "_instance_type"]
-        expected_capacity = "CAPACITY_BLOCK" if role == "learner" else "ON_DEMAND"
+        block = role == "learner" and self.learner_capacity_mode == "capacity-block"
+        expected_capacity = "CAPACITY_BLOCK" if block else "ON_DEMAND"
         scaling = group["scalingConfig"]
         if (scaling["minSize"] != 0 or scaling["maxSize"] != self.expected_count(role)
                 or group.get("capacityType") != expected_capacity
@@ -58,22 +82,32 @@ class EksCapacityBlock:
                 or group.get("version") != self.settings["kubernetes_version"]
                 or group.get("labels", {}).get("node-role") != role):
             raise StoreError("EKS node-group capacity, image, labels or bounds differ")
-        if role == "learner":
-            template = group.get("launchTemplate", {})
+        template = group.get("launchTemplate", {})
+        data = {}
+        if template:
             if not template.get("id") or not template.get("version"):
-                raise StoreError("The Capacity Block learner requires an explicit launch template")
+                raise StoreError("An explicit EKS launch template must include its version")
             versions = self.clients["ec2"].describe_launch_template_versions(
                 LaunchTemplateId=template["id"], Versions=[str(template["version"])])["LaunchTemplateVersions"]
             if len(versions) != 1:
-                raise StoreError("Ambiguous learner launch-template version")
+                raise StoreError("Ambiguous EKS launch-template version")
             data = versions[0]["LaunchTemplateData"]
+        if block:
+            if not template.get("id") or not template.get("version"):
+                raise StoreError("The Capacity Block learner requires an explicit launch template")
             reservation = data.get("CapacityReservationSpecification", {}).get("CapacityReservationTarget", {})
             if (data.get("InstanceType") != expected_type
                     or data.get("InstanceMarketOptions", {}).get("MarketType") != "capacity-block"
                     or reservation.get("CapacityReservationId") != self.settings["capacity_reservation_id"]):
                 raise StoreError("Learner launch template differs from the purchased Capacity Block")
-        elif group.get("instanceTypes") != [expected_type]:
-            raise StoreError("Rollout instance type differs from the deployment")
+        else:
+            if (group.get("instanceTypes") not in (None, [], [expected_type])
+                    or (not group.get("instanceTypes") and data.get("InstanceType") != expected_type)
+                    or data.get("InstanceType", expected_type) != expected_type):
+                raise StoreError("On-Demand instance type differs from the deployment")
+            if (data.get("InstanceMarketOptions") or
+                    data.get("CapacityReservationSpecification", {}).get("CapacityReservationTarget")):
+                raise StoreError("On-Demand launch template must not select Spot or a targeted reservation")
 
     def block_ready(self):
         rows = self.clients["ec2"].describe_capacity_reservations(
@@ -135,7 +169,7 @@ class EksCapacityBlock:
             if count and aborted and aborted():
                 raise InterruptedError("Stopped before EKS allocation")
             try:
-                self.describe()
+                self.describe(for_allocation=bool(count))
                 group = self.group(role)
                 if count:
                     self.compatible(group, role)
@@ -157,7 +191,8 @@ class EksCapacityBlock:
                              for i in (group.get("health") or {}).get("issues") or []]
                     raise StoreError(
                         f"EKS node group cannot scale in state {group['status']}; health: {codes}")
-                eligible = not count or role != "learner" or self.block_ready()
+                block = role == "learner" and self.learner_capacity_mode == "capacity-block"
+                eligible = not count or not block or self.block_ready()
                 settled = group["status"] in ("ACTIVE", "DEGRADED")
                 if (eligible and settled
                         and (scaling["desiredSize"] != count or scaling["minSize"] != 0)):
@@ -165,6 +200,8 @@ class EksCapacityBlock:
                         raise TimeoutError("EKS capacity deadline expired before update")
                     if count and aborted and aborted():
                         raise InterruptedError("Stopped before EKS node-group update")
+                    if self.clock() >= deadline:
+                        raise TimeoutError("EKS capacity deadline expired during stop check")
                     self.clients["eks"].update_nodegroup_config(
                         clusterName=self.settings["cluster_name"],
                         nodegroupName=group["nodegroupName"],
@@ -172,6 +209,8 @@ class EksCapacityBlock:
                     self.emit({"group": role, "event": "target_requested", "count": count})
                 elif eligible and settled and scaling["desiredSize"] == count:
                     asg, nodes = self.instances(group, deadline)
+                    if self.clock() >= deadline:
+                        raise TimeoutError("EKS instance observation exceeded the original deadline")
                     ids = {node["InstanceId"] for node in nodes}
                     asg_ids = {node["InstanceId"] for node in asg["Instances"]}
                     converged = (asg["DesiredCapacity"] == count and len(nodes) == count
@@ -181,17 +220,27 @@ class EksCapacityBlock:
                     if count:
                         converged = converged and all(
                             node["InstanceType"] == self.settings[role + "_instance_type"] for node in nodes)
-                        if role == "learner":
+                        if block:
                             converged = converged and all(
                                 node.get("CapacityReservationId") == self.settings["capacity_reservation_id"]
                                 for node in nodes)
+                        elif any(node.get("InstanceLifecycle") for node in nodes):
+                            raise StoreError("On-Demand node group contains a non-On-Demand instance")
                     if converged and (ready is None or ready(role, count)):
+                        if self.clock() >= deadline:
+                            raise TimeoutError("EKS capacity was observed after the original deadline")
                         self.emit({"group": role, "event": "capacity_confirmed", "count": count})
+                        if self.clock() >= deadline:
+                            raise TimeoutError("EKS capacity confirmation exceeded the original deadline")
                         return {"group": role, "count": count, "instance_ids": sorted(ids)}
             except Exception as exc:
-                code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+                code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
                 if code not in RETRYABLE | {"ResourceInUseException"} and not isinstance(exc, TRANSPORT_ERRORS):
                     raise
                 self.emit({"group": role, "event": "retry", "code": code or type(exc).__name__})
             self.sleep(min(self.settings.get("poll_seconds", 10), max(0, deadline - self.clock())))
         raise TimeoutError("EKS capacity deadline expired")
+
+
+# Preserve existing callers and saved Capacity Block configurations.
+EksCapacityBlock = EksCapacity

@@ -110,7 +110,7 @@ class OnDemandRuntime:
         }
         if eks_nodegroups is not None:
             deployment.update(
-                backend="eks-capacity-block", cluster_arn=cluster.cluster_arn,
+                backend="eks", cluster_arn=cluster.cluster_arn,
                 cluster_name=cluster.cluster_name,
                 nodegroups={name: {"name": group.node.default_child.attr_nodegroup_name,
                                   "arn": group.nodegroup_arn}

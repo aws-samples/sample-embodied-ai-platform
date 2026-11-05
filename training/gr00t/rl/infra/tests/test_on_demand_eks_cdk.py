@@ -86,7 +86,8 @@ class EksCapacityBlockTemplates(unittest.TestCase):
         cm = next(m for m in manifests(self.resources)
                   if m["kind"] == "ConfigMap" and m["metadata"]["name"] == "gr00t-on-demand-runtime")
         config = json.loads(cm["data"]["deployment.json"])
-        self.assertEqual(config["backend"], "eks-capacity-block")
+        self.assertEqual(config["backend"], "eks")
+        self.assertEqual(config["learner_capacity_mode"], "capacity-block")
         self.assertEqual(set(config["nodegroups"]), {"learner", "rollout"})
         self.assertEqual(config["learner_gpus"], 8)
         self.assertEqual(config["envs_per_worker"], 4)
@@ -100,8 +101,9 @@ class EksCapacityBlockTemplates(unittest.TestCase):
                 self.assertIn({"Fn::GetAtt": [name, "NodegroupName"]}, tokens)
                 self.assertNotIn({"Ref": name}, tokens)
 
-    def test_no_capacity_block_or_eval_is_rejected(self):
-        for change in ({"capacity_reservation_id": None}, {"mode": "eval"}):
+    def test_explicit_capacity_block_without_reservation_or_eval_is_rejected(self):
+        for change in ({"capacity_reservation_id": None, "learner_capacity_mode": "capacity-block"},
+                       {"mode": "eval"}):
             process, _, _ = run_app({**self.context, **change})
             self.assertNotEqual(process.returncode, 0)
 

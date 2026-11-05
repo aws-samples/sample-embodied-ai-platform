@@ -1,46 +1,70 @@
-# Experimental learner lifecycle on EKS Capacity Blocks
+# Experimental EKS learner lifecycle
 
 This path runs the [on-demand PPO workflow](on-demand-ppo-learner.md) on standard
 EKS managed node groups. A persistent CPU Ray head controls a separate learner
-node group backed by one EC2 Capacity Block. Rollout nodes use On-Demand EC2.
-It exercises the shared durable batch/checkpoint protocol; it does not validate
-HyperPod's instance-group management.
+node group using ordinary On-Demand EC2 or an existing Capacity Block. Rollout
+nodes use On-Demand EC2. The controller exercises the shared durable batch and
+full-checkpoint protocol.
 
-**Qualification:** backend contracts and infrastructure templates have local
-tests. Native GPU PPO execution, state equivalence and live node reacquisition
-on this backend remain unqualified.
+**Qualification:** the new generic EKS/G-family lifecycle has not been exercised
+live. A bounded G run can validate scheduling, native PPO state transfer and
+release/reacquisition on its chosen profile. It cannot establish H100/H200
+performance, Capacity Block behavior, HyperPod management or cost savings.
 
-A Capacity Block is prepaid. Scaling its learner to zero releases the running
-instance but does not refund the reserved interval. Use this path for functional
-qualification or reliable reserved capacity, not as evidence of cost savings.
+## Capacity selection
+
+Set `learner_lifecycle=on-demand` in CDK, or `LEARNER_LIFECYCLE=on-demand` in the
+deployment wrapper. The runtime's canonical `backend` is `eks`;
+`learner_capacity_mode` selects `on-demand` or `capacity-block`. If that mode is
+omitted, a supplied `capacity_reservation_id` selects `capacity-block`; otherwise
+it selects `on-demand`. The legacy `backend=eks-capacity-block` remains an
+accepted alias. Retain the generated deployment settings for the controller
+and guard.
+
+For plain On-Demand, omit the reservation ID. For a block, supply an existing
+reservation and its matching instance type and Availability Zone. Neither CDK
+nor the runtime purchases capacity. A Capacity Block is prepaid; releasing its
+instance does not refund the reserved interval.
 
 ## Prepare
 
-Use an isolated EKS cluster and a private subnet in the Capacity Block's
-Availability Zone. Follow the standard EKS prerequisites for S3/FSx staging,
-the unified image and pinned Kubernetes/node-image releases.
+Use an isolated EKS cluster and an explicit private GPU/FSx subnet. Follow the
+standard EKS prerequisites for S3/FSx staging, the unified image and pinned
+Kubernetes/node-image releases. A Capacity Block requires its own Availability
+Zone; ordinary On-Demand requires no block reservation.
 
-The initial implementation supports one eight-GPU Capacity Block learner and
-single-GPU `g6e.8xlarge` rollout nodes. Keep the same image, model and runtime
-pins throughout a run. The image needs the AWS SDK dependencies documented in
-the shared learner runbook.
+Known G-family learner profiles use one instance with four or eight GPUs:
+
+| Learner instance | GPUs | Resource profile |
+|---|---|---|
+| `g6.24xlarge` | 4 L4 | `small-node` |
+| `g6e.12xlarge` | 4 L40S | `small-node` |
+| `g6e.48xlarge` | 8 L40S | `full` |
+
+These are configuration choices, not capacity-availability claims. Rollout nodes
+remain single-GPU `g6e.8xlarge`. Preserve GPU count, image, model and runtime pins
+throughout a run, including the shared runbook's AWS SDK dependencies.
 
 ```bash
 # From training/gr00t/rl/infra, after configuring the standard EKS inputs.
-export LEARNER_LIFECYCLE=on-demand
+export LEARNER_LIFECYCLE=on-demand MODE=train
 export CONTROL_NODE_AMI_RELEASE='<matching AL2023 STANDARD release>'
 export EKS_NODE_AMI_RELEASE='<verified AL2023 NVIDIA release>'
-export RESOURCE_PROFILE=full
-export LEARNER_INSTANCE_TYPE=p5en.48xlarge
-export CAPACITY_RESERVATION_ID='<purchased-capacity-block-reservation-id>'
-export NUM_ROLLOUT_WORKERS=2 ENVS_PER_WORKER=4
+export RESOURCE_PROFILE=small-node LEARNER_INSTANCE_TYPE=g6.24xlarge
+export NUM_ROLLOUT_WORKERS=2 ENVS_PER_WORKER=2
+unset CAPACITY_RESERVATION_ID
 ./deploy-eks.sh
 ```
 
-The preview adds a CPU node group and keeps the GPU node groups at zero. Do not
-pass `--provision-nodes`; the controller owns their lifecycle. Review the
-Capacity Block's actual instance type, Availability Zone, start/end times and
-total price before purchasing it. A returned offering is not a held reservation.
+The preview describes a CPU node group and GPU node groups starting at zero;
+deployment does not start PPO. Do not pass `--provision-nodes`; the controller
+owns GPU allocation. Confirm CPU-head readiness and the FSx mount before any
+GPU acquisition. Quota and instance-type checks do not guarantee allocation.
+
+For an existing eight-GPU block, use `RESOURCE_PROFILE=full`, its matching
+`LEARNER_INSTANCE_TYPE` and `CAPACITY_RESERVATION_ID` instead. Verify the
+reservation's region, Availability Zone, start/end times and ownership before
+deployment.
 
 After review, use the wrapper's `--execute` option. The regular wrapper refuses
 updates while any node group has active instances, including the CPU head.
@@ -51,17 +75,20 @@ nodes before a deployment update. Do not redeploy over a running experiment.
 
 Follow the shared runbook's preview, independent operator guard, and execution
 steps. The mounted `deployment.json` selects the EKS adapter automatically.
-For eight environments, one collection round contains a full 2,048-step batch:
-add `--rollout-rounds 1 --steps 2` to both preview and execution for a short test.
+For the four-environment G example, add `--rollout-rounds 2 --steps 2` to both
+preview and execution for a complete 2,048-sample batch and two updates.
+With eight environments, use `--rollout-rounds 1 --steps 2`.
 
-Choose an explicit work deadline at least one hour before the reservation end,
-and leave additional time for filesystem export and full foundation cleanup.
-EKS creates a scheduled action to scale the group to zero 40 minutes before
-the Capacity Block ends. Do not modify that action.
+Use fixed work, GPU-release and foundation-cleanup deadlines in either mode,
+including time to verify filesystem export. With a Capacity Block, end work at
+least one hour before its expiry. The block deployment adds a scheduled action
+to scale the group to zero 40 minutes before expiry; do not modify it. Ordinary
+On-Demand has no block-expiry action and still needs independent deadline guards.
 
-The adapter verifies the EKS/node-group identities, pinned release, Capacity Block
-binding and actual EC2/Auto Scaling membership. Ray membership must also match
-before a training phase begins. Zero desired count alone is not proof of release.
+The adapter verifies EKS/node-group identities, pinned releases, the selected
+capacity mode and actual EC2/Auto Scaling membership. Block mode additionally
+checks the reservation binding and window. Ray membership must match before a
+training phase begins. Zero desired count alone is not proof of release.
 
 The operator guard needs `eks:DescribeCluster`, `eks:DescribeNodegroup` and
 `eks:UpdateNodegroupConfig` scoped to the owned cluster/node groups, plus
@@ -72,3 +99,4 @@ The in-cluster controller receives these permissions from the stack.
 Retain the exported full training state and model metadata. Verify S3 export
 completion before deleting FSx, then remove all owned foundation resources.
 The guard releases GPU groups only; it does not remove the CPU node, EKS or FSx.
+The CPU head, control plane, storage and networking remain billable until removed.

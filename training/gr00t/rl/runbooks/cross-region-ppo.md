@@ -15,7 +15,16 @@ be used for learner restoration.
 
 Use the opt-in `cross_region_role=learner|rollout` deployment settings, with
 explicit `cross_region_peer_bucket` and `cross_region_peer_prefix`. Each regional
-runtime exports `on_demand/deployment.json`. Preserve the entire resolved envelope:
+deployment keeps a CPU head and starts only its role's GPU node group at zero.
+The learner can use ordinary On-Demand G capacity or an existing Capacity Block;
+the rollout region does not require the learner's reservation. Runtime settings
+use canonical `backend=eks` and `learner_capacity_mode=on-demand|capacity-block`.
+An omitted mode infers block capacity from a supplied reservation ID, otherwise
+On-Demand. The old `eks-capacity-block` backend name remains an alias. See the
+[EKS lifecycle runbook](eks-capacity-block-learner.md) for four- and eight-GPU
+profiles and deployment inputs; no component purchases a reservation.
+
+Each runtime exports `on_demand/deployment.json`. Preserve the entire resolved envelope:
 role, region, EKS identity, namespace, local head service, Ray address and
 `ray_jobs_address` (`http://<head_service>:8265`), service
 account, runtime ConfigMap, PVC, digest-pinned image, `python_executable` and
@@ -100,7 +109,7 @@ foundation teardown deadline. Never regenerate these times on restart.
 ```python
 class RegionalCapacity:
     def wait(self, role, count, deadline_epoch):
-        # Route to the role's regional EksCapacityBlock and readiness probe.
+        # Route to the role's EKS adapter and its configured capacity mode.
         # Return only after actual instance AND local Ray readiness/release.
         # Convert epoch to monotonic at the existing adapter boundary.
         # Raise on failure or deadline expiry.
@@ -231,3 +240,6 @@ input fingerprints and lineage, exact transferred bytes and timings, isolated
 same-batch replay with recorded numerical tolerance, disconnect/deadline behavior,
 and independently audited cleanup in both regions. Offline tests or transport
 success alone do not establish that the training goal is complete.
+The new G-family cross-region path has not yet been exercised live. Qualification
+on a G profile would validate its wiring and state lifecycle, not H100/H200
+performance or Capacity Block allocation/reacquisition.
