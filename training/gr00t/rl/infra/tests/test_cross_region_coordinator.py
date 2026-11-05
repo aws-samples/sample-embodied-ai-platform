@@ -142,6 +142,7 @@ class FakeRayJobs:
         self.status = "SUCCEEDED"
         self.calls = []
         self.lose_submit = False
+        self.reject_submit_once = False
 
     def call(self, method, path, *, deadline, body=None):
         self.calls.append((method, path, deadline, body))
@@ -152,6 +153,9 @@ class FakeRayJobs:
         if path.endswith("/stop"):
             self.status = "STOPPED"
             return {"stopped": True}
+        if self.reject_submit_once:
+            self.reject_submit_once = False
+            raise RayJobsUnavailable("request did not reach Ray")
         self.payload = copy.deepcopy(body)
         if self.lose_submit:
             raise RayJobsUnavailable("accepted submission; response lost")
@@ -433,7 +437,29 @@ class CoordinatorContracts(unittest.TestCase):
                 self.assertEqual(len(self.kubectl.created), 5)
 
     def test_publication_failure_after_commit_retries_without_training_again(self):
-        self.publish_error = OSError("transient transfer failure")
+        from botocore.exceptions import ConnectionClosedError
+        self.publish_error = ConnectionClosedError(endpoint_url="https://s3.example")
+        result = self.coordinator().run()
+        self.assertEqual(result["status"], "succeeded", result)
+        self.assertEqual(self.executions.count(("bootstrap", 0)), 1)
+
+    def test_permanent_publication_error_fails_without_waiting_or_retraining(self):
+        for error in (S3Error("AccessDenied"), S3Error("NoSuchBucket"),
+                      PermissionError("local artifact unreadable")):
+            with self.subTest(error=type(error).__name__, detail=str(error)):
+                self.setUp()
+                self.publish_error = error
+                started = self.clock()
+                result = self.coordinator().run()
+                self.assertEqual(result["status"], "failed", result)
+                self.assertIn(type(error).__name__, result["error"])
+                self.assertEqual(self.clock(), started)
+                self.assertEqual(self.executions, [("bootstrap", 0)])
+                self.assertEqual(len(self.transfers), 1)
+                self.assertTrue(result["compute_released"])
+
+    def test_s3_slowdown_publication_retries_committed_output(self):
+        self.publish_error = S3Error("SlowDown")
         result = self.coordinator().run()
         self.assertEqual(result["status"], "succeeded", result)
         self.assertEqual(self.executions.count(("bootstrap", 0)), 1)
@@ -744,6 +770,52 @@ class CoordinatorContracts(unittest.TestCase):
             execute_child(request, attempt, jobs=jobs, wall=self.clock, sleep=self.clock.sleep)
         self.assertFalse(any(c[0] == "POST" for c in jobs.calls))
 
+    def test_ray_jobs_retries_unaccepted_submission_with_identical_payload(self):
+        request = self.authorized_request()
+        attempt = self.ray_attempt(request)
+        jobs = FakeRayJobs()
+        jobs.reject_submit_once = True
+        execute_child(request, attempt, jobs=jobs, wall=self.clock, sleep=self.clock.sleep)
+        posts = [call for call in jobs.calls if call[0] == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0][3], posts[1][3])
+        self.assertLess(self.clock(), request["deadline_epoch"])
+
+    def test_ray_jobs_does_not_resubmit_acknowledged_job_after_missing_get(self):
+        request = self.authorized_request()
+        attempt = self.ray_attempt(request)
+        jobs = FakeRayJobs()
+        original_call = jobs.call
+        missing_reads = []
+        def call(method, path, **kwargs):
+            if method == "GET" and path != "/api/version" and jobs.payload is not None:
+                missing_reads.append(path)
+                return None
+            return original_call(method, path, **kwargs)
+        jobs.call = call
+        with self.assertRaises(TimeoutError):
+            execute_child(request, attempt, jobs=jobs, wall=self.clock, sleep=self.clock.sleep)
+        self.assertTrue(missing_reads)
+        self.assertEqual(len([c for c in jobs.calls if c[0] == "POST"]), 1)
+
+    def test_ray_jobs_unaccepted_retries_keep_original_deadline(self):
+        request = self.authorized_request()
+        attempt = self.ray_attempt(request)
+        jobs = FakeRayJobs()
+        original_call = jobs.call
+        def call(method, path, **kwargs):
+            if method == "POST" and path == "/api/jobs/":
+                jobs.reject_submit_once = True
+            return original_call(method, path, **kwargs)
+        jobs.call = call
+        with self.assertRaises(TimeoutError):
+            execute_child(request, attempt, jobs=jobs, wall=self.clock, sleep=self.clock.sleep)
+        posts = [c for c in jobs.calls if c[0] == "POST"]
+        self.assertGreater(len(posts), 1)
+        self.assertTrue(all(c[2] == request["deadline_epoch"] for c in posts))
+        self.assertTrue(all(c[3] == posts[0][3] for c in posts))
+        self.assertIsNone(jobs.payload)
+
     def test_ray_jobs_http_calls_have_short_explicit_timeouts(self):
         class Reply(io.BytesIO):
             pass
@@ -756,6 +828,48 @@ class CoordinatorContracts(unittest.TestCase):
         client.call("GET", "/api/version", deadline=self.clock() + 100)
         client.call("GET", "/api/version", deadline=self.clock() + 2)
         self.assertEqual([timeout for _, timeout in calls], [5, 2])
+
+    def test_ray_jobs_version_probe_retries_connection_loss_before_dispatch(self):
+        request = self.authorized_request()
+        attempt = self.ray_attempt(request)
+        jobs = FakeRayJobs()
+        original_call = jobs.call
+        version_calls = []
+        def call(method, path, **kwargs):
+            if path == "/api/version":
+                version_calls.append(kwargs["deadline"])
+                if len(version_calls) == 1:
+                    raise RayJobsUnavailable("dashboard temporarily unreachable")
+            return original_call(method, path, **kwargs)
+        jobs.call = call
+        execute_child(request, attempt, jobs=jobs, wall=self.clock, sleep=self.clock.sleep)
+        self.assertEqual(version_calls, [request["deadline_epoch"]] * 2)
+        self.assertEqual(len([c for c in jobs.calls if c[0] == "POST"]), 1)
+
+    def test_ray_jobs_rejects_incompatible_version_without_dispatch(self):
+        request = self.authorized_request()
+        attempt = self.ray_attempt(request)
+        jobs = FakeRayJobs()
+        jobs.call = lambda *args, **kwargs: {"ray_version": "2.48.0"}
+        with self.assertRaisesRegex(StoreError, "pinned Ray 2.47.0"):
+            execute_child(request, attempt, jobs=jobs, wall=self.clock, sleep=self.clock.sleep)
+        self.assertEqual(self.clock(), 1000)
+        self.assertIsNone(jobs.payload)
+
+    def test_ray_jobs_version_unavailable_is_bounded_without_dispatch(self):
+        request = self.authorized_request()
+        attempt = self.ray_attempt(request)
+        calls = []
+        class Unavailable:
+            def call(self, method, path, **kwargs):
+                calls.append((method, path, kwargs["deadline"]))
+                raise RayJobsUnavailable("dashboard unavailable")
+        with self.assertRaises(TimeoutError):
+            execute_child(request, attempt, jobs=Unavailable(),
+                          wall=self.clock, sleep=self.clock.sleep)
+        self.assertEqual(self.clock(), request["deadline_epoch"])
+        self.assertTrue(calls)
+        self.assertTrue(all(c == ("GET", "/api/version", request["deadline_epoch"]) for c in calls))
 
     def test_head_driver_requires_its_local_ray_session_address(self):
         request = self.authorized_request()

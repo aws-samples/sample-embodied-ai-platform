@@ -292,7 +292,7 @@ def execute_child(request, attempt, *, wall=time.time, sleep=time.sleep, jobs=No
     directory = Path(attempt).parent.parent / "regional-requests" / request["request_id"]
     publish_json(directory / "ray-submission.json", payload)
     path = "/api/jobs/" + payload["submission_id"]
-    terminal, submitted, owned = False, False, False
+    terminal, submitted, acknowledged, owned = False, False, False, False
 
     def observe(info):
         nonlocal owned
@@ -309,13 +309,16 @@ def execute_child(request, attempt, *, wall=time.time, sleep=time.sleep, jobs=No
         return info["status"]
 
     try:
-        version = client.call("GET", "/api/version", deadline=request["deadline_epoch"])
-        if not version or version.get("ray_version") != "2.47.0":
-            raise StoreError("The local Ray Jobs dashboard must serve pinned Ray 2.47.0")
+        version_checked = False
         while True:
             if wall() >= request["deadline_epoch"]:
                 raise TimeoutError("Native Ray job exceeded its original deadline")
             try:
+                if not version_checked:
+                    version = client.call("GET", "/api/version", deadline=request["deadline_epoch"])
+                    if not version or version.get("ray_version") != "2.47.0":
+                        raise StoreError("The local Ray Jobs dashboard must serve pinned Ray 2.47.0")
+                    version_checked = True
                 info = client.call("GET", path, deadline=request["deadline_epoch"])
                 status = observe(info)
                 if status in ("SUCCEEDED", "FAILED", "STOPPED"):
@@ -324,13 +327,17 @@ def execute_child(request, attempt, *, wall=time.time, sleep=time.sleep, jobs=No
                     if status != "SUCCEEDED":
                         raise StoreError(f"Native Ray job {status}: {info.get('message', '')}")
                     return
-                if info is None and not submitted:
-                    # Persist the exact payload before the first POST. An ambiguous
-                    # response is reconciled by ID, never by creating a new ID.
+                if info is None and not (acknowledged or owned):
+                    # Retry an unacknowledged request only after GET reports
+                    # absence, retaining the exact submission ID and payload.
+                    # Ray 2.47 conditionally creates that ID (overwrite=False),
+                    # so concurrent/lost POST responses cannot start a second
+                    # supervisor. Once accepted or observed, never resubmit.
                     submitted = True
                     answer = client.call("POST", "/api/jobs/", deadline=request["deadline_epoch"], body=payload)
                     if not answer or answer.get("submission_id") != payload["submission_id"]:
                         raise StoreError("Ray Jobs returned a different submission ID")
+                    acknowledged = True
             except RayJobsUnavailable:
                 pass  # short observation retries, bounded by the same absolute deadline
             sleep(min(1, max(0, request["deadline_epoch"] - wall())))
@@ -381,6 +388,27 @@ def arm_deadline(deadline_epoch, wall, *, hard_stop_epoch=None):
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, remaining)
     return previous
+
+
+def transient_publication_error(error):
+    """Retry transport/service interruptions, never permissions or local I/O."""
+    from botocore.exceptions import (
+        ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError,
+        IncompleteReadError, ReadTimeoutError, ResponseStreamingError,
+    )
+    if isinstance(error, (
+        ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError,
+        IncompleteReadError, ReadTimeoutError, ResponseStreamingError,
+    )):
+        return True
+    response = getattr(error, "response", {})
+    return (response.get("Error", {}).get("Code") in {
+        "SlowDown", "Throttling", "ThrottlingException", "TooManyRequestsException",
+        "RequestTimeout", "RequestTimeoutException", "InternalError",
+        "InternalFailure", "InternalServerError", "ServiceUnavailable",
+    } or response.get("ResponseMetadata", {}).get("HTTPStatusCode") in {
+        429, 500, 502, 503, 504,
+    })
 
 
 def run_job(request, *, clients=s3_client, store_factory=None, transport_factory=None,
@@ -474,7 +502,9 @@ def run_job(request, *, clients=s3_client, store_factory=None, transport_factory
                     break
                 except (StoreError, ValueError, TimeoutError):
                     raise
-                except Exception:
+                except Exception as publication_error:
+                    if not transient_publication_error(publication_error):
+                        raise
                     if wall() >= request["deadline_epoch"]:
                         raise TimeoutError("Output publication deadline expired") from None
                     sleep(min(1, max(0, request["deadline_epoch"] - wall())))

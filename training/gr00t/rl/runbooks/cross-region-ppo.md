@@ -117,6 +117,11 @@ The parent adapter must enforce the original deadlines, check the independent
 guard, and confirm remote Ray readiness with short calls. The coordinator cannot
 enforce an adapter deadline if the adapter blocks forever. Capacity acquisition
 and phase deadlines are persisted and bounded by the role/run cutoffs.
+The phase clock starts before capacity acquisition. Its budget must cover
+release/recycling, readiness, input transfer, native execution and output export.
+`acquire_seconds` is a sublimit within that clock, not additional execution time.
+Measure cold node startup separately from a CPU-head preflight, and allow for
+replacement nodes to pull the runtime image again.
 
 ## Preview, execute and resume
 
@@ -141,6 +146,11 @@ All CPU, GPU, memory and custom resource arguments are omitted so pinned Ray
 2.47 runs the driver on the existing head. Preflight must confirm the dashboard
 serves Ray 2.47.0 and that worker-node driver placement has not been enabled.
 No additional Ray node is created.
+Temporary dashboard connection failures, including the initial version check,
+retry within the original deadline. If a submission response is lost, the
+driver reconciles the same ID; it resends the identical payload only while the
+job remains absent and has never been acknowledged or observed. An incompatible
+Ray version or a conflicting job identity stops dispatch.
 
 The head driver reads the request and writes its log on the shared regional FSx
 path. Ray Jobs supplies its local GCS address; the driver checks it against the
@@ -191,6 +201,9 @@ results are at
 under `regional-requests/<request-id>/result.json`; the native child log is adjacent.
 Missing or invalid results mean unknown. Each learner success requires both its
 full export receipt and policy receipt with the same native artifact ID.
+Temporary S3 service or connection failures retry publication of the committed
+output. Authorization, configuration and local file errors fail immediately
+with their original error; they do not restart native training.
 
 Focused offline qualification:
 
