@@ -155,6 +155,12 @@ Artifacts live at `/mnt/fsx/rl-training/on-demand/<run-id>/`:
 | `events.jsonl`, `logs/` | Controller transitions and native phase logs |
 | `result.json` | Completed steps, final artifact and release status |
 
+If the `kubectl exec` connection closes, reconnect and check the native process,
+`result.json` and the phase logs. A lost connection does not establish that the
+controller stopped. Wait for its terminal result before checking exports and
+removing the foundation while the work window remains open. Keep the original
+deadline guards active; a missing result file must not extend cleanup deadlines.
+
 On success or failure, the controller attempts to release both GPU groups.
 Success requires the requested updates to be committed and release confirmed.
 `compute_released` refers to GPU groups, not the foundation. After a controller
