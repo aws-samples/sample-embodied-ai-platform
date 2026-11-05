@@ -432,6 +432,7 @@ class Coordinator:
             raise StoreError("Execution requires an injected capacity.wait(role,count,deadline_epoch)")
         with self.authority.acquire() as self.owner:
             error, current, released = None, None, False
+            failure_observation, observation_error = None, None
             try:
                 if retry is not None:
                     self.retry(*retry)
@@ -441,6 +442,25 @@ class Coordinator:
                     current = self.phase("learn", version, current, batch)
             except BaseException as exc:
                 error = f"{type(exc).__name__}: {exc}"
+                # Cleanup can outlive this process. Persist the actual exception
+                # first, as an immutable nonterminal observation, not a result.
+                # A journal failure must never block either role's cleanup.
+                try:
+                    path = self.journal / "failure-observations" / (uuid.uuid4().hex + ".json")
+                    publish_json(path, {
+                        "schema": 1, "event": "coordinator_failure", "terminal": False,
+                        "run_hash": self.owner["run_hash"],
+                        "authority_id": self.owner["authority_id"],
+                        "reason": error, "observed_at_epoch": self.wall(),
+                        "deadline_epoch": self.owner["deadline_epoch"],
+                        "cleanup_deadline_epoch": self.owner["cleanup_deadline_epoch"],
+                        "role_deadline_epochs": {
+                            role: self.config[role]["deadline_epoch"] for role in ("learner", "rollout")},
+                        "cleanup_pending": True,
+                    })
+                    failure_observation = str(path.relative_to(self.journal))
+                except BaseException as write_error:
+                    observation_error = f"{type(write_error).__name__}: {write_error}"
             finally:
                 errors = []
                 for role in ("learner", "rollout"):
@@ -456,6 +476,10 @@ class Coordinator:
                       "checkpoint": current, "compute_released": released, "error": error,
                       "deadline_epoch": self.config["spec"]["hard_deadline_epoch"],
                       "cleanup_deadline_epoch": self.config["cleanup_deadline_epoch"]}
+            if failure_observation is not None:
+                result["failure_observation"] = failure_observation
+            if observation_error is not None:
+                result["failure_observation_error"] = observation_error
             replace_json(self.journal / "coordinator-result.json", result)
             return result
 

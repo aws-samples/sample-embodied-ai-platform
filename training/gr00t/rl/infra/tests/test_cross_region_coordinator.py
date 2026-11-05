@@ -3,6 +3,7 @@ import copy
 from contextlib import redirect_stdout
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import subprocess
@@ -483,6 +484,77 @@ class CoordinatorContracts(unittest.TestCase):
         result = self.coordinator().run()
         self.assertFalse(result["compute_released"])
         self.assertEqual(self.capacity.calls[-1], ("rollout", 0, 2100))
+
+    def test_failure_observation_precedes_release_even_when_cleanup_process_exits(self):
+        journal = Path(self.config["journal_directory"])
+        marker = self.root / "first-release.json"
+        reason = "RuntimeError: injected prewarm verification failure"
+
+        def interrupted_coordinator():
+            def wait(role, count, deadline):
+                if count:
+                    raise RuntimeError("injected prewarm verification failure")
+                observations = list((journal / "failure-observations").glob("*.json"))
+                self.assertEqual(len(observations), 1)
+                observed = json.loads(observations[0].read_text())
+                self.assertEqual(observed["reason"], reason)
+                publish_json(marker, {"role": role, "count": count, "deadline": deadline,
+                                      "observation": observed})
+                # Simulate the outer guard killing cleanup before a result write.
+                os._exit(73)
+
+            self.capacity.wait = wait
+            self.coordinator().run()
+
+        process = multiprocessing.get_context("fork").Process(target=interrupted_coordinator)
+        process.start()
+        try:
+            process.join(timeout=10)
+            self.assertEqual(process.exitcode, 73)
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+        first_release = json.loads(marker.read_text())
+        self.assertEqual((first_release["role"], first_release["count"]), ("learner", 0))
+        self.assertEqual(first_release["deadline"], 2100)
+        observed = first_release["observation"]
+        self.assertEqual(observed["run_hash"], digest(self.config["spec"]))
+        self.assertEqual(observed["deadline_epoch"], 2000)
+        self.assertEqual(observed["cleanup_deadline_epoch"], 2100)
+        self.assertEqual(observed["role_deadline_epochs"], {"learner": 2000, "rollout": 2000})
+        self.assertEqual(observed["observed_at_epoch"], 1000)
+        self.assertFalse(observed["terminal"])
+        self.assertTrue(observed["cleanup_pending"])
+        self.assertFalse((journal / "coordinator-result.json").exists())
+
+    def test_failure_observation_write_error_does_not_prevent_cleanup(self):
+        self.capacity.fail = ("learner", 1)
+
+        def failing_publish(path, value):
+            if Path(path).parent.name == "failure-observations":
+                raise OSError("injected journal write failure")
+            return publish_json(path, value)
+
+        with patch("on_demand.cross_region.publish_json", side_effect=failing_publish):
+            result = self.coordinator().run()
+        self.assertEqual(self.capacity.calls[-2:], [("learner", 0, 2100), ("rollout", 0, 2100)])
+        self.assertTrue(result["compute_released"])
+        self.assertEqual(result["error"], "RuntimeError: capacity fixture failure")
+        self.assertEqual(result["failure_observation_error"], "OSError: injected journal write failure")
+        self.assertNotIn("failure_observation", result)
+
+    def test_new_failures_preserve_prior_nonterminal_observations(self):
+        self.capacity.fail = ("learner", 1)
+        first = self.coordinator().run()
+        path = Path(self.config["journal_directory"]) / first["failure_observation"]
+        original_bytes = path.read_bytes()
+        self.clock.sleep(5)
+        second = self.coordinator().run()
+        self.assertNotEqual(first["failure_observation"], second["failure_observation"])
+        self.assertEqual(path.read_bytes(), original_bytes)
+        latest = Path(self.config["journal_directory"]) / second["failure_observation"]
+        self.assertEqual(json.loads(latest.read_text())["observed_at_epoch"], 1005)
 
     def test_acquisition_deadline_does_not_reset_on_restart(self):
         self.capacity.fail = ("learner", 1)
