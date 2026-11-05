@@ -89,6 +89,9 @@ class EKSKubeRayStack(Stack):
         train_run_id: str = None,
         learner_lifecycle: str = "always-on",
         control_node_ami_release: str = None,
+        cross_region_role: str = None,
+        cross_region_peer_bucket: str = None,
+        cross_region_peer_prefix: str = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -102,8 +105,25 @@ class EKSKubeRayStack(Stack):
         if learner_lifecycle not in ("always-on", "on-demand"):
             raise ValueError("learner_lifecycle must be always-on or on-demand")
         on_demand = learner_lifecycle == "on-demand"
+        if cross_region_role is not None:
+            import re
+            if cross_region_role not in ("rollout", "learner") or not on_demand:
+                raise ValueError("cross_region_role requires rollout or learner and on-demand lifecycle")
+            if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", image_uri or ""):
+                raise ValueError("Cross-region roles require an image pinned by digest")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", cross_region_peer_bucket or ""):
+                raise ValueError("Cross-region roles require an explicit peer bucket name")
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", cross_region_peer_prefix or "")
+                    or any(p in ("", ".", "..") for p in cross_region_peer_prefix.split("/"))):
+                raise ValueError("Cross-region roles require a nonempty peer prefix without wildcards or traversal")
+            if cross_region_peer_bucket == s3_data_bucket:
+                raise ValueError("Cross-region roles require distinct regional buckets")
+            if cross_region_role == "rollout" and capacity_reservation_id:
+                raise ValueError("A rollout-only deployment must not specify a learner Capacity Block")
+        elif cross_region_peer_bucket is not None or cross_region_peer_prefix is not None:
+            raise ValueError("Peer permissions require an explicit cross_region_role")
         if on_demand:
-            if is_eval or not capacity_reservation_id:
+            if is_eval or (cross_region_role != "rollout" and not capacity_reservation_id):
                 raise ValueError("EKS on-demand learner requires train mode and an explicit Capacity Block")
             if not control_node_ami_release:
                 raise ValueError("EKS on-demand learner requires a pinned control_node_ami_release")
@@ -354,7 +374,7 @@ class EKSKubeRayStack(Stack):
                 version=learner_lt.attr_latest_version_number,
             )
             learner_ng = cluster.add_nodegroup_capacity("LearnerNodes", **learner_ng_kwargs)
-        elif not is_eval:
+        elif not is_eval and cross_region_role != "rollout":
             # Train mode with NO capacity reservation: still create a schedulable
             # learner NG, otherwise the head pod (nodeSelector node-role=learner)
             # has nowhere to land and the RayCluster never forms. This is a plain
@@ -396,18 +416,20 @@ class EKSKubeRayStack(Stack):
         # can succeed even after the training NG's CR has expired. Both NGs coexist
         # in the cluster; scaling is orthogonal. Head pod nodeSelector routes by
         # is_eval (region 11).
-        eval_learner_ng = cluster.add_nodegroup_capacity(
-            "EvalLearnerNodes",
-            instance_types=[ec2.InstanceType(rollout_instance_type)],
-            ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
-            release_version=node_ami_release,
-            min_size=0,
-            max_size=1,
-            desired_size=1 if provision_nodes and is_eval else 0,
-            disk_size=200,
-            labels={"node-role": "eval-learner"},
-            subnets=ec2.SubnetSelection(subnets=eval_learner_subnets),
-        )
+        eval_learner_ng = None
+        if cross_region_role is None:
+            eval_learner_ng = cluster.add_nodegroup_capacity(
+                "EvalLearnerNodes",
+                instance_types=[ec2.InstanceType(rollout_instance_type)],
+                ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
+                release_version=node_ami_release,
+                min_size=0,
+                max_size=1,
+                desired_size=1 if provision_nodes and is_eval else 0,
+                disk_size=200,
+                labels={"node-role": "eval-learner"},
+                subnets=ec2.SubnetSelection(subnets=eval_learner_subnets),
+            )
 
         # Rollout NG subnet selection (capacity-resilient knob).
         # Default-off: when rollout_subnet_ids is unset, this list is exactly
@@ -425,18 +447,20 @@ class EKSKubeRayStack(Stack):
         else:
             rollout_subnets = [fsx_subnet]
 
-        rollout_ng = cluster.add_nodegroup_capacity(
-            "RolloutNodes",
-            instance_types=[ec2.InstanceType(rollout_instance_type)],
-            ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
-            release_version=node_ami_release,
-            min_size=0,
-            max_size=num_rollout_workers,
-            desired_size=num_rollout_workers if provision_nodes else 0,
-            disk_size=200,
-            labels={"node-role": "rollout"},
-            subnets=ec2.SubnetSelection(subnets=rollout_subnets),
-        )
+        rollout_ng = None
+        if cross_region_role != "learner":
+            rollout_ng = cluster.add_nodegroup_capacity(
+                "RolloutNodes",
+                instance_types=[ec2.InstanceType(rollout_instance_type)],
+                ami_type=eks.NodegroupAmiType.AL2023_X86_64_NVIDIA,
+                release_version=node_ami_release,
+                min_size=0,
+                max_size=num_rollout_workers,
+                desired_size=num_rollout_workers if provision_nodes else 0,
+                disk_size=200,
+                labels={"node-role": "rollout"},
+                subnets=ec2.SubnetSelection(subnets=rollout_subnets),
+            )
         for group in (learner_ng, eval_learner_ng, rollout_ng):
             if group is not None:
                 group.node.add_dependency(*core_addons, *client_ingress)
@@ -468,7 +492,8 @@ class EKSKubeRayStack(Stack):
                 "CloudWatchAgentServerPolicy"
             )
             for _ng in _cw_node_groups:
-                _ng.role.add_managed_policy(_cw_policy)
+                if _ng is not None:
+                    _ng.role.add_managed_policy(_cw_policy)
 
             cw_addon = eks.CfnAddon(
                 self,
@@ -479,8 +504,10 @@ class EKSKubeRayStack(Stack):
                 resolve_conflicts="OVERWRITE",
             )
             # The agent/Fluent Bit DaemonSet needs nodes present to schedule onto.
-            cw_addon.node.add_dependency(rollout_ng)
-            cw_addon.node.add_dependency(eval_learner_ng)
+            if rollout_ng is not None:
+                cw_addon.node.add_dependency(rollout_ng)
+            if eval_learner_ng is not None:
+                cw_addon.node.add_dependency(eval_learner_ng)
 
             # Bound retention on the (runtime-created, non-CFN) Container Insights log
             # groups. LogRetention creates the group if absent + sets retention via a
@@ -548,8 +575,10 @@ class EKSKubeRayStack(Stack):
         )
         if learner_ng is not None:
             nvidia_chart.node.add_dependency(learner_ng)
-        nvidia_chart.node.add_dependency(eval_learner_ng)
-        nvidia_chart.node.add_dependency(rollout_ng)
+        if eval_learner_ng is not None:
+            nvidia_chart.node.add_dependency(eval_learner_ng)
+        if rollout_ng is not None:
+            nvidia_chart.node.add_dependency(rollout_ng)
         # endregion
 
         # ==============================================================
@@ -751,7 +780,13 @@ class EKSKubeRayStack(Stack):
             enable_cloudwatch_logs=enable_cloudwatch_logs,
             control_node_ami_release=control_node_ami_release,
             kubernetes_version=kubernetes_version,
-            eks_nodegroups={"learner": learner_ng, "rollout": rollout_ng} if on_demand else None,
+            eks_nodegroups={name: group for name, group in
+                            (("learner", learner_ng), ("rollout", rollout_ng))
+                            if group is not None} if on_demand else None,
+            cross_region_role=cross_region_role,
+            local_bucket=s3_data_bucket,
+            peer_bucket=cross_region_peer_bucket,
+            peer_prefix=cross_region_peer_prefix,
             settings={
                 "image_uri": image_uri, "node_ami_release": node_ami_release,
                 "kubernetes_version": kubernetes_version,
@@ -1058,18 +1093,20 @@ class EKSKubeRayStack(Stack):
                 value=learner_ng.nodegroup_arn,
                 description=f"Learner node group ARN ({learner_instance_type})",
             )
-        CfnOutput(
-            self,
-            "EvalLearnerNodeGroupArn",
-            value=eval_learner_ng.nodegroup_arn,
-            description=f"Eval-mode learner node group ARN ({rollout_instance_type}, ON_DEMAND, no CR)",
-        )
-        CfnOutput(
-            self,
-            "RolloutNodeGroupArn",
-            value=rollout_ng.nodegroup_arn,
-            description=f"Rollout node group ARN ({rollout_instance_type})",
-        )
+        if eval_learner_ng is not None:
+            CfnOutput(
+                self,
+                "EvalLearnerNodeGroupArn",
+                value=eval_learner_ng.nodegroup_arn,
+                description=f"Eval-mode learner node group ARN ({rollout_instance_type}, ON_DEMAND, no CR)",
+            )
+        if rollout_ng is not None:
+            CfnOutput(
+                self,
+                "RolloutNodeGroupArn",
+                value=rollout_ng.nodegroup_arn,
+                description=f"Rollout node group ARN ({rollout_instance_type})",
+            )
         CfnOutput(
             self,
             "KubeconfigCommand",

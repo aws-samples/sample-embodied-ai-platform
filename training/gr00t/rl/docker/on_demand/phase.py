@@ -8,7 +8,7 @@ import sys
 import time
 
 from .checkpoint import required_native_files
-from .config import partition, phase_config, verify_inputs, verify_upstream
+from .config import partition, phase_config, validate_phase_role, verify_inputs, verify_upstream
 from .scheduler import create_cluster
 from .store import Store, StoreError, publish_json
 
@@ -84,7 +84,9 @@ def cleanup_phase(groups, env_group=None):
         ray.shutdown()
 
 
-def execute(spec, phase, version, attempt):
+def execute(spec, phase, version, attempt, *, role=None):
+    if role is not None:
+        validate_phase_role(phase, role)
     verify_inputs(spec["inputs"])
     environment()
     from omegaconf import OmegaConf
@@ -94,7 +96,11 @@ def execute(spec, phase, version, attempt):
     from rlinf.utils.placement import HybridComponentPlacement
     from .workers import CollectEnvWorker, CollectWorker, LearnWorker
 
-    store = Store(spec["run_directory"], spec)
+    if role is None:
+        store = Store(spec["run_directory"], spec)
+    else:
+        from .cross_region_store import regional_store
+        store = regional_store(spec, role=role)
     kind, output_version = ("batch", version) if phase == "collect" else (
         "checkpoint", 0 if phase == "bootstrap" else version + 1)
     existing = store.load(kind, output_version)
@@ -106,9 +112,14 @@ def execute(spec, phase, version, attempt):
     weights = parent["directory"] / "actor/model_state_dict/full_weights.pt" if phase == "collect" else None
     cluster = create_cluster("gr00t_ondemand_" + Path(attempt).name)
     nodes = observed_nodes(cluster)
-    cfg = OmegaConf.create(phase_config(spec, nodes, phase, version, weights))
-    cfg = validate_cfg(cfg)
-    placement = HybridComponentPlacement(cfg, cluster)
+    try:
+        cfg = OmegaConf.create(phase_config(spec, nodes, phase, version, weights, role=role))
+        cfg = validate_cfg(cfg)
+        placement = HybridComponentPlacement(cfg, cluster)
+    except BaseException:
+        if role is not None:
+            cleanup_phase([])
+        raise
     groups = []
     env_group = None
     started = time.monotonic()

@@ -116,12 +116,55 @@ def verify_inputs(expected):
         raise StoreError("Shared code or model metadata changed during the run")
 
 
-def phase_placement(nodes, phase, learner_gpus, rollout_workers):
+def validate_phase_role(phase, role):
+    if role not in ("rollout", "learner"):
+        raise StoreError("Regional role must be rollout or learner")
+    allowed = {"rollout": {"collect"}, "learner": {"bootstrap", "learn"}}
+    if phase not in allowed[role]:
+        raise StoreError(f"Regional role {role} cannot execute phase {phase}")
+
+
+def regional_placement(nodes, phase, learner_gpus, rollout_workers, role):
+    validate_phase_role(phase, role)
+    if learner_gpus not in (4, 8) or not 1 <= rollout_workers <= 16:
+        raise StoreError("Unsupported regional worker counts")
+    if sorted(n["rank"] for n in nodes) != list(range(len(nodes))):
+        raise StoreError("Regional node ranks must be unique and contiguous")
+    accelerators = []
+    for node in sorted(nodes, key=lambda n: n["rank"]):
+        if len(node["accelerators"]) != node["gpus"]:
+            raise StoreError("Regional accelerator inventory does not match GPU count")
+        accelerators.extend(node["accelerators"])
+    if accelerators != list(range(len(accelerators))):
+        raise StoreError("Regional accelerator ranks must be unique and contiguous")
+    control = [n for n in nodes if n["role"] == "control"]
+    local = [n for n in nodes if n["role"] == role]
+    if (len(control) != 1 or control[0]["gpus"]
+            or len(nodes) != len(control) + len(local)):
+        raise StoreError("Regional cluster requires one CPU control node and only its local role")
+    expected_nodes, expected_gpus = (rollout_workers, 1) if role == "rollout" else (1, learner_gpus)
+    if len(local) != expected_nodes or any(n["gpus"] != expected_gpus for n in local):
+        raise StoreError("Regional GPU topology does not match the request")
+    # Pinned ComponentPlacement's reserved "node" group counts processes
+    # independently of GPUs. The absent component is a logical destination for
+    # native world-size/partition validation only; phase.execute never launches it.
+    logical_count = learner_gpus if role == "rollout" else rollout_workers
+    logical = {"node_group": "node",
+               "placement": f'{control[0]["rank"]}:0-{logical_count - 1}'}
+    physical = ",".join(str(a) for n in sorted(local, key=lambda n: n["rank"])
+                        for a in n["accelerators"])
+    return ({"actor": logical, "env,rollout": physical} if role == "rollout"
+            else {"actor": physical, "env,rollout": logical})
+
+
+def phase_placement(nodes, phase, learner_gpus, rollout_workers, *, role=None):
     """Use observed node roles, not IP ordering or fixed global GPU ordinals.
 
     During collection the actor is only a logical destination for the serialized
     partition map. No actor worker is launched on that CPU placement.
     """
+    if role is not None:
+        return regional_placement(nodes, phase, learner_gpus, rollout_workers, role)
     if phase not in {"bootstrap", "collect", "learn"}:
         raise StoreError("Unknown phase")
     control = [n for n in nodes if n["role"] == "control"]
@@ -145,11 +188,12 @@ def phase_placement(nodes, phase, learner_gpus, rollout_workers):
     return {"actor": actor, "env,rollout": ",".join(map(str, rollout_ranks))}
 
 
-def phase_config(spec, nodes, phase, version, checkpoint_weights=None):
+def phase_config(spec, nodes, phase, version, checkpoint_weights=None, *, role=None):
     cfg = copy.deepcopy(spec["training"])
     cfg["cluster"] = {
         "num_nodes": len(nodes),
-        "component_placement": phase_placement(nodes, phase, spec["learner_gpus"], spec["rollout_workers"]),
+        "component_placement": phase_placement(
+            nodes, phase, spec["learner_gpus"], spec["rollout_workers"], role=role),
     }
     cfg["runner"]["max_epochs"] = spec["steps"]
     cfg["runner"]["resume_dir"] = None

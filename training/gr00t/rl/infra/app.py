@@ -171,6 +171,13 @@ env = cdk.Environment(
 
 _raw_backend = app.node.try_get_context("compute_backend")
 compute_backend = _raw_backend or "eks"
+cross_region_role = app.node.try_get_context("cross_region_role")
+if cross_region_role is not None and (
+        compute_backend != "eks" or cross_region_role not in ("rollout", "learner")):
+    raise SystemExit("cross_region_role requires compute_backend=eks and rollout or learner")
+if cross_region_role is None and any(app.node.try_get_context(key) is not None for key in (
+        "cross_region_peer_bucket", "cross_region_peer_prefix")):
+    raise SystemExit("Cross-region peer permissions require cross_region_role")
 if compute_backend == "batch-mnp":
     raise SystemExit("AWS Batch has been removed. Choose eks, hyperpod-eks or sagemaker.")
 
@@ -292,6 +299,9 @@ elif compute_backend == "eks":
         train_run_id=app.node.try_get_context("train_run_id"),
         learner_lifecycle=app.node.try_get_context("learner_lifecycle") or "always-on",
         control_node_ami_release=app.node.try_get_context("control_node_ami_release"),
+        cross_region_role=cross_region_role,
+        cross_region_peer_bucket=app.node.try_get_context("cross_region_peer_bucket"),
+        cross_region_peer_prefix=app.node.try_get_context("cross_region_peer_prefix"),
         cluster_name=app.node.try_get_context("eks_cluster_name") or "gr00t-rl-eks",
         kubernetes_version=app.node.try_get_context("kubernetes_version") or platform_config.DEFAULT_KUBERNETES_VERSION,
         node_ami_release=app.node.try_get_context("node_ami_release"),
