@@ -25,6 +25,10 @@ Both filesystems need the same logical `/mnt/fsx/...` paths and matching input
 fingerprints. Stage the pinned native runtime, source and input model in each
 region before running. The runtime ConfigMap must include `regional_job.py`,
 `cross_region.py`, `transport.py` and `cross_region_store.py`.
+Each regional CPU head exposes its own pod name, UID and namespace as read-only
+files under `/etc/gr00t-podinfo` through the Kubernetes Downward API. A parent
+preflight can associate filesystem reads with that actual head and its mount
+without adding Kubernetes API permissions to the pod's service account.
 
 The Job service accounts need regional S3 access. Rollout reads the learner policy
 objects and writes its batches/results; learner reads rollout batches and writes

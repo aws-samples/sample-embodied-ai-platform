@@ -182,6 +182,20 @@ class OnDemandRuntime:
         head_template["spec"]["nodeSelector"] = {"node-role": "on-demand-control"}
         head_template["spec"]["serviceAccountName"] = self.service_account.service_account_name
         head_container = head_template["spec"]["containers"][0]
+        if self.cross_region_role is not None:
+            # Let regional preflight associate filesystem reads with the actual
+            # head pod without granting its service account Kubernetes API access.
+            head_template["spec"]["volumes"].append({
+                "name": "on-demand-podinfo",
+                "downwardAPI": {"items": [
+                    {"path": field, "fieldRef": {"fieldPath": "metadata." + field}}
+                    for field in ("name", "uid", "namespace")
+                ]},
+            })
+            head_container["volumeMounts"].append({
+                "name": "on-demand-podinfo", "mountPath": "/etc/gr00t-podinfo",
+                "readOnly": True,
+            })
         head_container["args"] = ["ulimit -n 65536; $KUBERAY_GEN_RAY_START_CMD"]
         head_container["resources"] = {
             "requests": {"cpu": "2", "memory": "8Gi"},

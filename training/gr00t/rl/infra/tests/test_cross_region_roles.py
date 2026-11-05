@@ -162,6 +162,24 @@ class RegionalTemplates(unittest.TestCase):
                        and r["Properties"]["Labels"]["node-role"] == "learner")
         self.assertEqual(learner["CapacityType"], "CAPACITY_BLOCK")
 
+    def test_regional_head_projects_its_own_identity_for_preflight(self):
+        for role, template in self.templates.items():
+            ray = next(m for m in manifests(template["Resources"]) if m["kind"] == "RayCluster")
+            head = ray["spec"]["headGroupSpec"]["template"]["spec"]
+            identity = next(v for v in head["volumes"] if v["name"] == "on-demand-podinfo")
+            self.assertEqual(
+                {item["path"]: item["fieldRef"]["fieldPath"]
+                 for item in identity["downwardAPI"]["items"]},
+                {"uid": "metadata.uid", "name": "metadata.name", "namespace": "metadata.namespace"},
+            )
+            self.assertIn(
+                {"name": "on-demand-podinfo", "mountPath": "/etc/gr00t-podinfo", "readOnly": True},
+                head["containers"][0]["volumeMounts"],
+            )
+            for group in ray["spec"]["workerGroupSpecs"]:
+                self.assertFalse(any(v["name"] == "on-demand-podinfo"
+                                     for v in group["template"]["spec"]["volumes"]))
+
     def test_envelope_matches_rendered_pods(self):
         for role, template in self.templates.items():
             objects = list(manifests(template["Resources"]))
