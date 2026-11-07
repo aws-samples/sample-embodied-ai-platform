@@ -38,7 +38,11 @@ def plain_metrics(value, *, path=(), diagnostics=None):
                 "reason": "upstream_explained_variance_undefined",
             })
             return None
-        raise StoreError("A phase reported non-finite metrics; refusing checkpoint publication")
+        metric_path = "/".join(str(part) for part in ("metrics", *path))
+        raise StoreError(
+            f"A phase reported non-finite metrics at {metric_path} ({number}); "
+            "refusing checkpoint publication"
+        )
     return number
 
 

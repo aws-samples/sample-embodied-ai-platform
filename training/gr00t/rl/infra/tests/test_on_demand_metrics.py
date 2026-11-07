@@ -15,6 +15,12 @@ class MetricContracts(unittest.TestCase):
     def record(self, metrics, phase="learn"):
         return metric_record(metrics, phase=phase, version=1, elapsed_seconds=2.5)
 
+    def test_rejected_critical_metric_identifies_its_path(self):
+        with self.assertRaises(StoreError) as caught:
+            self.record({"training": [{"actor/total_loss": float("nan")}]})
+        self.assertIn("metrics/training/0/actor/total_loss", str(caught.exception))
+        self.assertIn("(nan)", str(caught.exception))
+
     def test_undefined_variance_is_null_with_exact_per_rank_diagnostics(self):
         metrics = {
             "advantages": [{"mean": 0.25} for _ in range(4)],
