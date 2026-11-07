@@ -13,11 +13,13 @@ from .scheduler import create_cluster
 from .store import Store, StoreError, publish_json
 
 
-def plain_metrics(value):
+def plain_metrics(value, *, path=(), diagnostics=None):
     if isinstance(value, dict):
-        return {str(k): plain_metrics(v) for k, v in value.items()}
+        return {str(k): plain_metrics(v, path=path + (k,), diagnostics=diagnostics)
+                for k, v in value.items()}
     if isinstance(value, (tuple, list)):
-        return [plain_metrics(v) for v in value]
+        return [plain_metrics(v, path=path + (i,), diagnostics=diagnostics)
+                for i, v in enumerate(value)]
     if value is None or isinstance(value, (str, bool, int)):
         return value
     try:
@@ -25,8 +27,28 @@ def plain_metrics(value):
     except (ValueError, TypeError):
         return str(value)
     if not math.isfinite(number):
+        # Pinned EmbodiedFSDPActor returns one flat metric dict per rank.
+        # Its critic intentionally emits NaN when explained variance is
+        # undefined. Keep that diagnostic unavailable, never zero or finite.
+        if (math.isnan(number) and diagnostics is not None and len(path) == 3
+                and path[0] == "training" and type(path[1]) is int
+                and path[2] == "critic/explained_variance"):
+            diagnostics.append({
+                "path": ["metrics", *path], "original_value": "NaN",
+                "reason": "upstream_explained_variance_undefined",
+            })
+            return None
         raise StoreError("A phase reported non-finite metrics; refusing checkpoint publication")
     return number
+
+
+def metric_record(metrics, *, phase, version, elapsed_seconds):
+    diagnostics = [] if phase == "learn" else None
+    record = {"phase": phase, "version": version, "elapsed_seconds": elapsed_seconds,
+              "metrics": plain_metrics(metrics, diagnostics=diagnostics)}
+    if diagnostics:
+        record["metric_diagnostics"] = diagnostics
+    return record
 
 
 def environment():
@@ -168,10 +190,9 @@ def execute(spec, phase, version, attempt, *, role=None):
             if sorted(ranks) != list(range(spec["learner_gpus"])):
                 raise StoreError("Not every learner rank saved its training state")
             required = required_native_files(attempt, spec["learner_gpus"])
-        publish_json(Path(attempt) / "metrics.json", {
-            "phase": phase, "version": output_version,
-            "elapsed_seconds": time.monotonic() - started, "metrics": plain_metrics(metrics),
-        })
+        publish_json(Path(attempt) / "metrics.json", metric_record(
+            metrics, phase=phase, version=output_version,
+            elapsed_seconds=time.monotonic() - started))
         committed = store.commit(kind, output_version, attempt, required=required + ["metrics.json"],
                                  metadata={"phase": phase, "nodes": nodes})
         return {"artifact": committed["id"], "kind": kind, "version": output_version}
