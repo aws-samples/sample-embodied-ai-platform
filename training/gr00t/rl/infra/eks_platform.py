@@ -38,6 +38,23 @@ def core_addons(scope, cluster, minor):
     ]
 
 
+def packaged_chart(scope, construct_id, name, version):
+    """Use a verified local chart instead of fetching a repository during deploy."""
+    archive = Path(__file__).resolve().parent / "assets" / f"{name}-{version}.zip"
+    provenance = json.loads(archive.with_suffix(".json").read_text())
+    if (
+        provenance.get("name") != name
+        or provenance.get("version") != version
+        or hashlib.sha256(archive.read_bytes()).hexdigest()
+        != provenance.get("archive_sha256")
+    ):
+        raise ValueError(f"{name} chart does not match its recorded version/checksum")
+    with zipfile.ZipFile(archive) as chart:
+        if "Chart.yaml" not in chart.namelist():
+            raise ValueError("CDK chart assets require Chart.yaml at the ZIP root")
+    return assets.Asset(scope, construct_id, path=str(archive))
+
+
 def kuberay(scope, cluster, version=None, dependencies=()):
     """Install matched operator and CRDs, both tracked by CDK/Helm.
 
@@ -62,9 +79,9 @@ def kuberay(scope, cluster, version=None, dependencies=()):
     for dependency in dependencies:
         crds.node.add_dependency(dependency)
     operator = cluster.add_helm_chart(
-        "KubeRayChart", chart="kuberay-operator", release="kuberay-operator",
-        repository="https://ray-project.github.io/kuberay-helm/",
-        namespace="kuberay-system", create_namespace=True, version=version,
+        "KubeRayChart", release="kuberay-operator",
+        chart_asset=packaged_chart(scope, "KubeRayOperatorAsset", "kuberay-operator", version),
+        namespace="kuberay-system", create_namespace=True,
         skip_crds=True, values={},
     )
     operator.node.add_dependency(crds)

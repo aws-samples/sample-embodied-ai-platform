@@ -1,0 +1,14 @@
+{
+  "kuberay-LICENSE": {
+    "source_url": "https://raw.githubusercontent.com/ray-project/kuberay/0ea404b84e45b7b8822b071c7c02b2afb3bb3eae/LICENSE",
+    "sha256": "24a918b9cf6d1d0aa84f17384038bedbccdd51e815afdd9d1b49b13d4a7dd6d9"
+  },
+  "nvidia-device-plugin-LICENSE": {
+    "source_url": "https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/1b826acc6af3079d8923bac395c3124b8861a9a6/LICENSE",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  "nvidia-device-plugin-THIRD_PARTY_NOTICES.md": {
+    "source_url": "https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/1b826acc6af3079d8923bac395c3124b8861a9a6/THIRD_PARTY_NOTICES.md",
+    "sha256": "bebed55031f98e3c93852cacd3e5741c1b1231203db6e93df10e47bce89db8c1"
+  }
+}

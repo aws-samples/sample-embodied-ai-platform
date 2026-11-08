@@ -51,7 +51,14 @@ class PlatformTests(unittest.TestCase):
         charts=[r["Properties"] for r in resources.values() if "HelmChart" in r["Type"]]
         operator=next(c for c in charts if c.get("Release")=="kuberay-operator")
         self.assertTrue(operator["SkipCrds"])
-        self.assertEqual(operator["Version"],config.KUBERAY_VERSION)
+        # The chart is installed from a vendored, checksum-verified asset, so the
+        # version pin is the asset's recorded provenance, not a repository lookup.
+        self.assertNotIn("Repository",operator);self.assertIn("ChartAssetURL",operator)
+        assets=Path(__file__).resolve().parents[1]/"assets"
+        provenance=json.loads((assets/f"kuberay-operator-{config.KUBERAY_VERSION}.json").read_text())
+        self.assertEqual(provenance["version"],config.KUBERAY_VERSION)
+        archive=assets/f"kuberay-operator-{config.KUBERAY_VERSION}.zip"
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),provenance["archive_sha256"])
         self.assertTrue(any(c.get("Release")=="kuberay-crds" for c in charts))
         rendered=json.dumps(templates["ExampleEKSStack"])
         self.assertNotIn("/aws/containerinsights/gr00t-rl-eks/",rendered)

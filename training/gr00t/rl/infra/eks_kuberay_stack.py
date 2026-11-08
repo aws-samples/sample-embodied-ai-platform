@@ -565,12 +565,13 @@ class EKSKubeRayStack(Stack):
         # ==============================================================
         nvidia_chart = cluster.add_helm_chart(
             "NvdpChart",
-            chart="nvidia-device-plugin",
+            chart_asset=eks_platform.packaged_chart(
+                self, "NvidiaDevicePluginAsset", "nvidia-device-plugin",
+                platform_config.NVIDIA_PLUGIN_VERSION,
+            ),
             release="nvidia-device-plugin",
-            repository="https://nvidia.github.io/k8s-device-plugin",
             namespace="nvidia",
             create_namespace=True,
-            version=platform_config.NVIDIA_PLUGIN_VERSION,
             values={
                 "gfd": {"enabled": True},
                 "mofedEnabled": False,
