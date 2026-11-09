@@ -190,6 +190,18 @@ class CoordinatorContracts(unittest.TestCase):
             return original(store, kind, version, profile=profile, deadline_epoch=deadline_epoch)
 
         transport.publish = publish
+        original_checkpoint = transport.publish_checkpoint
+
+        def publish_checkpoint(store, version, *, deadline_epoch):
+            self.transfers.append(("checkpoint", version, "full", kwargs["bucket"]))
+            if self.publish_error:
+                exc, self.publish_error = self.publish_error, None
+                raise exc
+            result = original_checkpoint(store, version, deadline_epoch=deadline_epoch)
+            self.transfers.append(("checkpoint", version, "policy", kwargs["bucket"]))
+            return result
+
+        transport.publish_checkpoint = publish_checkpoint
         return transport
 
     def native(self, request, attempt):
@@ -442,6 +454,24 @@ class CoordinatorContracts(unittest.TestCase):
         result = self.coordinator().run()
         self.assertEqual(result["status"], "succeeded", result)
         self.assertEqual(self.executions.count(("bootstrap", 0)), 1)
+
+    def test_corrupt_new_output_fails_mandatory_publish_validation(self):
+        request = self.authorized_request()
+        native = self.native
+
+        def corrupt_after_commit(item, attempt):
+            native(item, attempt)
+            store = self.store(item["spec"], role=item["role"])
+            artifact = store.load("checkpoint", 0, verify=False)
+            (artifact["directory"] / "actor/model_state_dict/full_weights.pt").write_bytes(b"bad")
+
+        self.native = corrupt_after_commit
+        result = self.job(request)
+        self.assertEqual(result["status"], "failed")
+        self.assertIsNone(result["artifact_ref"])
+        self.assertEqual(self.executions, [("bootstrap", 0)])
+        self.assertFalse(any("/publications/" in key or "/objects/" in key
+                             for _, key in self.s3.objects))
 
     def test_permanent_publication_error_fails_without_waiting_or_retraining(self):
         for error in (S3Error("AccessDenied"), S3Error("NoSuchBucket"),

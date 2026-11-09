@@ -169,6 +169,7 @@ class ArtifactTransport:
             body.close()
 
     def _ensure_bytes(self, key, data, deadline):
+        created = True
         try:
             self._call("put_object", deadline, Key=key, Body=data, IfNoneMatch="*",
                        ChecksumSHA256=base64.b64encode(hashlib.sha256(data).digest()).decode())
@@ -178,7 +179,9 @@ class ArtifactTransport:
             existing = self._read(key, deadline, limit=len(data), missing_ok=True)
             if existing != data:
                 raise Conflict("Conflicting immutable S3 record") from exc
+            created = False
         self._check(deadline)
+        return created
 
     def _download(self, key, entry, stream, deadline, *, missing_ok=False):
         try:
@@ -219,7 +222,7 @@ class ArtifactTransport:
         # Existing content-addressed objects are reusable only after exact verification.
         try:
             if self._download(key, entry, None, deadline, missing_ok=True):
-                return
+                return False
         except StoreError as exc:
             if isinstance(exc, DeadlineExceeded):
                 raise
@@ -230,13 +233,13 @@ class ArtifactTransport:
                 data = stream.read(CHUNK_BYTES + 1)
                 if len(data) != entry["bytes"] or _sha(data) != entry["sha256"]:
                     raise StoreError("Source artifact changed during publication")
-                self._ensure_bytes(key, data, deadline)
-                return
+                return self._ensure_bytes(key, data, deadline)
             if entry["bytes"] > CHUNK_BYTES * 10000:
                 raise StoreError("Artifact file exceeds the bounded multipart limit")
             upload_id = self._call("create_multipart_upload", deadline, Key=key,
                                    ChecksumAlgorithm="SHA256")["UploadId"]
             completed = False
+            created = False
             try:
                 parts, checksum, size = [], hashlib.sha256(), 0
                 while True:
@@ -264,6 +267,7 @@ class ArtifactTransport:
                                IfNoneMatch="*")
                     completed = True
                     self._check(deadline)
+                    created = True
                 except Exception as exc:
                     if not _conditional(exc):
                         raise
@@ -279,8 +283,14 @@ class ArtifactTransport:
                     except Exception as exc:
                         if _code(exc) != "NoSuchUpload":
                             raise StoreError(f"Failed to abort owned multipart upload {upload_id}") from exc
+            return created
 
     def publish(self, store, kind, version, *, profile, deadline_epoch):
+        return self._publish(store, kind, version, profile=profile,
+                             deadline_epoch=deadline_epoch)[0]
+
+    def _publish(self, store, kind, version, *, profile, deadline_epoch):
+        """Return invocation-local evidence; never cache validation on the transport."""
         self._check(deadline_epoch)
         safe_path(store.root, "objects")
         artifact = checked_load(store, kind, version, lambda: self._check(deadline_epoch))
@@ -305,17 +315,62 @@ class ArtifactTransport:
         existing = self._read(ref["publication_key"], deadline_epoch, missing_ok=True)
         if existing is not None and existing != receipt_bytes:
             raise Conflict("This version/profile already has a different publication")
+        fresh = existing is None
         base = f"objects/{artifact['id']}"
         for entry in files:
             path = safe_path(artifact["directory"], entry["path"])
-            self._upload(self._key(store.run_hash, f"{base}/data/{entry['path']}"),
-                         path, entry, deadline_epoch)
-        self._ensure_bytes(self._key(store.run_hash, f"{base}/manifest.json"),
-                           canonical(manifest), deadline_epoch)
+            created = self._upload(self._key(store.run_hash, f"{base}/data/{entry['path']}"),
+                                   path, entry, deadline_epoch)
+            fresh = fresh and created
+        created = self._ensure_bytes(self._key(store.run_hash, f"{base}/manifest.json"),
+                                     canonical(manifest), deadline_epoch)
+        fresh = fresh and created
         records = "batches" if kind == "batch" else "checkpoints"
-        self._ensure_bytes(self._key(store.run_hash, f"{records}/{version:08d}.json"),
-                           canonical(record), deadline_epoch)
-        self._ensure_bytes(ref["publication_key"], receipt_bytes, deadline_epoch)
+        created = self._ensure_bytes(self._key(store.run_hash, f"{records}/{version:08d}.json"),
+                                     canonical(record), deadline_epoch)
+        fresh = fresh and created
+        created = self._ensure_bytes(ref["publication_key"], receipt_bytes, deadline_epoch)
+        return ref, receipt, fresh and created
+
+    def publish_checkpoint(self, store, version, *, deadline_epoch):
+        """Publish full state before policy, sharing only this fresh publication.
+
+        The full pass verifies output, parent and batch and checks every uploaded
+        byte. Policy references those same immutable remote bytes; it does not
+        assert that local file bodies remain unchanged after publication.
+        Existing/partial publications take the ordinary revalidation path.
+        """
+        _, full, fresh = self._publish(store, "checkpoint", version, profile="full",
+                                       deadline_epoch=deadline_epoch)
+        if not fresh:
+            return self.publish(store, "checkpoint", version, profile="policy",
+                                deadline_epoch=deadline_epoch)
+        manifest = full["manifest"]
+        ref = self._ref(store, "checkpoint", version, "policy", full["record"]["artifact"])
+        receipt = {**full, "ref": ref, "files": profile_files(manifest, "policy")}
+        data = canonical(receipt)
+        if len(data) > JSON_BYTES:
+            raise StoreError("Oversized artifact receipt")
+        existing = self._read(ref["publication_key"], deadline_epoch, missing_ok=True)
+        if existing is not None:
+            # Even a matching pre-existing policy is not fresh transaction evidence.
+            return self.publish(store, "checkpoint", version, profile="policy",
+                                deadline_epoch=deadline_epoch)
+        current = store.load("checkpoint", version, verify=False)
+        if current is None or current["id"] != ref["artifact_id"] or current["manifest"] != manifest:
+            raise Conflict("Local checkpoint identity changed during publication")
+        if version:
+            parent = store.load("checkpoint", version - 1, verify=False)
+            batch = store.load("batch", version - 1, verify=False)
+            if (parent is None or batch is None or parent["id"] != manifest["parent"]
+                    or batch["id"] != manifest["batch"]
+                    or batch["manifest"]["parent"] != parent["id"]):
+                raise Conflict("Local checkpoint lineage changed during publication")
+        self._check(deadline_epoch)
+        if not self._ensure_bytes(ref["publication_key"], data, deadline_epoch):
+            # A receipt may have appeared between GET and the conditional PUT.
+            return self.publish(store, "checkpoint", version, profile="policy",
+                                deadline_epoch=deadline_epoch)
         return ref
 
     def fetch(self, store, ref, *, deadline_epoch):

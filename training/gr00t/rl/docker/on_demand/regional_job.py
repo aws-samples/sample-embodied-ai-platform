@@ -481,7 +481,9 @@ def run_job(request, *, clients=s3_client, store_factory=None, transport_factory
             committed = store.load(kind, version)
             if committed is None:
                 execute(request, store.new_attempt())
-                committed = store.load(kind, version)
+                # Only identity/lineage is consumed here. Publication below must
+                # verify the complete output before any receipt can be accepted.
+                committed = store.load(kind, version, verify=False)
             if (committed is None or committed["manifest"]["parent"] != request["parent_id"]
                     or committed["manifest"]["batch"] != request["batch_id"]):
                 raise StoreError("Native output was not committed with the requested lineage")
@@ -492,13 +494,19 @@ def run_job(request, *, clients=s3_client, store_factory=None, transport_factory
                 if wall() >= request["deadline_epoch"]:
                     raise TimeoutError("Output publication deadline expired")
                 try:
-                    if kind == "checkpoint":
+                    publish_checkpoint = getattr(publisher, "publish_checkpoint", None)
+                    if (kind == "checkpoint" and output["profile"] == "policy"
+                            and callable(publish_checkpoint)):
+                        ref = publish_checkpoint(store, version,
+                                                 deadline_epoch=request["deadline_epoch"])
+                    else:
                         # Full optimizer/RNG state is durable in the learner's own
                         # bucket before its collection-only policy is advertised.
-                        publisher.publish(store, kind, version, profile="full",
-                                          deadline_epoch=request["deadline_epoch"])
-                    ref = publisher.publish(store, kind, version, profile=output["profile"],
-                                            deadline_epoch=request["deadline_epoch"])
+                        if kind == "checkpoint":
+                            publisher.publish(store, kind, version, profile="full",
+                                              deadline_epoch=request["deadline_epoch"])
+                        ref = publisher.publish(store, kind, version, profile=output["profile"],
+                                                deadline_epoch=request["deadline_epoch"])
                     break
                 except (StoreError, ValueError, TimeoutError):
                     raise
