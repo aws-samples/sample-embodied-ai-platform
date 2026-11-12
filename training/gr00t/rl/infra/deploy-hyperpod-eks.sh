@@ -309,6 +309,8 @@ KUBERAY_VERSION="$(python3 "${SCRIPT_DIR}/platform_config.py" kuberay)"
 if [[ "$EXECUTE" -eq 1 ]]; then
   python3 "${SCRIPT_DIR}/runbook_preflight.py" --hyperpod
 else
+  # The CDK CLI/library compatibility check is local, so the preview runs it too.
+  python3 "${SCRIPT_DIR}/runbook_preflight.py"
   echo "    DRY-RUN >> python3 ${SCRIPT_DIR}/runbook_preflight.py --hyperpod"
 fi
 

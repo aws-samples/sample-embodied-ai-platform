@@ -289,6 +289,8 @@ class BootstrapTests(unittest.TestCase):
                 fake = temp / name
                 fake.write_text("#!/bin/sh\nexit 0\n")
                 fake.chmod(0o755)
+            # The preview runs the local CLI/library compatibility check.
+            (temp / "cdk").write_text("#!/bin/sh\necho '2.999999.0 (build example)'\n")
             python = temp / "python3"
             python.write_text(
                 "#!/bin/sh\ncase \"$1\" in\n"

@@ -15,14 +15,32 @@ def version_tuple(value):
 
 
 def check_cdk():
-    from aws_cdk.cloud_assembly_schema import Manifest
+    try:
+        from aws_cdk.cloud_assembly_schema import Manifest
+    except ImportError as exc:
+        raise RuntimeError(f"aws-cdk-lib is not importable by this Python ({exc}). "
+                           "Install the infrastructure requirements: pip install -r requirements.txt") from exc
     minimum = Manifest.cli_version()
-    installed = subprocess.run(["cdk", "--version"], check=True, capture_output=True, text=True, timeout=30).stdout.strip()
     if not minimum:
         raise RuntimeError("The CDK library cannot report its compatible CLI. Update the CDK library/CLI together and recheck.")
-    if version_tuple(installed) < version_tuple(minimum):
-        raise RuntimeError(f"CDK CLI {installed} is too old for aws-cdk-lib {importlib.metadata.version('aws-cdk-lib')} "
-                           f"(assembly schema {Manifest.version()}); requires CLI >= {minimum}. Update the CLI on PATH before deploying.")
+    library = importlib.metadata.version("aws-cdk-lib")
+    remedy = (f"Upgrade the CLI to >= {minimum} (npm install -g aws-cdk@latest), or install an older "
+              "aws-cdk-lib release that your CLI supports (pip install 'aws-cdk-lib==<version>'), then rerun.")
+    try:
+        installed = subprocess.run(["cdk", "--version"], check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"CDK CLI 'cdk' was not found on PATH. Install CLI >= {minimum} "
+                           "(npm install -g aws-cdk@latest) and rerun.") from exc
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"`cdk --version` failed ({exc}). Reinstall the CDK CLI >= {minimum} "
+                           "(npm install -g aws-cdk@latest) and rerun.") from exc
+    try:
+        too_old = version_tuple(installed) < version_tuple(minimum)
+    except ValueError as exc:
+        raise RuntimeError(f"Cannot compare the CDK CLI with aws-cdk-lib {library}: {exc}. {remedy}") from exc
+    if too_old:
+        raise RuntimeError(f"CDK CLI {installed} is too old for aws-cdk-lib {library} "
+                           f"(assembly schema {Manifest.version()}); requires CLI >= {minimum}. {remedy}")
     print(f"CDK compatibility: CLI {installed}; required >= {minimum}", flush=True)
 
 
