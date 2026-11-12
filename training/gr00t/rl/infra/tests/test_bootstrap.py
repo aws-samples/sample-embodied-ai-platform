@@ -106,7 +106,10 @@ class BootstrapTests(unittest.TestCase):
         # `cdk bootstrap` synthesizes the app without any deployment context.
         process, templates, missing = run_app({})
         self.assertEqual(process.returncode, 0, process.stderr)
-        self.assertFalse(templates)
+        # The CDK CLI rejects an app with no stacks, so the app emits one
+        # placeholder stack without resources.
+        self.assertEqual(set(templates), {"GR00TRLNoStackSelected"})
+        self.assertFalse(templates["GR00TRLNoStackSelected"].get("Resources"))
         self.assertFalse(missing)
         self.assertIn("No stack selected", process.stderr)
         self.assertIn("--context compute_backend=", process.stderr)
@@ -118,7 +121,7 @@ class BootstrapTests(unittest.TestCase):
             "@aws-cdk/core:checkSecretUsage": True,
         })
         self.assertEqual(process.returncode, 0, process.stderr)
-        self.assertFalse(templates)
+        self.assertEqual(set(templates), {"GR00TRLNoStackSelected"})
         self.assertIn("No stack selected", process.stderr)
 
     def test_any_deployment_context_keeps_validation(self):

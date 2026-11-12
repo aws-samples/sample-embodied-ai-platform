@@ -137,13 +137,15 @@ app = cdk.App()
 if not any(re.fullmatch(r"[a-z][a-z0-9_]*", key) for key in app.node.get_all_context()):
     print(
         "[app] No stack selected: no deployment context was supplied, so this "
-        "synthesis contains no stacks (sufficient for `cdk bootstrap`). To deploy, "
+        "synthesis contains only an empty placeholder stack (sufficient for "
+        "`cdk bootstrap`; the CDK CLI rejects an app with no stacks). To deploy, "
         "pass --context compute_backend=<eks|hyperpod-eks|sagemaker|network> with "
         "that backend's inputs, e.g. `cdk deploy GR00TRLArtifactsStack --context "
         "compute_backend=eks --context artifacts_only=true --context "
         "s3_data_bucket=<bucket>`.",
         file=sys.stderr,
     )
+    cdk.Stack(app, "GR00TRLNoStackSelected")
     app.synth()
     raise SystemExit(0)
 
