@@ -186,6 +186,17 @@ def main(argv=None):
         elif a.upgrade:
             raise RuntimeError("--upgrade requires an existing owned stack")
         subprocess.run(command, cwd=INFRA, env=a.env, check=True)
+        if a.provision_nodes:
+            # An unchanged template size is not re-applied by the stack update, and
+            # pods created from an earlier RayCluster spec are never replaced.
+            try:
+                eks_reconcile.after_provision(a, aws, Path(directory) / "kubeconfig")
+            except Exception as exc:
+                raise RuntimeError(f"The stack deployment succeeded, but the requested nodes or RayCluster pods need attention: {exc}") from exc
+            if a.context["mode"] == "train" and a.context.get("train_run_id"):
+                print(f"TRAIN_RUN_ID={a.context['train_run_id']} starts only as a new run. If that run already finished, the head logs "
+                      "'Training already completed'; if it was interrupted or failed, 'TRAINING_RECOVERY_REQUIRED <log dir>'. "
+                      "Use a new TRAIN_RUN_ID for another run.")
 
 
 if __name__ == "__main__":
