@@ -26,7 +26,9 @@ def guard(backend, deadline_epoch, cleanup_seconds, receipt, *,
         sleep(min(1, deadline - clock()))
     release_deadline = deadline + cleanup_seconds
     errors = []
-    for group in ("learner", "rollout"):
+    # A cross-region deployment owns only its own role's node group.
+    groups = getattr(backend, "settings", {}).get("nodegroups") or ("learner", "rollout")
+    for group in groups:
         try:
             backend.wait(group, 0, release_deadline)
         except Exception as exc:
