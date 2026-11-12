@@ -21,6 +21,60 @@ def shared_spec(prepared_spec):
     return {k: v for k, v in prepared_spec.items() if k not in ("cluster_arn", "capacity", "image_uri")}
 
 
+# Scales each role's EKS managed node group; set capacity_factory to replace it.
+DEFAULT_CAPACITY_FACTORY = "on_demand.regional_capacity:make_capacity"
+
+
+def prepared_spec(text):
+    """Read a prepared spec or the single-region preview, ignoring surrounding log lines."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        lines = text.splitlines()
+        try:
+            value = json.loads("\n".join(
+                lines[lines.index("{"):len(lines) - lines[::-1].index("}")]))
+        except ValueError:
+            raise StoreError("No prepared specification found in the saved preview") from None
+    return shared_spec(value.get("specification", value))
+
+
+def build_config(spec, deployments, contexts, journal, *, kubeconfigs=None):
+    """One coordinator configuration; every deadline derives from the prepared spec."""
+    deadline = spec["hard_deadline_epoch"]
+    config = {"schema": 1, "spec": spec, "journal_directory": str(journal),
+              "cleanup_deadline_epoch": deadline + spec["limits"].get("cleanup_seconds", 3600)}
+    for role in ("learner", "rollout"):
+        deployment = deployments[role]
+        config[role] = {"context": contexts[role], "deployment": deployment,
+                        "bucket": deployment.get("bucket"), "prefix": deployment.get("prefix"),
+                        "deadline_epoch": deadline}
+        if (kubeconfigs or {}).get(role):
+            config[role]["kubeconfig"] = str(kubeconfigs[role])
+    return validate_config(config)
+
+
+def init_config(args):
+    required = ("spec", "journal", "learner_deployment", "rollout_deployment",
+                "learner_context", "rollout_context")
+    if any(getattr(args, name) is None for name in required):
+        raise StoreError("--init requires --spec, --journal and both deployments and contexts")
+    roles = ("learner", "rollout")
+    config = build_config(
+        prepared_spec(args.spec.read_text()),
+        {role: json.loads(getattr(args, role + "_deployment").read_text()) for role in roles},
+        {role: getattr(args, role + "_context") for role in roles}, args.journal,
+        kubeconfigs={role: getattr(args, role + "_kubeconfig") for role in roles})
+    # Deadlines are fixed here; an existing configuration is never regenerated.
+    with args.config.open("x") as stream:
+        stream.write(json.dumps(config, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({"config": str(args.config), "run_hash": digest(config["spec"]),
+                      "hard_deadline_epoch": config["spec"]["hard_deadline_epoch"],
+                      "cleanup_deadline_epoch": config["cleanup_deadline_epoch"]},
+                     indent=2, sort_keys=True))
+    return 0
+
+
 def validate_config(config):
     if config.get("schema") != 1:
         raise StoreError("Unsupported coordinator configuration")
@@ -489,7 +543,17 @@ def main(argv=None):
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--retry", help="Explicit failed-job retry: PHASE:VERSION (original deadlines)")
+    parser.add_argument("--init", action="store_true",
+                        help="Write --config from a prepared spec and both deployment files, then exit")
+    parser.add_argument("--spec", type=Path, help="Saved output of the on_demand.cli run preview")
+    parser.add_argument("--journal", type=Path, help="Persistent local directory owned by this run")
+    for role in ("learner", "rollout"):
+        parser.add_argument(f"--{role}-deployment", type=Path, help=f"The {role} region's deployment.json")
+        parser.add_argument(f"--{role}-context", help=f"kubectl context of the {role} cluster")
+        parser.add_argument(f"--{role}-kubeconfig", type=Path)
     args = parser.parse_args(argv)
+    if args.init:
+        return init_config(args)
     config = validate_config(json.loads(args.config.read_text()))
     if not args.execute:
         # Preview is entirely local and never creates even an S3 client.
@@ -501,11 +565,12 @@ def main(argv=None):
         request = coordinator.make_request("bootstrap", 0, None, None)
         print(json.dumps({"mode": "preview", "run_hash": digest(config["spec"]),
                           "bootstrap": render_job(request, now=time.time()),
-                          "capacity_factory": config.get("capacity_factory")}, indent=2, sort_keys=True))
+                          "capacity_factory": config.get("capacity_factory")
+                          or DEFAULT_CAPACITY_FACTORY}, indent=2, sort_keys=True))
         return 0
-    factory = config.get("capacity_factory", "")
+    factory = config.get("capacity_factory") or DEFAULT_CAPACITY_FACTORY
     if ":" not in factory:
-        raise StoreError("Set capacity_factory to the parent adapter's module:function")
+        raise StoreError("capacity_factory must be module:function")
     module, name = factory.split(":", 1)
     capacity = getattr(importlib.import_module(module), name)(config)
     retry = None
