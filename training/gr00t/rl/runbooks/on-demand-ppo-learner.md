@@ -10,14 +10,17 @@ For the same application workflow on EKS managed node groups, see
 capacity or an existing Capacity Block. Its canonical runtime backend is `eks`,
 with `learner_capacity_mode=on-demand|capacity-block`; the old
 `eks-capacity-block` backend name remains an alias. Omitting the mode infers
-block capacity only when a reservation ID is supplied. The G-family EKS path
-has not yet been exercised live; the HyperPod observations below do not qualify it.
+block capacity only when a reservation ID is supplied. To place rollouts and
+the learner in different Regions, see [cross-region PPO](cross-region-ppo.md).
 
-**Qualification:** live checks cover the CPU head, empty HyperPod groups,
-rollout-node allocation and release, and FSx/S3 commits of test artifacts.
-End-to-end PPO with a released and reacquired learner, GPU numerical equivalence
-and cost savings remain unqualified. Use a bounded small-profile test before
-relying on this mode for training.
+**What was tested:** a two-Region run on standard EKS completed two PPO rounds
+with a four-L40S `g6e.12xlarge` learner and two single-L40S `g6e.8xlarge`
+rollout nodes. The learner was released after each update and a new instance was acquired for
+the next; it restored policy, optimizer and training state from the published
+checkpoint each time. HyperPod, P-instance learners and Capacity Block
+reacquisition were not tested with this lifecycle. Read
+[when it pays off](#when-it-pays-off) before choosing this mode, and start
+with a bounded small-profile run.
 
 ## Lifecycle
 
@@ -41,8 +44,9 @@ advantages and PPO updates.
 An interrupted update can be recomputed from its parent checkpoint. Immutable
 records prevent two committed state advances for one batch; they do not guarantee
 that an interrupted computation executes only once. Each collection starts new
-episodes. This is not mid-episode environment recovery or a bitwise reproduction
-of an uninterrupted always-on run.
+episodes. This is not mid-episode environment recovery, and a restored update
+matches an uninterrupted one only up to the run-to-run variation described in
+[resume equivalence](#resume-equivalence).
 
 The initial implementation supports synchronous GR00T FSDP, one learner with
 four or eight GPUs, and up to 16 single-GPU rollout nodes. The HyperPod path rejects training
@@ -184,26 +188,50 @@ failed attempts remain on FSx; there is no automatic retention cleanup. The
 per-artifact size limit rejects oversized publication after writing and is not
 a filesystem quota.
 
-## Qualification and performance
+## When it pays off
 
-Before treating this as a supported training mode, record:
+Releasing the learner saves its cost during rollout collection, but each round
+adds release and reacquisition time during which the rollout fleet is also
+billed. In a short two-round test (rollout collection of 4.5 to 7 minutes per
+round), the lifecycle cost about 20 to 24% more and took about 30% longer than
+keeping the learner running would have. Each round added roughly 18 to 20
+minutes. Restoring training state takes about one minute of that; the rest is
+node provisioning, image pull and orchestration.
 
-1. Empty-group creation and real `0 → 1 → 0 → 1` transitions with the chosen
-   AMI, including actual node removal and Ray membership.
-2. Two small PPO updates and a comparison of an identical saved batch through
-   always-on and restored GPU learners: losses, updated parameters, optimizer,
-   scheduler, masks and random state within defined tolerances.
-3. Failures before/after commit, during allocation, and loss of the CPU head.
-   Confirm bounded GPU release and no duplicate committed update.
-4. Collection, batch write/read, allocation, model-load, PPO-update and checkpoint
-   times, plus billed instance time for each role.
+It breaks even when rollout collection time per round exceeds:
 
-Saved learner time must exceed provisioning, restore, serialization and retained
-CPU/storage overhead for the workload to benefit. Capacity may be unavailable
-after collection, extending rollout-node idle time. These checks establish
-neither speedup nor cost reduction.
+```text
+(whole-fleet hourly price / learner hourly price) x added minutes per round
+```
+
+With an on-demand `p5.48xlarge` learner and eight `g6e.8xlarge` rollout nodes
+that is roughly 31 to 43 minutes. Rollouts of about 165 minutes per iteration
+have been measured for that fleet, so a saving of about 40% per iteration is
+projected there. It is not measured: that fleet has not run with this lifecycle.
+
+It never pays off when the learner's time is prepaid through a Capacity Block
+or a training plan, because the idle time is already bought. Capacity can also
+be unavailable after collection, which extends billed rollout-node time.
+
+## Resume equivalence
+
+Training with this recipe (bf16, four ranks) is not bitwise repeatable. Three
+fresh executions of the same learn phase from the same checkpoint and batch
+differed from each other by 8 to 9% of the update's L2 norm (0.082 to 0.089). A
+run resumed from a checkpoint differs from a fresh one by the same amount.
+Restored parameters, inputs and the first forward loss are bit-identical;
+differences begin at the first backward pass. Treat a resumed run as equivalent
+to a fresh run up to this run-to-run variation, and do not expect
+bitwise-identical checkpoints.
+
+## Limits
+
+- Tested once, for two PPO rounds, on standard EKS with the G-family fleet
+  described at the top. HyperPod, P-instance learners and Capacity Block
+  reacquisition were not tested with this lifecycle.
+- No cost saving has been measured; see [when it pays off](#when-it-pays-off).
 
 Run `python -m unittest discover -s tests -v` from `infra` with its requirements
 and the test dependency `PyYAML` installed. For native CPU adapter checks, also install the runtime's pinned Ray,
-PyTorch, Hydra and OmegaConf versions and set `RLINF_SOURCE` to the qualified
+PyTorch, Hydra and OmegaConf versions and set `RLINF_SOURCE` to the pinned
 synchronous RLinf checkout. These checks do not allocate AWS resources.

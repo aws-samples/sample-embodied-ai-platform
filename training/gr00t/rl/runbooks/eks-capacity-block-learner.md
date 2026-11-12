@@ -6,10 +6,19 @@ node group using ordinary On-Demand EC2 or an existing Capacity Block. Rollout
 nodes use On-Demand EC2. The controller exercises the shared durable batch and
 full-checkpoint protocol.
 
-**Qualification:** the new generic EKS/G-family lifecycle has not been exercised
-live. A bounded G run can validate scheduling, native PPO state transfer and
-release/reacquisition on its chosen profile. It cannot establish H100/H200
-performance, Capacity Block behavior, HyperPod management or cost savings.
+**What was tested:** a two-Region run on standard EKS completed two PPO rounds
+with a four-L40S `g6e.12xlarge` learner and two single-L40S `g6e.8xlarge`
+rollout nodes. The learner was released after each update and a new instance was acquired for
+the next; it restored policy, optimizer and training state from the published
+checkpoint each time. P-instance learners and Capacity Block allocation and
+reacquisition were not tested, and the G-family run does not establish
+H100/H200 performance.
+
+Releasing the learner between updates is not automatically cheaper. In that
+short test it cost about 20 to 24% more and took about 30% longer than keeping
+the learner running would have. With a Capacity Block it never pays off,
+because the learner's idle time is already bought. See
+[when it pays off](on-demand-ppo-learner.md#when-it-pays-off).
 
 ## Capacity selection
 
@@ -71,7 +80,7 @@ updates while any node group has active instances, including the CPU head.
 For an existing deployment, stop the controller and guards and release all
 nodes before a deployment update. Do not redeploy over a running experiment.
 
-## Run a bounded qualification
+## Run a bounded test
 
 Follow the shared runbook's preview, independent operator guard, and execution
 steps. The mounted `deployment.json` selects the EKS adapter automatically.

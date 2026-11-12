@@ -12,14 +12,15 @@ Use it only when capacity forces the split. If one Region can supply both
 instance types, use the default single-Region deployment.
 
 - **It costs more and takes longer than an always-on learner on short rounds.**
-  In a two-round diagnostic run on standard EKS on 2026-11-07 (a four-L40S
+  In a two-round test on standard EKS (a four-L40S
   `g6e.12xlarge` learner in one Region, two single-L40S `g6e.8xlarge` rollout
   nodes in another, learner released and reacquired between rounds), the
   lifecycle cost about 20 to 24% more and took about 30% longer than keeping the
   learner running would have.
 - **It pays off only when collecting one round of rollouts takes long relative
   to releasing and reacquiring the learner** (node start, image pull, checkpoint
-  restore, artifact transfer).
+  restore, artifact transfer). See the break-even estimate in
+  [when it pays off](on-demand-ppo-learner.md#when-it-pays-off).
 - **It never pays off on prepaid capacity.** Releasing a Capacity Block instance
   refunds nothing.
 
@@ -261,12 +262,12 @@ the three `cross_region_*` context values and
 
 ## Limits
 
-- Exercised once, for two rounds, on standard EKS with G-family instances as
+- Tested once, for two rounds, on standard EKS with G-family instances as
   described above. HyperPod and P-instance learners have not been run with this
   option, and the default capacity adapter supports EKS managed node groups only.
 - The default capacity adapter and the `--init` helper are covered by offline
-  tests with simulated AWS and Kubernetes responses; they have not yet been
-  exercised against live clusters. Run the two-round example above before
+  tests with simulated AWS and Kubernetes responses; they have not been run
+  against live clusters. Run the two-round example above before
   committing to a long run.
 - The standard deployment wrapper (`deploy-eks.sh`) does not accept the
   `cross_region_*` settings, so its preflight checks are not applied; deploy
@@ -274,8 +275,8 @@ the three `cross_region_*` context values and
 - Synchronous PPO only, one learner node with four or eight GPUs, up to 16
   single-GPU rollout nodes; the same restrictions as the single-Region
   [on-demand learner](on-demand-ppo-learner.md).
-- Each collection starts new episodes. A resumed run is not a bitwise
-  reproduction of an uninterrupted one.
+- Each collection starts new episodes. Training is not bitwise repeatable; see
+  [resume equivalence](on-demand-ppo-learner.md#resume-equivalence).
 - Two foundations are billed for the whole run, and S3 transfer between Regions
   is charged. Artifacts are never deleted automatically from FSx or S3.
 - One operator host owns a run from start to finish; there is no failover.
