@@ -116,6 +116,7 @@ Context parameters:
                           choose the plan's AZ. Reuse the same pin on every redeploy.
 """
 import os
+import re
 import sys
 import aws_cdk as cdk
 from sagemaker_training_stack import SageMakerTrainingStack
@@ -127,6 +128,25 @@ import platform_config
 import resource_profiles
 
 app = cdk.App()
+
+# `cdk bootstrap` synthesizes this app with no deployment context. Selecting a
+# stack then would require inputs that bootstrap never supplies, so emit an empty
+# assembly instead. Every input of this app is a lower_snake_case context key;
+# CDK feature flags, cached lookups and CLI settings contain ':', '/' or '-'.
+# Supplying ANY app input opts into the normal routing and its validation below.
+if not any(re.fullmatch(r"[a-z][a-z0-9_]*", key) for key in app.node.get_all_context()):
+    print(
+        "[app] No stack selected: no deployment context was supplied, so this "
+        "synthesis contains no stacks (sufficient for `cdk bootstrap`). To deploy, "
+        "pass --context compute_backend=<eks|hyperpod-eks|sagemaker|network> with "
+        "that backend's inputs, e.g. `cdk deploy GR00TRLArtifactsStack --context "
+        "compute_backend=eks --context artifacts_only=true --context "
+        "s3_data_bucket=<bucket>`.",
+        file=sys.stderr,
+    )
+    app.synth()
+    raise SystemExit(0)
+
 if os.environ.get("DEPLOYMENT_OWNER"):
     cdk.Tags.of(app).add("DeploymentOwner", os.environ["DEPLOYMENT_OWNER"])
 
@@ -247,6 +267,15 @@ if _create_network or compute_backend == "network":
 # SAME staged bucket as eks. Gating this on "eks" alone left a hyperpod-eks operator with
 # no way to build the image or stage the data.
 if compute_backend in ("eks", "hyperpod-eks", "sagemaker"):
+    if not app.node.try_get_context("s3_data_bucket"):
+        raise SystemExit(
+            f"compute_backend={compute_backend} requires --context "
+            "s3_data_bucket=<bucket>: the S3 bucket for staged training data, in the "
+            "deployment region. GR00TRLArtifactsStack and the compute stack both use "
+            "it, e.g. `cdk deploy GR00TRLArtifactsStack --context "
+            f"compute_backend={compute_backend} --context artifacts_only=true "
+            "--context s3_data_bucket=<bucket>`."
+        )
     GR00TRLArtifactsStack(
         app,
         "GR00TRLArtifactsStack",

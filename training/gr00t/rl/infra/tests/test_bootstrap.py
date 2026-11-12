@@ -102,6 +102,55 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(missing, f"Unexpected context lookup: {missing}")
         return templates
 
+    def test_context_free_synthesis_selects_no_stack(self):
+        # `cdk bootstrap` synthesizes the app without any deployment context.
+        process, templates, missing = run_app({})
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertFalse(templates)
+        self.assertFalse(missing)
+        self.assertIn("No stack selected", process.stderr)
+        self.assertIn("--context compute_backend=", process.stderr)
+        self.assertNotIn("Traceback", process.stderr)
+
+    def test_cli_settings_do_not_count_as_deployment_context(self):
+        process, templates, _ = run_app({
+            "cli-telemetry": False, "acknowledged-issue-numbers": [1],
+            "@aws-cdk/core:checkSecretUsage": True,
+        })
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertFalse(templates)
+        self.assertIn("No stack selected", process.stderr)
+
+    def test_any_deployment_context_keeps_validation(self):
+        cases = [
+            ({"compute_backend": "eks"}, "s3_data_bucket"),
+            ({"compute_backend": "hyperpod-eks"}, "s3_data_bucket"),
+            ({"compute_backend": "sagemaker"}, "s3_data_bucket"),
+            ({"artifacts_only": "true"}, "s3_data_bucket"),
+            ({"image_uri": IMAGE}, "s3_data_bucket"),
+            ({"vpc_id": VPC}, "s3_data_bucket"),
+            ({"s3_data_bucket": "example-training-data"}, "compute_backend=eks requires ONE of"),
+        ]
+        for context, expected in cases:
+            with self.subTest(context=context):
+                process, templates, _ = run_app(context)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn(expected, process.stderr)
+                self.assertNotIn("Traceback", process.stderr)
+                self.assertNotIn("No stack selected", process.stderr)
+                self.assertFalse(templates)
+
+    def test_missing_bucket_message_names_the_remedy(self):
+        process, _, _ = run_app({"compute_backend": "hyperpod-eks", "artifacts_only": "true"})
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("compute_backend=hyperpod-eks requires --context s3_data_bucket=<bucket>",
+                      process.stderr)
+
+    def test_default_backend_is_eks_when_other_context_is_given(self):
+        templates = self.assert_success({
+            "artifacts_only": "true", "s3_data_bucket": "example-training-data"})
+        self.assertEqual(set(templates), {"GR00TRLArtifactsStack"})
+
     def test_artifacts_only_needs_no_compute_inputs(self):
         for backend in ("eks", "hyperpod-eks"):
             with self.subTest(backend=backend):
