@@ -96,6 +96,63 @@ if [ "${MODE:-train}" = "eval" ] && [ -n "${EVAL_RUN_ID:-}" ]; then
     trap eval_exit EXIT
 fi
 
+# Transformers copies a model's trusted Python modules into HF_MODULES_CACHE
+# without a cross-process lock, and every process on a pod shares that cache by
+# default, so a cold process can import a module another one is still writing.
+# Ray worker processes inherit the raylet's environment, which predates this
+# script and exists on rollout pods that never run it. Run the driver through a
+# launcher that registers a Ray worker setup hook instead: Ray ships the hook
+# to every pod and runs it in each worker process before any actor code, so
+# each process resolves dynamic modules in a directory of its own.
+run_with_private_hf_modules() {
+    /isaac-sim/python.sh - "$@" <<'PYHFMODULES'
+import os
+import runpy
+import shutil
+import sys
+import tempfile
+
+import ray
+
+
+def private_hf_modules(root="/tmp/gr00t-hf-modules"):
+    """Point this process at its own pod-local dynamic-module cache."""
+    os.makedirs(root, exist_ok=True)
+    # Pods outlive runs; drop the caches of processes that no longer exist.
+    for entry in os.listdir(root):
+        pid = entry.split("-", 1)[0]
+        if not pid.isdigit():
+            continue
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            shutil.rmtree(os.path.join(root, entry), ignore_errors=True)
+        except OSError:
+            pass
+    os.environ["HF_MODULES_CACHE"] = tempfile.mkdtemp(prefix=f"{os.getpid()}-", dir=root)
+
+
+ray_init = ray.init
+
+
+def init(*args, **kwargs):
+    # The RLinf scheduler does not expose Ray's runtime_env. Actors inherit the
+    # job's setup hook even when they supply their own env_vars or interpreter.
+    runtime_env = dict(kwargs.get("runtime_env") or {})
+    runtime_env.setdefault("worker_process_setup_hook", private_hf_modules)
+    kwargs["runtime_env"] = runtime_env
+    return ray_init(*args, **kwargs)
+
+
+ray.init = init
+private_hf_modules()
+script = sys.argv[1]
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(os.path.realpath(script))
+runpy.run_path(script, run_name="__main__")
+PYHFMODULES
+}
+
 # ==============================================================
 # Section 4: Wait for FSx mount availability
 # ==============================================================
@@ -377,7 +434,7 @@ PYCONFIG
             VAL_CHECK_ARGS+=("runner.val_check_interval=${VAL_CHECK_INTERVAL}")
         fi
 
-        if /isaac-sim/python.sh "${TRAIN_SCRIPT}" \
+        if run_with_private_hf_modules "${TRAIN_SCRIPT}" \
             --config-path "${EXT_CONFIG_PATH}" \
             --config-name "${CONFIG_NAME}" \
             "actor.model.model_path=${MODEL_PATH}" \
@@ -611,7 +668,7 @@ elif [ "${MODE}" = "eval" ]; then
             NOISE_LEVEL_ARG+=("++actor.rl_head_config.noise_level=${NOISE_LEVEL}")
         fi
 
-        /isaac-sim/python.sh "${EVAL_SCRIPT}" \
+        run_with_private_hf_modules "${EVAL_SCRIPT}" \
             --config-path "${CONFIG_SRC}" \
             --config-name "${CONFIG_NAME}" \
             '~cluster.component_placement' \
