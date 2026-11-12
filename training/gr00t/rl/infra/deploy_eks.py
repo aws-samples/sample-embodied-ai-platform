@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import boto3
 from botocore.config import Config
 import eks_preflight
+import eks_reconcile
 import resource_profiles
 import runbook_preflight
 import platform_config as config
@@ -42,6 +43,8 @@ def settings(argv=None, environment=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--provision-nodes", action="store_true", help="Request the configured GPU fleet; otherwise create idle node groups")
+    parser.add_argument("--release-nodes", action="store_true", help="Scale every node group of an existing always-on foundation to zero; EKS and FSx are kept")
+    parser.add_argument("--release-timeout", type=int, default=900, metavar="SECONDS", help="Bound on waiting for released instances to terminate")
     parser.add_argument("--upgrade", action="store_true", help="Explicitly permit one Kubernetes minor hop on an idle owned stack")
     parser.add_argument("--stack-name")
     parser.add_argument("--context", action="append", default=[], metavar="KEY=VALUE")
@@ -62,6 +65,17 @@ def settings(argv=None, environment=None):
         context["eks_stack_name"] = args.stack_name
     if not env.get("CDK_DEFAULT_ACCOUNT"):
         raise ValueError("CDK_DEFAULT_ACCOUNT is required")
+    if args.release_nodes:
+        # Releasing compute identifies the deployment by name only; no deployment inputs are needed.
+        if args.provision_nodes or args.upgrade or args.force:
+            raise ValueError("--release-nodes cannot be combined with --provision-nodes, --upgrade or --force")
+        if args.release_timeout < 1:
+            raise ValueError("--release-timeout must be positive")
+        stack, cluster = config.deployment_names(context.get("eks_stack_name", "GR00TRLEKSStack"), context.get("eks_cluster_name", "gr00t-rl-eks"))
+        region = config.region(env)
+        env.update(AWS_REGION=region, AWS_DEFAULT_REGION=region, CDK_DEFAULT_REGION=region)
+        return SimpleNamespace(execute=args.execute, release_nodes=True, release_timeout=args.release_timeout, env=env,
+                               region=region, account=env["CDK_DEFAULT_ACCOUNT"], cluster=cluster, stack=stack)
     for key in ("vpc_id", "s3_data_bucket", "image_uri", "fsx_subnet_id", "node_ami_release"):
         if not context.get(key):
             raise ValueError(f"{key} is required (environment or --context)")
@@ -111,8 +125,28 @@ def settings(argv=None, environment=None):
                            image=context["image_uri"], kubernetes_version=minor, node_ami_release=release, context=context)
 
 
+def clients(a, services):
+    sdk_config = Config(connect_timeout=5, read_timeout=20, retries={"total_max_attempts": 2})
+    aws = {service: boto3.client(service, region_name=a.region, config=sdk_config) for service in services}
+    if aws["sts"].get_caller_identity()["Account"] != a.account:
+        raise RuntimeError("AWS identity differs from CDK_DEFAULT_ACCOUNT")
+    return aws
+
+
+def release_nodes(a):
+    print(f"{'EXECUTE' if a.execute else 'DRY-RUN'}: release the nodes of cluster {a.cluster} (stack {a.stack})")
+    print(f"Sets every node group to desired size zero and waits up to {a.release_timeout}s for its instances to terminate. "
+          "Running training or evaluation stops; EKS, FSx and stored results are kept. No stack deployment is performed.")
+    if not a.execute:
+        return
+    eks_reconcile.release(a, clients(a, ("sts", "eks", "autoscaling", "cloudformation")))
+    print("To start another run: deploy-eks.sh --execute --provision-nodes with a new TRAIN_RUN_ID.")
+
+
 def main(argv=None):
     a = settings(argv)
+    if a.release_nodes:
+        return release_nodes(a)
     # A CLI older than the library's assembly schema fails only after synthesis.
     runbook_preflight.check_cdk()
     command = ["cdk", "deploy", a.stack, "--require-approval", "never"]
@@ -128,11 +162,7 @@ def main(argv=None):
     print(shlex.join(command))
     if not a.execute:
         return
-    sdk_config = Config(connect_timeout=5, read_timeout=20, retries={"total_max_attempts": 2})
-    aws = {service: boto3.client(service, region_name=a.region, config=sdk_config)
-           for service in ("sts", "eks", "ec2", "fsx", "autoscaling", "cloudformation", "ecr")}
-    if aws["sts"].get_caller_identity()["Account"] != a.account:
-        raise RuntimeError("AWS identity differs from CDK_DEFAULT_ACCOUNT")
+    aws = clients(a, ("sts", "eks", "ec2", "fsx", "autoscaling", "cloudformation", "ecr"))
     shape = eks_preflight.training_shape(a.context, aws["ec2"])
     if shape:
         print(f"EC2 training shape verified: {shape['InstanceType']} (capacity not established)")

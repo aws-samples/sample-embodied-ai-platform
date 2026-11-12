@@ -79,7 +79,8 @@ def existing(a, aws, allow_upgrade=False):
             observed_groups = aws["autoscaling"].describe_auto_scaling_groups(AutoScalingGroupNames=groups)["AutoScalingGroups"]
             if (len(observed_groups) != len(groups) or nodegroup["scalingConfig"]["desiredSize"]
                     or any(group["DesiredCapacity"] or group["Instances"] for group in observed_groups)):
-                raise RuntimeError("EKS capacity is active or unverifiable; stop the existing workload before deployment")
+                raise RuntimeError("EKS capacity is active or unverifiable; stop the existing workload before deployment "
+                                   "(deploy-eks.sh --release-nodes --execute releases training nodes)")
     if outputs.get("DataBucketName") != a.bucket:
         raise RuntimeError("S3_DATA_BUCKET differs from the deployed stack")
     if not outputs.get("FsxFileSystemId"):
