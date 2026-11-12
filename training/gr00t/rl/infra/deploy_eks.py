@@ -12,6 +12,7 @@ import boto3
 from botocore.config import Config
 import eks_preflight
 import resource_profiles
+import runbook_preflight
 import platform_config as config
 
 INFRA = Path(__file__).resolve().parent
@@ -112,6 +113,8 @@ def settings(argv=None, environment=None):
 
 def main(argv=None):
     a = settings(argv)
+    # A CLI older than the library's assembly schema fails only after synthesis.
+    runbook_preflight.check_cdk()
     command = ["cdk", "deploy", a.stack, "--require-approval", "never"]
     for key, value in a.context.items():
         command += ["--context", f"{key}={value}"]

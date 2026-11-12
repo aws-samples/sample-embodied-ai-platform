@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -67,13 +68,19 @@ class CapacityModeWrapper(unittest.TestCase):
     def test_documented_shell_wrapper_previews_unreserved_g_learner(self):
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("AWS_", "CDK_", "EKS_")) and key not in deploy_eks.ENV_CONTEXT}
-        env.update(environment(), AWS_EC2_METADATA_DISABLED="true",
-                   AWS_CONFIG_FILE="/dev/null", AWS_SHARED_CREDENTIALS_FILE="/dev/null",
-                   PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
-                   PYTHONDONTWRITEBYTECODE="1")
-        result = subprocess.run(["bash", str(INFRA / "deploy-eks.sh")],
-                                env=env, capture_output=True, text=True, timeout=20)
+        with tempfile.TemporaryDirectory() as tools:
+            # The preview checks the CLI on PATH; a stub keeps this test local.
+            cli = Path(tools) / "cdk"
+            cli.write_text("#!/bin/sh\necho '9999.0.0 (build fixture)'\n")
+            cli.chmod(0o755)
+            env.update(environment(), AWS_EC2_METADATA_DISABLED="true",
+                       AWS_CONFIG_FILE="/dev/null", AWS_SHARED_CREDENTIALS_FILE="/dev/null",
+                       PATH=os.pathsep.join((tools, str(Path(sys.executable).parent), os.environ.get("PATH", ""))),
+                       PYTHONDONTWRITEBYTECODE="1")
+            result = subprocess.run(["bash", str(INFRA / "deploy-eks.sh")],
+                                    env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CDK compatibility: CLI 9999.0.0", result.stdout)
         self.assertIn("DRY-RUN", result.stdout)
         self.assertIn("learner_capacity_mode=on-demand", result.stdout)
         self.assertIn("learner_instance_type=g6.24xlarge", result.stdout)
@@ -104,6 +111,7 @@ class CapacityModeWrapper(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, environment(), clear=True))
             stack.enter_context(patch.object(deploy_eks.boto3, "client", side_effect=lambda service, **kw: aws[service]))
+            stack.enter_context(patch.object(deploy_eks.runbook_preflight, "check_cdk"))
             stack.enter_context(patch("eval_checkpoint.pin_image", return_value=IMAGE))
             stack.enter_context(patch.object(deploy_eks.eks_preflight, "image_and_addons",
                                              return_value={"ImageId": "ami-fixture", "Name": "fixture"}))
@@ -121,6 +129,21 @@ class CapacityModeWrapper(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "has 8 GPUs.*requires 4"):
                 deploy_eks.main(["--execute"])
             execute.assert_not_called()
+
+    def test_incompatible_cdk_cli_aborts_preview_and_execute_before_clients(self):
+        for arguments in ([], ["--execute"]):
+            with self.subTest(arguments=arguments), ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, environment(), clear=True))
+                client = stack.enter_context(patch.object(deploy_eks.boto3, "client"))
+                execute = stack.enter_context(patch.object(deploy_eks.subprocess, "run"))
+                stack.enter_context(patch.object(deploy_eks.runbook_preflight, "check_cdk",
+                                                 side_effect=RuntimeError("CDK CLI 2.1.0 is too old")))
+                output = stack.enter_context(patch("sys.stdout", new_callable=io.StringIO))
+                with self.assertRaisesRegex(RuntimeError, "too old"):
+                    deploy_eks.main(arguments)
+                client.assert_not_called()
+                execute.assert_not_called()
+                self.assertNotIn("cdk deploy", output.getvalue())
 
 
 if __name__ == "__main__":
