@@ -317,8 +317,9 @@ class PodTests(unittest.TestCase):
             reconcile(kubernetes, 60)
         self.assertEqual(kubernetes.deleted, ["head"])  # One request; later rounds only wait.
         terminating = Kubernetes(raycluster(), [dict(stale, metadata={**stale["metadata"], "deletionTimestamp": "set"})], hold=True)
-        with self.assertRaisesRegex(RuntimeError, "still differ"):
-            reconcile(terminating, 10)
+        # A pod whose deletion is already accepted is not a failure: it can
+        # outlive the wait while its node finishes pulling the image.
+        reconcile(terminating, 10)
         self.assertEqual(terminating.deleted, [])
         with ExitStack() as stack:
             frozen(stack)

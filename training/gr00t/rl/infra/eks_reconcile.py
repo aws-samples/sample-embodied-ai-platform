@@ -189,17 +189,27 @@ def reconcile_pods(kubeconfig, environment, timeout=POD_TIMEOUT):
             pods = json.loads(kubectl(kubeconfig, environment, "get", "pods", "-l", f"ray.io/cluster={RAY_CLUSTER}",
                                       "-o", "json"))["items"]
             outdated = {}
+            terminating = []
             for pod in pods:
                 reason = pod_difference(spec, pod)
-                if reason:
-                    outdated[pod["metadata"]["name"]] = reason
-                    if pod["metadata"]["uid"] not in deleted and not pod["metadata"].get("deletionTimestamp"):
-                        print(f"Deleting outdated pod {pod['metadata']['name']}: {reason}", flush=True)
-                        kubectl(kubeconfig, environment, "delete", "pod", pod["metadata"]["name"],
-                                "--wait=false", "--ignore-not-found")
-                        deleted[pod["metadata"]["uid"]] = pod["metadata"]["name"]
+                if not reason:
+                    continue
+                if pod["metadata"].get("deletionTimestamp"):
+                    # Deletion is already accepted. A pod whose node is still pulling
+                    # the image only terminates after the pull, which can take minutes;
+                    # the operator replaces it then, so it is not a failure here.
+                    terminating.append(pod["metadata"]["name"])
+                    continue
+                outdated[pod["metadata"]["name"]] = reason
+                if pod["metadata"]["uid"] not in deleted:
+                    print(f"Deleting outdated pod {pod['metadata']['name']}: {reason}", flush=True)
+                    kubectl(kubeconfig, environment, "delete", "pod", pod["metadata"]["name"],
+                            "--wait=false", "--ignore-not-found")
+                    deleted[pod["metadata"]["uid"]] = pod["metadata"]["name"]
             if not outdated:
-                print(f"RayCluster pods agree with the current spec ({len(pods)} present, {len(deleted)} outdated deleted).", flush=True)
+                note = f"; still terminating: {', '.join(sorted(terminating))}" if terminating else ""
+                print(f"RayCluster pods agree with the current spec ({len(pods)} present, "
+                      f"{len(deleted)} outdated deleted{note}).", flush=True)
                 return
             problem = (f"{len(outdated)} RayCluster pod(s) still differ from the current spec: "
                        + "; ".join(f"{name} ({reason})" for name, reason in sorted(outdated.items()))
