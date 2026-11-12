@@ -17,8 +17,10 @@ the learner in different Regions, see [cross-region PPO](cross-region-ppo.md).
 with a four-L40S `g6e.12xlarge` learner and two single-L40S `g6e.8xlarge`
 rollout nodes. The learner was released after each update and a new instance was acquired for
 the next; it restored policy, optimizer and training state from the published
-checkpoint each time. HyperPod, P-instance learners and Capacity Block
-reacquisition were not tested with this lifecycle. Read
+checkpoint each time. On HyperPod, only the CPU head, empty GPU groups,
+rollout-node allocation and release, and FSx/S3 commits of test artifacts were
+checked; a learner was never released and reacquired there. P-instance learners
+and Capacity Block reacquisition were not tested. Read
 [when it pays off](#when-it-pays-off) before choosing this mode, and start
 with a bounded small-profile run.
 
@@ -227,8 +229,9 @@ bitwise-identical checkpoints.
 ## Limits
 
 - Tested once, for two PPO rounds, on standard EKS with the G-family fleet
-  described at the top. HyperPod, P-instance learners and Capacity Block
-  reacquisition were not tested with this lifecycle.
+  described at the top. On HyperPod the learner release-and-reacquire cycle
+  was not tested; P-instance learners and Capacity Block reacquisition were
+  not tested on either backend.
 - No cost saving has been measured; see [when it pays off](#when-it-pays-off).
 
 Run `python -m unittest discover -s tests -v` from `infra` with its requirements
