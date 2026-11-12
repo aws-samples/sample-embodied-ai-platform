@@ -802,7 +802,7 @@ class EKSKubeRayStack(Stack):
                 "rollout_workers": num_rollout_workers,
                 "micro_batch_size": 4,
                 "envs_per_worker": int(envs_per_worker or "4"),
-                "model_path": model_path or "/mnt/fsx/models/GR00T-N1.5-3B_Assemble_Trocar",
+                "model_path": model_path or "/mnt/fsx/models/GR00T-N1.5-RL-Rheo-AssembleTrocar",
                 "task_description": task_description,
             },
         )

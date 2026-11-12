@@ -1,7 +1,11 @@
 import json
+from pathlib import Path
+import re
 import unittest
 
 from test_on_demand_runtime import compute_context, control_node_role, manifests, run_app
+
+INFRA = Path(__file__).resolve().parents[1]
 
 
 class EksCapacityBlockTemplates(unittest.TestCase):
@@ -92,6 +96,8 @@ class EksCapacityBlockTemplates(unittest.TestCase):
         self.assertEqual(config["learner_gpus"], 8)
         self.assertEqual(config["envs_per_worker"], 4)
         self.assertEqual(config["micro_batch_size"], 4)
+        staged = re.search(r'^MODEL_DIRNAME="([^"]+)"', (INFRA / "stage-s3-eks.sh").read_text(), re.M).group(1)
+        self.assertEqual(config["model_path"], "/mnt/fsx/models/" + staged)
         resource = next(value for name, value in self.resources.items()
                         if "OnDemandRuntimeConfigMap" in name)
         tokens = resource["Properties"]["Manifest"]["Fn::Join"][1]
