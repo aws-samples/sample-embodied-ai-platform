@@ -111,7 +111,7 @@ needs only the account, Region and stack and cluster names:
 
 Execution sets every node group of the cluster to desired size zero, which stops
 running training or evaluation, and waits for the instances to terminate
-(900 seconds by default). It performs no stack deployment and keeps EKS, FSx
+(1800 seconds by default; system-pod disruption budgets usually make the node drain take about 20 minutes). It performs no stack deployment and keeps EKS, FSx
 and stored results, which continue to bill. If release is not confirmed in
 time, the error lists the remaining instances; repeat the command to check
 again. Verify checkpoint export before releasing a training fleet. Deployments

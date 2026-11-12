@@ -44,7 +44,7 @@ def settings(argv=None, environment=None):
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--provision-nodes", action="store_true", help="Request the configured GPU fleet; otherwise create idle node groups")
     parser.add_argument("--release-nodes", action="store_true", help="Scale every node group of an existing always-on foundation to zero; EKS and FSx are kept")
-    parser.add_argument("--release-timeout", type=int, default=900, metavar="SECONDS", help="Bound on waiting for released instances to terminate")
+    parser.add_argument("--release-timeout", type=int, default=1800, metavar="SECONDS", help="Bound on waiting for released instances to terminate")
     parser.add_argument("--upgrade", action="store_true", help="Explicitly permit one Kubernetes minor hop on an idle owned stack")
     parser.add_argument("--stack-name")
     parser.add_argument("--context", action="append", default=[], metavar="KEY=VALUE")
