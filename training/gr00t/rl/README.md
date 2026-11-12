@@ -14,8 +14,10 @@ the system design, training flow, and trade-offs.
 | Understand the platform | [Architecture and backend views](ARCHITECTURE.md#backend-architecture-views) |
 | Prepare dependencies and assets | [Prerequisites](#prerequisites) and [shared image and data](#prepare-the-shared-image-and-data) |
 | Deploy compute | [EKS](#eks-and-kuberay), [HyperPod](#hyperpod-on-eks), or [classic SageMaker Training](#classic-sagemaker-training) |
+| Operate or upgrade a backend | [EKS notes](runbooks/eks.md), [HyperPod notes](runbooks/hyperpod-eks.md), and [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
 | Start with a small fleet | [Minimal HyperPod example](#minimal-hyperpod-example) |
-| Experiment with releasing the learner during collection | [HyperPod](runbooks/on-demand-ppo-learner.md) or [EKS with On-Demand or an existing Capacity Block](runbooks/eks-capacity-block-learner.md) (GPU qualification pending) |
+| Release the learner during rollout collection (experimental) | [HyperPod](runbooks/on-demand-ppo-learner.md) or [EKS with On-Demand or an existing Capacity Block](runbooks/eks-capacity-block-learner.md); read [when it pays off](runbooks/on-demand-ppo-learner.md#when-it-pays-off) first |
+| Run rollouts and the learner in different Regions | [Cross-region PPO](runbooks/cross-region-ppo.md) (optional; EKS only) |
 | Select or restore a checkpoint | [Checkpoint reference](CHECKPOINTS.md) |
 | Monitor a run | [CloudWatch dashboard](MONITORING.md#cloudwatch-operator-dashboard) and [TensorBoard](MONITORING.md#tensorboard) |
 | Evaluate and release resources | [Per-stage sweeps](#per-stage-sweeps) and [teardown](#teardown) |
@@ -40,8 +42,14 @@ that fit those requests; the configured worker does not fit a `g6e.4xlarge`.
 
 ## Prerequisites
 
-- Python 3.10+ in an isolated environment, AWS CLI v2, a compatible AWS CDK CLI,
-  `kubectl`, `helm`, `git`, and `jq`. Docker is needed only for a local image build.
+- Python 3.10+ in an isolated environment, AWS CLI v2, `kubectl`, `git`, and
+  `jq`. HyperPod also needs `helm` for its dependencies chart; the KubeRay and
+  NVIDIA device plugin charts install from [vendored, checksum-verified archives](infra/assets/README.md).
+  Docker is needed only for a local image build.
+- A current AWS CDK CLI (`npm install -g aws-cdk@latest`): at least 2.1148.0 for
+  `aws-cdk-lib` 2.276.0, which a fresh install resolved when this was written.
+  `python3 runbook_preflight.py` prints the minimum for your install, and the
+  deploy wrappers run the same check at preview and execute time.
 - AWS credentials with permissions to deploy the stacks, and sufficient GPU
   quotas for the chosen fleet. EKS uses EC2 quotas; HyperPod uses separate
   SageMaker cluster-usage quotas. Quota does not guarantee capacity.
@@ -69,8 +77,8 @@ export CDK_DEFAULT_ACCOUNT="$(aws sts get-caller-identity --query Account --outp
 export S3_DATA_BUCKET='<your-data-bucket>'
 ```
 
-Bootstrap CDK once per account/region. Create the data bucket if you do not
-already have one:
+Bootstrap CDK once per account/region and create the data bucket if needed.
+Without deployment context the app prints an expected "No stack selected" note:
 
 ```bash
 cdk bootstrap "aws://${CDK_DEFAULT_ACCOUNT}/${AWS_REGION}"
@@ -124,9 +132,10 @@ cdk deploy GR00TRLArtifactsStack \
 export IMAGE_URI='<resolved-image-uri-with-sha256-digest>'
 ```
 
-`artifacts_only=true` skips compute construction, including when an older image
-URI is already set. The wrapper waits for CodeBuild, checks the image and staging
-result, then prints the resolved image URI. Use that digest for deployment.
+`s3_data_bucket` is required for every `eks`, `hyperpod-eks` and `sagemaker`
+synthesis, including `artifacts_only=true`, which skips compute construction
+even when an image URI is set. The wrapper waits for CodeBuild, checks the image
+and staging result, then prints the resolved image URI. Use that digest.
 
 The staging pipeline clones pinned dependencies, applies the RLinf `_broadcast`
 patch, downloads the model, and writes `_STAGING_COMPLETE` after successful upload.
@@ -197,15 +206,12 @@ add-on availability and any existing foundation, then deploys EKS, FSx and node
 groups with desired size zero. EKS and FSx still incur charges. Use distinct
 stack and cluster names for an isolated deployment.
 
-Run the stack's `KubeconfigCommand` output to configure access. On an idle
-foundation, operator and Ray pods remain Pending until nodes are requested.
-Continue with the evaluation controller below to acquire compute, run stages,
-and release it automatically.
-
-`prepare-artifacts.sh --deploy` uses the same foundation workflow with its
-verified image. Arguments after `--` go to `deploy-eks.sh`; do not repeat
-`image_uri` or `compute_backend`. Add `--provision-nodes` only when you intend to
-start the configured workload directly.
+Run the stack's `KubeconfigCommand` output to configure access. Operator and Ray
+pods remain Pending until nodes are requested. The evaluation controller below
+acquires compute, runs stages and releases it. `prepare-artifacts.sh --deploy`
+uses the same workflow with its verified image: arguments after `--` go to
+`deploy-eks.sh`; do not repeat `image_uri` or `compute_backend`. Add
+`--provision-nodes` only to start the workload directly.
 
 ### HyperPod on EKS
 
@@ -280,16 +286,13 @@ unset TRAINING_PLAN_ARN
 ```
 
 This selects four L4 learner ranks, micro-batch size 4 and save interval 1.
-After reviewing the preview, add `--execute` for initial creation. Do not rerun
-the creation wrapper against an existing HyperPod cluster; use the update
-procedure above.
-Omitting the learner override selects four L40S GPUs on `ml.g6e.12xlarge`.
-Preflight checks the actual selected hardware and HyperPod quotas. A quota
-grant does not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate
-deadline for releasing compute.
-
-The four-L40S small-profile learner is configurable but has no live training
-qualification. The minimal walkthrough uses the four-L4 learner.
+After reviewing the preview, add `--execute` for initial creation only; use the
+update procedure above for an existing HyperPod cluster. Omitting the learner
+override selects four L40S GPUs on `ml.g6e.12xlarge`, a learner that has been
+run on standard EKS only (see the [small PPO smoke profile](#small-ppo-smoke-profile)).
+Preflight checks the selected hardware and HyperPod quotas; a quota grant does
+not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate deadline for
+releasing compute.
 
 ### Classic SageMaker Training
 
@@ -313,7 +316,7 @@ four `ml.g6e.8xlarge` rollout hosts, a two-iteration training limit, and a two-h
 runtime limit. These are SageMaker Training quotas, separate from HyperPod.
 Use `describe-training-job` and `stop-training-job` to monitor or stop the job.
 The submission script supports this fixed instance layout; other learner shapes
-need a separate qualification. Add `--model-path /mnt/fsx/models/<model-directory>`
+have not been tested. Add `--model-path /mnt/fsx/models/<model-directory>`
 to select an SFT starting point instead of the staged RL snapshot.
 
 The container reads SageMaker's resource configuration to assign hosts and form
@@ -322,12 +325,12 @@ and exposed at `/mnt/fsx`. Checkpoints export to the shared S3 bucket through th
 DRA. Filesystems linked to the same bucket share its namespace and import each
 other's writes; use separate buckets for independent datasets or experiments.
 Stopping a job retains this foundation. Deleting its stack removes FSx, so
-verify checkpoint exports first. This direct submission path has local
-request-shape and runtime-contract checks; it has not yet had a live training qualification.
+verify checkpoint exports first.
 
-For the first SageMaker qualification, check the logged `/dev/shm` size and Ray
-object-store placement. SageMaker does not expose the EKS shared-memory mount
-setting in `CreateTrainingJob`. Rebuild the image after changing the shared
+This path has local request-shape and runtime-contract checks only; a live
+training job has not been run with it. On a first run, check the logged
+`/dev/shm` size and Ray object-store placement: SageMaker does not expose the
+EKS shared-memory mount setting. Rebuild the image after changing the shared
 entrypoint: SageMaker uses the baked copy; EKS supplies it through a ConfigMap.
 
 ## Train and evaluate
@@ -351,27 +354,29 @@ Run a two-iteration pipeline check:
 
 The default save interval is two iterations, so this produces `global_step_2`.
 The run ID keeps outputs separate and makes the head wait for teardown after
-training exits. `max_epochs` limits training steps; it does not shut down AWS capacity.
-Set a separate teardown deadline for unattended training.
+training exits. `max_epochs` limits steps, not AWS capacity; set a separate
+teardown deadline. Use `envs_per_worker=8` on L40S rollout nodes (the default of
+32 exceeded memory); `--context "model_path=<fsx-model-dir>"` trains from SFT.
 
-Use `envs_per_worker=8` for the documented L40S rollout configuration. The
-entrypoint default is 32, which exceeded memory in that configuration. Select
-an SFT starting point with `--context "model_path=/mnt/fsx/models/<model-dir>"`
-when training from SFT rather than the staged RL snapshot.
+After a provisioning deploy, the wrapper reconciles node-group sizes with the
+template and recreates RayCluster pods whose spec no longer matches, so an idle
+foundation can switch from evaluation to training. It refuses to deploy over
+running nodes. For another run, release them with
+`./deploy-eks.sh --release-nodes --execute` (EKS and FSx keep billing), then
+provision with a new `train_run_id`: a finished ID does not restart training,
+and a failed or interrupted one reports `TRAINING_RECOVERY_REQUIRED`. See
+[repeated runs](runbooks/eks.md#train-or-evaluate) for previews and timeouts.
 
-The default learner is an on-demand `g6e.48xlarge`. To use a p5 Capacity Block,
-supply both `learner_instance_type=p5.48xlarge` and an existing
-`capacity_reservation_id`; deployment does not purchase a reservation.
-Before deployment, the wrapper checks the selected learner's GPU count, CPU and
-memory against the profile using EC2 `DescribeInstanceTypes`. This checks fit;
-only a real allocation establishes capacity.
+The default learner is an on-demand `g6e.48xlarge`. A p5 Capacity Block needs
+both `learner_instance_type=p5.48xlarge` and an existing
+`capacity_reservation_id`; deployment does not purchase one. The wrapper checks
+the learner's GPUs, CPU and memory against the profile, not its availability.
 
 The experimental [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md)
-uses a persistent CPU head and starts its GPU node groups at zero. It supports
-four- or eight-GPU G-family profiles with ordinary On-Demand capacity, or an
-existing Capacity Block. The new G lifecycle and cross-region path have not
-been exercised live. G-family wiring checks do not qualify H100/H200 performance
-or Capacity Block allocation and reacquisition.
+releases the learner between updates, on On-Demand capacity or an existing
+Capacity Block. It completed two PPO rounds across two Regions on standard EKS
+with G-family instances; HyperPod, P-instance learners and Capacity Block
+reacquisition were not tested with it.
 
 ### Small PPO smoke profile
 
@@ -388,22 +393,20 @@ save `global_step_1`:
 ```
 
 The default profile selects `g6e.12xlarge`, four learner ranks, micro-batch size 8,
-two environments per rollout worker, and save interval 1. PPO rollout/update
-counts and episode limits retain the configured algorithm. If L40S capacity is
-unavailable, `--context learner_instance_type=g6.24xlarge` selects four L4 GPUs
-and micro-batch size 4; rollout nodes remain `g6e.8xlarge`. Verify actual capacity
-for the chosen type and AZ before relying on it. Use a separate hard
-teardown deadline and verify the checkpoint's S3 export before releasing training
+two environments per rollout worker, and save interval 1; PPO rollout/update
+counts and episode limits are unchanged. If L40S capacity is unavailable,
+`--context learner_instance_type=g6.24xlarge` selects four L4 GPUs and
+micro-batch size 4; rollout nodes remain `g6e.8xlarge`. Use a separate hard
+teardown deadline and verify the checkpoint's S3 export before releasing
 capacity. Evaluate it with the normal one-GPU-per-node evaluation fleet; unset
 `RESOURCE_PROFILE` or select `full` for that deployment.
 
 The head writes `training-result.json` into its run directory and waits for
-teardown after either success or failure. This prevents an automatic container
-restart from repeating training. The smaller profile is for training only and
-does not establish policy convergence.
-
-For the small profile, live training coverage is limited to the four-L4 learner.
-Check the selected model's memory requirements before changing the learner.
+teardown after success or failure, so a container restart cannot repeat
+training. This training-only profile does not establish policy convergence. It
+completed one iteration with the four-L4 learner and with the default four-L40S
+learner (two `g6e.8xlarge` rollout nodes, EKS 1.35); check the model's memory
+requirements before changing the learner.
 
 ### Checkpoint evaluation
 
@@ -575,20 +578,20 @@ MAX_RECOVERIES=1 MAX_MONITOR_SECONDS=21600 \
 ```
 
 For a named training run, `../scripts/auto-recover.sh` runs on the operator host
-and resumes from a checkpoint after a trainer failure or repeated collective errors.
-Use `train_run_id` as shown above: the monitor requires `TRAIN_HOLD_AFTER_EXIT=true`
-and an explicit run identity. `RUN_DIR` can select an existing run when that
-reporting mode is already enabled. The monitor stops on success, including when
-the filesystem result write fails, and refuses evaluation pods.
-Named runs retain a launch record on FSx. A replacement head waits for checkpoint
-resume instead of starting from zero, and an already successful run stays stopped.
-Use a new run ID to start a new training run; explicit resume settings continue
-an existing one. Keep the monitor running while training.
-`MAX_RECOVERIES` and `MAX_MONITOR_SECONDS` bound the monitor;
-`RECOVERY_START_TIMEOUT` bounds waiting for the requested replacement head.
-The monitor refuses changes to the run identity or training configuration.
-Keep the separate fleet teardown deadline: this monitor does not allocate or
-release AWS capacity.
+and resumes from a checkpoint after a trainer failure or repeated collective
+errors. Use `train_run_id` as shown above: the monitor requires
+`TRAIN_HOLD_AFTER_EXIT=true` and an explicit run identity; `RUN_DIR` can select
+an existing run that already has that mode enabled. The monitor stops on
+success, including when the filesystem result write fails, and refuses
+evaluation pods and changes to the run identity or training configuration.
+Named runs retain a launch record on FSx: a replacement head waits for
+checkpoint resume instead of starting from zero, and a successful run stays
+stopped. `MAX_RECOVERIES` and `MAX_MONITOR_SECONDS` bound the monitor;
+`RECOVERY_START_TIMEOUT` bounds waiting for the replacement head. Keep the fleet
+teardown deadline: the monitor does not allocate or release AWS capacity.
+Training with this recipe is not bitwise repeatable; treat a resumed run as
+equivalent to a fresh one up to the measured
+[run-to-run variation](runbooks/on-demand-ppo-learner.md#resume-equivalence).
 
 ## Teardown
 
@@ -707,7 +710,11 @@ Classic SageMaker uses the same `/mnt/fsx/rl-training/results/` layout.
 | [`infra/artifacts_stack.py`](infra/artifacts_stack.py) | Persistent image/staging pipeline |
 | [`infra/stage-s3-eks.sh`](infra/stage-s3-eks.sh) | Dependency pins, patch application, and S3 staging |
 | [`infra/eval-checkpoint.sh`](infra/eval-checkpoint.sh) | Evaluation lifecycle and per-stage metrics |
-| [`runbooks/`](runbooks/) | Backend operating notes for [EKS](runbooks/eks.md) and [HyperPod](runbooks/hyperpod-eks.md) |
+| [`infra/deploy-eks.sh`](infra/deploy-eks.sh), [`infra/deploy-hyperpod-eks.sh`](infra/deploy-hyperpod-eks.sh) | Deploy wrappers; preview unless `--execute` is given |
+| [`infra/assets/`](infra/assets/README.md) | Vendored Helm chart archives with checksums and licenses |
+| [`docker/on_demand/`](docker/on_demand/) | On-demand learner controller, cross-region coordinator and deadline guard |
+| [`scripts/`](scripts/) | Local image build, SageMaker submission, recovery monitor and CloudWatch collector |
+| [`runbooks/`](runbooks/) | [EKS](runbooks/eks.md), [HyperPod](runbooks/hyperpod-eks.md), [on-demand learner](runbooks/on-demand-ppo-learner.md), [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md) [cross-region PPO](runbooks/cross-region-ppo.md); see also [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
 
 The repository supplies a configuration overlay. Staging clones the complete
 pinned upstream workflow tree before applying it; its simulation, policy,
@@ -717,7 +724,8 @@ teleoperation, and utility modules are interdependent.
 
 | Symptom | Check |
 |---|---|
-| CDK cloud-assembly schema mismatch | Match the CLI to the installed CDK library's required schema version |
+| CDK CLI too old or cloud-assembly schema mismatch | Upgrade the CLI (`npm install -g aws-cdk@latest`); `python3 runbook_preflight.py` in `infra` prints the minimum for the installed library |
+| Model module import fails as training starts | Each training process uses a private Hugging Face module cache to avoid a concurrent-import race. Redeploy and recreate the pods on EKS or HyperPod to deliver the current entrypoint; rebuild the image for classic SageMaker |
 | Pods remain Pending | Node capacity, requested CPU/RAM/GPU resources, device-plugin health, and scheduling events |
 | Rollout CUDA OOM | `ENVS_PER_WORKER`; use 8 for the documented L40S configuration |
 | Training CUDA OOM | Micro-batch size and gradient checkpointing |

@@ -59,7 +59,10 @@ selected through `MODEL_PATH`.
 
 Application recovery needs the complete training checkpoint directory, including
 the distributed state written by the runtime. Preserve the other checkpoint
-files even when evaluating only the consolidated actor weights.
+files even when evaluating only the consolidated actor weights. A resumed run
+is equivalent to a fresh one only up to run-to-run variation; do not expect
+bitwise-identical checkpoints (see
+[resume equivalence](runbooks/on-demand-ppo-learner.md#resume-equivalence)).
 
 FSx exports modified files through its S3 data repository association
 asynchronously after the application finishes writing them. Before deleting the

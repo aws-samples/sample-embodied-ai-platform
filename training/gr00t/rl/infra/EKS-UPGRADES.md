@@ -24,7 +24,7 @@ its actual kubelet, driver and simulator execution with the unified image.
 HyperPod instead requires `HYPERPOD_AMI_ID` (`hyperpod_ami_id`). Find a regional
 AL2023 HyperPod base for the intended Kubernetes minor; include deprecated images
 when inspecting availability. An image name or date does not establish its exact
-driver. The previously qualified 1.35 HyperPod configuration used kubelet 1.35.2
+driver. The tested 1.35 HyperPod configuration used kubelet 1.35.2
 and driver 580.167.08. Recorded 595-driver configurations crashed Isaac Sim 5.1.
 The evaluation controller checks branch 580; a new patch still needs a real render
 and task run. Image changes on existing HyperPod groups require a separate

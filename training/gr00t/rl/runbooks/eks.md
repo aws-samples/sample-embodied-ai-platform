@@ -43,9 +43,28 @@ Follow the [bounded training examples](../README.md#training), using
 `./deploy-eks.sh --execute --provision-nodes --context mode=train` with an explicit
 worker count, run ID and epoch limit. The full profile uses eight learner GPUs
 and saves every two iterations; the small profile uses four GPUs, two workers
-and saves every iteration. Stop the previous workload before changing mode:
-training and evaluation use different learner node groups. A step limit does
-not release compute; keep an independent teardown deadline.
+and saves every iteration. A step limit does not release compute; keep an
+independent teardown deadline.
+
+Training and evaluation use different learner node groups, and the wrapper
+refuses to deploy while any node group holds instances. To change mode or start
+another run, [release the nodes](#release-compute) first. A second training run
+is then `--execute --provision-nodes` with a new `train_run_id`. Reusing an ID
+does not restart training: for a finished run the head logs
+`Training already completed`, and for a failed or interrupted one it logs
+`TRAINING_RECOVERY_REQUIRED <log dir>` and waits for an explicit
+[checkpoint resume](../README.md#application-checkpoint-recovery).
+
+After a provisioning deploy the wrapper brings the live cluster in line with
+the stack. It raises any node group left below the template's desired size (it
+never lowers one), then deletes RayCluster pods whose node selector, GPU limit
+or environment differs from the current RayCluster so the operator recreates
+them. This is what lets an idle foundation switch from evaluation to training.
+The step allows 600 seconds for node-group updates and 180 seconds for pods. If
+it fails, the message starts with "The stack deployment succeeded" and names
+what needs attention. For pods, run the printed
+`kubectl -n training delete pod <names>` command; for a node group, check its
+update status and health in EKS, then repeat the deploy or release the nodes.
 
 For a checkpoint sweep on an idle foundation:
 
@@ -82,7 +101,25 @@ It acquires compute, evaluates the requested stages and verifies release.
 
 ## Release compute
 
-Let the controller finish cleanup on success, cancellation or failure. Its
+For nodes started with `--provision-nodes`, release them with the wrapper. It
+needs only the account, Region and stack and cluster names:
+
+```bash
+./deploy-eks.sh --release-nodes            # preview; changes nothing
+./deploy-eks.sh --release-nodes --execute  # optional: --release-timeout <seconds>
+```
+
+Execution sets every node group of the cluster to desired size zero, which stops
+running training or evaluation, and waits for the instances to terminate
+(900 seconds by default). It performs no stack deployment and keeps EKS, FSx
+and stored results, which continue to bill. If release is not confirmed in
+time, the error lists the remaining instances; repeat the command to check
+again. Verify checkpoint export before releasing a training fleet. Deployments
+with `learner_lifecycle=on-demand` are refused: their controller releases GPU
+nodes itself.
+
+The evaluation controller releases its own compute. Let it finish cleanup on
+success, cancellation or failure. Its
 default `TEARDOWN_TIMEOUT` is 3600 seconds, shared with the watchdog under one
 cleanup lock/deadline. System-pod disruption budgets can delay managed-node
 termination after desired counts reach zero; inspect actual EKS/Auto Scaling

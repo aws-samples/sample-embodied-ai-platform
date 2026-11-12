@@ -9,7 +9,9 @@ experimental on-demand lifecycle uses a persistent CPU Ray head, durable rollout
 batches and full-state checkpoint restoration to release the learner between
 updates. It is available through [HyperPod](runbooks/on-demand-ppo-learner.md) or
 [EKS managed node groups](runbooks/eks-capacity-block-learner.md). GPU groups start
-at zero. The new generic EKS/G-family path remains untested live.
+at zero. On standard EKS, this lifecycle completed two PPO rounds with a
+four-L40S `g6e.12xlarge` learner and two `g6e.8xlarge` rollout nodes. HyperPod,
+P-instance learners and Capacity Block reacquisition were not tested with it.
 
 ## End-to-end workflow
 
@@ -76,8 +78,8 @@ For the opt-in EKS lifecycle, the runtime uses `backend=eks` with
 capacity when a reservation ID is supplied, otherwise ordinary On-Demand;
 `eks-capacity-block` remains a compatibility alias. The same checkpoint protocol
 supports known four- and eight-GPU G profiles and an existing block reservation,
-without purchasing capacity. G-family wiring qualification does not establish
-H100/H200 performance or Capacity Block lifecycle qualification.
+without purchasing capacity. The G-family test above does not establish
+H100/H200 performance or Capacity Block release and reacquisition.
 
 #### HyperPod with EKS orchestration
 
@@ -128,13 +130,20 @@ The kubectl Lambda layer follows the selected Kubernetes minor. Standard EKS
 requires an explicit NVIDIA node AMI release; HyperPod requires a regional AMI ID.
 Add-on versions are explicit CloudFormation properties, so changing a minor also
 changes the applicable add-on pins. The deployment preflight checks availability;
-runtime qualification checks the actual node and container versions.
+runtime checks verify the actual node and container versions.
 
 KubeRay's CRDs are bundled unchanged from upstream in a companion Helm chart.
 CDK installs that chart before the operator, whose built-in CRD installation is
 skipped. Both have an explicit lifecycle. Existing unowned CRDs require an
 [inspected migration](infra/EKS-UPGRADES.md), because deleting CRDs also removes
 their custom resources. The companion package includes source hashes and license.
+
+The KubeRay operator chart and, on standard EKS, the NVIDIA device plugin chart
+are also installed from vendored archives under
+[`infra/assets/`](infra/assets/README.md). Synthesis verifies each archive's
+recorded checksum, and no public chart repository is contacted during
+deployment. `helm` on the operator host is needed only for the HyperPod
+dependencies chart.
 
 `deploy-eks.sh` creates an idle foundation by default. The evaluation controller
 updates it with the requested configuration before scaling its node groups.
@@ -220,6 +229,13 @@ As shown in Figure 4 above, rollout collection and learner updates alternate.
 The Ray head hosts the FSDP learner on four or eight GPUs, depending on the
 resource profile. Each rollout node runs Isaac Sim environments and policy
 inference. The learner distributes updated weights for the next collection.
+
+At startup, each training process uses a private Hugging Face module cache.
+This avoids a race in which one process imports a model module that another is
+still writing to a shared cache. On EKS and HyperPod the entrypoint is delivered
+through the stack as a ConfigMap, so redeploying and recreating the pods picks
+up an entrypoint change. Classic SageMaker uses the copy in the image and needs
+a rebuild.
 
 The task supplies camera observations and robot state to GR00T. The configuration
 uses 640×480 images, four diffusion inference timesteps, an action horizon of 16,
@@ -433,7 +449,10 @@ independently of the optional reference comparison.
 
 - Training saves sharded state and consolidated actor weights to FSx every two
   iterations by default. The container variable `RESUME_DIR` selects a saved state;
-  `RESUME_LOG_DIR` can preserve the run's logging directory.
+  `RESUME_LOG_DIR` can preserve the run's logging directory. Training is not
+  bitwise repeatable: a resumed run differs from a fresh one by the same amount
+  as two fresh runs differ from each other (see
+  [resume equivalence](runbooks/on-demand-ppo-learner.md#resume-equivalence)).
 - For named training runs, the optional [recovery monitor](scripts/auto-recover.sh)
   runs on the operator host, selects a checkpoint after a trainer failure, and
   recreates the Ray pods with the resume settings. It stops monitoring after
