@@ -142,7 +142,7 @@ class LearnerCapacityTemplates(unittest.TestCase):
             regional({**ordinary, "capacity_reservation_id": "cr-" + "4" * 17}, "rollout"),
         ]
         cases += [{**ordinary, "compute_backend": backend, "learner_capacity_mode": "on-demand"}
-                  for backend in ("hyperpod-eks", "sagemaker", "network")]
+                  for backend in ("hyperpod-eks", "network")]
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(run_app, cases))
         for case, (process, _, _) in zip(cases, results):

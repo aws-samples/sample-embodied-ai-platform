@@ -13,7 +13,7 @@ the system design, training flow, and trade-offs.
 |---|---|
 | Understand the platform | [Architecture and backend views](ARCHITECTURE.md#backend-architecture-views) |
 | Prepare dependencies and assets | [Prerequisites](#prerequisites) and [shared image and data](#prepare-the-shared-image-and-data) |
-| Deploy compute | [EKS](#eks-and-kuberay), [HyperPod](#hyperpod-on-eks), or [classic SageMaker Training](#classic-sagemaker-training) |
+| Deploy compute | [EKS](#eks-and-kuberay) or [HyperPod](#hyperpod-on-eks) |
 | Operate or upgrade a backend | [EKS notes](runbooks/eks.md), [HyperPod notes](runbooks/hyperpod-eks.md), and [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
 | Start with a small fleet | [Minimal HyperPod example](#minimal-hyperpod-example) |
 | Release the learner during rollout collection (experimental) | [HyperPod](runbooks/on-demand-ppo-learner.md) or [EKS with On-Demand or an existing Capacity Block](runbooks/eks-capacity-block-learner.md); read [when it pays off](runbooks/on-demand-ppo-learner.md#when-it-pays-off) first |
@@ -28,7 +28,6 @@ the system design, training flow, and trade-offs.
 |---|---|---|---|
 | EKS + KubeRay | `eks` | Separate learner and rollout node groups | Reference workflow below |
 | SageMaker HyperPod on EKS | `hyperpod-eks` | HyperPod instance groups joined to EKS | Managed node recovery and reserved learner capacity |
-| SageMaker Training | `sagemaker` | Direct `CreateTrainingJob` with heterogeneous instance groups | Shared image and FSx inputs; separate job lifecycle |
 
 See the [standard-EKS and HyperPod architecture views](ARCHITECTURE.md#backend-architecture-views)
 for preparation, compute, storage and monitoring connections.
@@ -114,12 +113,12 @@ subnet. It launches short-lived instances; it is not a permission-only dry run.
 
 ## Prepare the shared image and data
 
-All three backends share a persistent artifacts stack. It owns the ECR repository
+Both backends share a persistent artifacts stack. It owns the ECR repository
 and the `GR00T-RL-Pipeline` CodeBuild project. The compute stacks consume the
 resulting image and staged bucket.
 
 ```bash
-export BACKEND=eks  # or hyperpod-eks or sagemaker
+export BACKEND=eks  # or hyperpod-eks
 
 cdk deploy GR00TRLArtifactsStack \
   --context "compute_backend=${BACKEND}" \
@@ -132,7 +131,7 @@ cdk deploy GR00TRLArtifactsStack \
 export IMAGE_URI='<resolved-image-uri-with-sha256-digest>'
 ```
 
-`s3_data_bucket` is required for every `eks`, `hyperpod-eks` and `sagemaker`
+`s3_data_bucket` is required for every `eks` and `hyperpod-eks`
 synthesis, including `artifacts_only=true`, which skips compute construction
 even when an image URI is set. The wrapper waits for CodeBuild, checks the image
 and staging result, then prints the resolved image URI. Use that digest.
@@ -177,7 +176,7 @@ The deployment and evaluation commands in this guide use synchronous PPO.
 
 ## Deploy
 
-Use the matching backend workflow. All three consume the shared image and staged data.
+Use the matching backend workflow. Both consume the shared image and staged data.
 
 ### EKS and KubeRay
 
@@ -293,45 +292,6 @@ run on standard EKS only (see the [small PPO smoke profile](#small-ppo-smoke-pro
 Preflight checks the selected hardware and HyperPod quotas; a quota grant does
 not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate deadline for
 releasing compute.
-
-### Classic SageMaker Training
-
-Prepare the same image and S3 data with `--backend sagemaker`, then deploy its
-storage and execution role:
-
-```bash
-export VPC_ID='<vpc-id>'
-export FSX_SUBNET_ID='<private-subnet-id>'
-
-cdk deploy GR00TRLSageMakerStack --context compute_backend=sagemaker \
-  --context "vpc_id=$VPC_ID" --context "fsx_subnet_id=$FSX_SUBNET_ID" \
-  --context "s3_data_bucket=$S3_DATA_BUCKET" --context "image_uri=$IMAGE_URI"
-python ../scripts/submit_sagemaker_training.py --region "$AWS_REGION" \
-  --from-stack GR00TRLSageMakerStack
-```
-
-The submission command previews a direct `CreateTrainingJob` request. Add
-`--execute` to launch it. The default job has one `ml.g6e.48xlarge` learner,
-four `ml.g6e.8xlarge` rollout hosts, a two-iteration training limit, and a two-hour
-runtime limit. These are SageMaker Training quotas, separate from HyperPod.
-Use `describe-training-job` and `stop-training-job` to monitor or stop the job.
-The submission script supports this fixed instance layout; other learner shapes
-have not been tested. Add `--model-path /mnt/fsx/models/<model-directory>`
-to select an SFT starting point instead of the staged RL snapshot.
-
-The container reads SageMaker's resource configuration to assign hosts and form
-Ray, then runs the shared PPO entrypoint. FSx is mounted as the `training` channel
-and exposed at `/mnt/fsx`. Checkpoints export to the shared S3 bucket through the
-DRA. Filesystems linked to the same bucket share its namespace and import each
-other's writes; use separate buckets for independent datasets or experiments.
-Stopping a job retains this foundation. Deleting its stack removes FSx, so
-verify checkpoint exports first.
-
-This path has local request-shape and runtime-contract checks only; a live
-training job has not been run with it. On a first run, check the logged
-`/dev/shm` size and Ray object-store placement: SageMaker does not expose the
-EKS shared-memory mount setting. Rebuild the image after changing the shared
-entrypoint: SageMaker uses the baked copy; EKS supplies it through a ConfigMap.
 
 ## Train and evaluate
 
@@ -689,7 +649,6 @@ complete runtime settings.
 ## Training outputs
 
 EKS and HyperPod write to FSx; the DRA exports files to the matching S3 keys.
-Classic SageMaker uses the same `/mnt/fsx/rl-training/results/` layout.
 
 ```text
 /mnt/fsx/rl-training/results/<config>_<backend>_<mode>/<run-id-or-timestamp>/
@@ -713,7 +672,7 @@ Classic SageMaker uses the same `/mnt/fsx/rl-training/results/` layout.
 | [`infra/deploy-eks.sh`](infra/deploy-eks.sh), [`infra/deploy-hyperpod-eks.sh`](infra/deploy-hyperpod-eks.sh) | Deploy wrappers; preview unless `--execute` is given |
 | [`infra/assets/`](infra/assets/README.md) | Vendored Helm chart archives with checksums and licenses |
 | [`docker/on_demand/`](docker/on_demand/) | On-demand learner controller, cross-region coordinator and deadline guard |
-| [`scripts/`](scripts/) | Local image build, SageMaker submission, recovery monitor and CloudWatch collector |
+| [`scripts/`](scripts/) | Local image build, recovery monitor and CloudWatch collector |
 | [`runbooks/`](runbooks/) | [EKS](runbooks/eks.md), [HyperPod](runbooks/hyperpod-eks.md), [on-demand learner](runbooks/on-demand-ppo-learner.md), [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md) [cross-region PPO](runbooks/cross-region-ppo.md); see also [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
 
 The repository supplies a configuration overlay. Staging clones the complete
@@ -725,7 +684,7 @@ teleoperation, and utility modules are interdependent.
 | Symptom | Check |
 |---|---|
 | CDK CLI too old or cloud-assembly schema mismatch | Upgrade the CLI (`npm install -g aws-cdk@latest`); `python3 runbook_preflight.py` in `infra` prints the minimum for the installed library |
-| Model module import fails as training starts | Each training process uses a private Hugging Face module cache to avoid a concurrent-import race. Redeploy and recreate the pods on EKS or HyperPod to deliver the current entrypoint; rebuild the image for classic SageMaker |
+| Model module import fails as training starts | Each training process uses a private Hugging Face module cache to avoid a concurrent-import race. Redeploy and recreate the pods to deliver the current entrypoint |
 | Pods remain Pending | Node capacity, requested CPU/RAM/GPU resources, device-plugin health, and scheduling events |
 | Rollout CUDA OOM | `ENVS_PER_WORKER`; use 8 for the documented L40S configuration |
 | Training CUDA OOM | Micro-batch size and gradient checkpointing |

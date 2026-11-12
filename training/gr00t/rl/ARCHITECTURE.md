@@ -25,10 +25,8 @@ flowchart TB
     Verify -->|"image URI and bucket"| Foundation["4. Deploy selected backend foundation"]
     Foundation --> EKS["5a. EKS managed node groups"]
     Foundation --> HP["5b. Install HyperPod dependencies then create instance groups"]
-    Foundation --> SM["5c. Submit SageMaker Training job"]
     EKS --> Ready["6. Verify GPU hosts, Ray and FSx"]
     HP --> Ready
-    SM --> Ready
     Ready --> Train["7. PPO rollout and policy updates"]
     Train --> Checkpoint["8. Save checkpoint to FSx and verify S3 export"]
     Checkpoint -->|"S3 checkpoint"| Eval["9. Evaluate checkpoint on EKS or HyperPod"]
@@ -40,22 +38,20 @@ flowchart TB
 
 The numbered workflow in Figure 1 above shows execution order. Preparation builds
 the image, then stages data when run in `all` mode. Image-only and data-only modes
-are also available. The two EKS backends share training and evaluation; classic
-SageMaker uses its own job lifecycle with the same image and staged data.
+are also available. The two backends share training and evaluation.
 
 Keep the VPC, artifacts and any intentionally retained storage separate from the
 run's compute lifecycle. Training-step limits do not themselves delete EKS nodes.
 
 ## System overview
 
-All three backends use the unified container. Their provisioning and storage paths
+Both backends use the unified container. Their provisioning and storage paths
 differ:
 
 | Backend | Provisioning | Runtime / storage |
 |---|---|---|
 | `eks` | EKS managed node groups | KubeRay; FSx for Lustre linked to S3 |
 | `hyperpod-eks` | HyperPod instance groups joined to EKS | KubeRay; FSx for Lustre linked to S3 |
-| `sagemaker` | Direct SageMaker Training job with instance groups | SageMaker host discovery forms Ray; shared FSx/S3 inputs |
 
 ### Backend architecture views
 
@@ -234,8 +230,7 @@ At startup, each training process uses a private Hugging Face module cache.
 This avoids a race in which one process imports a model module that another is
 still writing to a shared cache. On EKS and HyperPod the entrypoint is delivered
 through the stack as a ConfigMap, so redeploying and recreating the pods picks
-up an entrypoint change. Classic SageMaker uses the copy in the image and needs
-a rebuild.
+up an entrypoint change.
 
 The task supplies camera observations and robot state to GR00T. The configuration
 uses 640×480 images, four diffusion inference timesteps, an action horizon of 16,

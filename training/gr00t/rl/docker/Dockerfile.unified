@@ -1,5 +1,5 @@
 # Unified GR00T RL Training Container
-# Shared by standard EKS, HyperPod EKS and direct SageMaker Training.
+# Shared by standard EKS and HyperPod EKS.
 # Contains: Isaac Sim + RLinf + GR00T + Ray + torch 2.8 + flash-attn
 # Based on the i4h-workflows Rheo Dockerfile (workflows/rheo/docker/Dockerfile.x86)
 #
@@ -114,7 +114,6 @@ RUN ulimit -n 65536 && timeout 180 /isaac-sim/python.sh /opt/verify-ray-runtime.
 
 WORKDIR /workspace
 
-COPY entrypoint.sh entrypoint-eks.sh sagemaker_runtime.py /workspace/
-RUN chmod +x /workspace/entrypoint.sh
-
-ENTRYPOINT ["/workspace/entrypoint.sh"]
+# Both backends set the container command in the RayCluster spec and mount the
+# current entrypoint from a ConfigMap; this copy is a reference only.
+COPY entrypoint-eks.sh /workspace/

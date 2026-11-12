@@ -128,7 +128,6 @@ class BootstrapTests(unittest.TestCase):
         cases = [
             ({"compute_backend": "eks"}, "s3_data_bucket"),
             ({"compute_backend": "hyperpod-eks"}, "s3_data_bucket"),
-            ({"compute_backend": "sagemaker"}, "s3_data_bucket"),
             ({"artifacts_only": "true"}, "s3_data_bucket"),
             ({"image_uri": IMAGE}, "s3_data_bucket"),
             ({"vpc_id": VPC}, "s3_data_bucket"),
