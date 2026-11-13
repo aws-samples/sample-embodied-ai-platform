@@ -1,114 +1,32 @@
 #!/usr/bin/env python3
 """CDK app for GR00T RL post-training infrastructure.
 
-Deploy (EKS + KubeRay):
-  cdk deploy --context compute_backend=eks \\
-    --context kubernetes_version=1.35 \\
-    --context node_ami_release=<verified-1.35-node-release> \\
-    --context fsx_subnet_id=<private-subnet-id> \\
-    --context vpc_id=<your-vpc-id> \\
-    --context s3_data_bucket=<your-s3-bucket> \\
-    --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag>
+Selects one backend from the `compute_backend` context key: `eks` (EKS with
+KubeRay, the default), `hyperpod-eks` (SageMaker HyperPod on EKS) or `network`
+(an optional VPC for accounts without one). Both compute backends share
+GR00TRLArtifactsStack, which owns the image repository and build pipeline.
+`sagemaker` and `batch-mnp` are retired selectors that fail with a message.
 
-Deploy (EKS + KubeRay - eval on a saved checkpoint):
+Build and stage artifacts before any image exists:
+  cdk deploy GR00TRLArtifactsStack --context compute_backend=eks \\
+    --context artifacts_only=true \\
+    --context s3_data_bucket=<your-s3-bucket>
+
+Deploy EKS training:
   cdk deploy --context compute_backend=eks \\
     --context kubernetes_version=1.35 \\
     --context node_ami_release=<verified-1.35-node-release> \\
     --context fsx_subnet_id=<private-subnet-id> \\
     --context vpc_id=<your-vpc-id> \\
     --context s3_data_bucket=<your-s3-bucket> \\
-    --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag> \\
+    --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>@sha256:<digest>
+
+Evaluate a saved checkpoint: add
     --context mode=eval \\
     --context eval_ckpt=/mnt/fsx/rl-training/results/<run>/checkpoints/global_step_N/actor/model_state_dict/full_weights.pt
 
-Deploy (EKS + KubeRay - eval of a base/SFT model on FSx):
-  cdk deploy --context compute_backend=eks \\
-    --context kubernetes_version=1.35 \\
-    --context node_ami_release=<verified-1.35-node-release> \\
-    --context fsx_subnet_id=<private-subnet-id> \\
-    --context vpc_id=<your-vpc-id> \\
-    --context s3_data_bucket=<your-s3-bucket> \\
-    --context image_uri=<your-account>.dkr.ecr.<region>.amazonaws.com/<your-repo>:<tag> \\
-    --context mode=eval \\
-    --context model_path=/mnt/fsx/models/<your-model-dir>
-
-Deploy (cold-start network bootstrap — fresh account with no VPC):
-  cdk deploy GR00TRLNetworkStack --context compute_backend=network
-    # optional: --context vpc_cidr=10.73.0.0/16
-    #           --context network_azs=us-west-2a,us-west-2c
-    #           --context network_nat_gateways=2
-  # read the VpcId output, then deploy the EKS backend with --context vpc_id=<VpcId>
-
-Context parameters:
-  eval_start_gate_timeout - Optional positive seconds; requires mode=eval and eval_run_id.
-                          The eval controller sets this to gate model/simulator startup
-                          until the requested GPU fleet and Ray pods are Ready.
-  artifacts_only        - Truthy (1/true/yes) selects ONLY GR00TRLArtifactsStack for
-                          eks or hyperpod-eks, even when image_uri is set. Use this
-                          to build/stage artifacts before supplying compute inputs.
-  vpc_id                - Existing VPC ID
-  s3_data_bucket        - S3 bucket with staged training data (both backends, linked to FSx)
-  fsx_capacity_gib      - FSx for Lustre capacity in GiB (default: 1200)
-  image_uri             - Pre-built ECR URI for the unified image (required for EKS). Normally the wrapper-resolved @sha256 digest built by the GR00T-RL-Pipeline CodeBuild project (GR00TRLArtifactsStack) and handed over by infra/prepare-artifacts.sh; or a bring-your-own image from scripts/build_unified_and_push.sh. There is no in-stack CodeBuild auto-trigger.
-  ecr_repository_name   - Artifacts repository name (default gr00t-rl-unified).
-                          Use a distinct name when a retained repository already exists;
-                          export the same ECR_REPO when running prepare-artifacts.sh.
-  num_rollout_workers   - Number of rollout worker pods for eks (default: 4)
-  learner_instance_type - EC2 instance type for learner node group (default: g6e.48xlarge)
-  rollout_instance_type - EC2 instance type for rollout node group (default: g6e.8xlarge — the rollout worker pod requests 24 vCPU / 200 GiB, which does NOT fit g6e.4xlarge's 16 vCPU / 128 GiB)
-  compute_backend       - "eks" (default), "hyperpod-eks", or "network"
-  create_network        - Truthy (1/true/yes) to select the cold-start network bootstrap
-                          (equivalent to compute_backend=network). Mutually exclusive with an
-                          explicit non-network compute_backend. Deploys ONLY GR00TRLNetworkStack.
-  vpc_cidr              - CIDR for the bootstrap VPC (network only, default: 10.73.0.0/16)
-  network_azs           - Comma-separated AZ names to pin the bootstrap VPC to (network only,
-                          e.g. us-west-2a,us-west-2c). Unset => auto-pick the first 2 AZs.
-                          Pick AZs with EKS eligibility + FSx-Lustre support + g6e capacity.
-  network_nat_gateways  - NAT gateway count for the bootstrap VPC (network only, default: 1;
-                          set 2 for one-NAT-per-AZ resilience)
-  resource_profile      - EKS-family training: full (default) or small-node. Small uses
-                          four L40S learner GPUs, two rollout nodes, one PPO step and save interval one.
-  learner_lifecycle     - Kubernetes train: always-on (default) or experimental on-demand.
-                          On-demand adds a CPU Ray head and starts both GPU groups at zero;
-                          use the separate controller described in runbooks/on-demand-ppo-learner.md.
-  learner_capacity_mode - EKS only: on-demand or capacity-block. Omitted means capacity-block
-                          when capacity_reservation_id is set, otherwise on-demand.
-                          Explicit on-demand conflicts with a capacity reservation.
-  control_node_ami_release - Explicit matching EKS AL2023 STANDARD release for the CPU
-                          head, required with learner_lifecycle=on-demand.
-  max_epochs            - EKS-family train only. Bound the run to N global_steps (default: entrypoint's 1000). The default save interval is two; this limits steps, not resource lifetime.
-  "mode"                - "train" (default) or "eval" — routes the EKS backend to training or standalone eval
-  "eval_ckpt"           - Full path to actor checkpoint (.pt) for mode=eval; ignored for mode=train
-  "model_path"          - Full FSx-visible path (mount root /mnt/fsx) to the model dir. When omitted, the entrypoint's default (RL model) is used. Enables SFT/RL model swap without editing the entrypoint.
-  "eval_total_envs"     - Optional integer. When set, appends EVAL_TOTAL_ENVS=<val> to the eval head-pod env, which entrypoint-eks.sh reads to override env.eval.total_num_envs. Omit to fall through to the yaml default (64). MUST be divisible by num_nodes = 1 + num_rollout_workers (eval places one env process per node).
-  "eval_success_stage" - Evaluation success threshold (1..4, default 4); applied in each environment process.
-  "eval_run_id"        - Optional unique evaluation ID; enables terminal S3 results under rl-eval-results/<id>/.
-  "eval_actor_gbs"      - Optional integer. When set, appends EVAL_ACTOR_GBS=<val> to the eval head-pod env, which entrypoint-eks.sh reads to override actor.global_batch_size. Omit to fall through to the yaml default (2048). Lets you satisfy the RLinf validator (gbs % (mbs * world_size) == 0) at unusual node counts — e.g. EVAL_ACTOR_GBS=1280 with mbs=128 unlocks world_size=10 for a 10-node topology. Safe in eval mode because actor.global_batch_size is consumed only by the FSDP trainer, which eval_embodied_agent.py never spawns.
-  "task_description"    - Optional string. When set, appends TASK_DESCRIPTION=<val> to the eval head-pod env, which entrypoint-eks.sh reads to override env.eval.init_params.task_description. Omit to fall through to the yaml default ("install trocar from box"). Useful when comparing against a baseline that used a different prompt (e.g. "assemble trocar from tray"). Additive-only; unset preserves the shipped byte-identical behavior.
-  "eval_inject_noise"   - Optional string. When set to "true", appends EVAL_INJECT_NOISE=true to the eval head-pod env. On the FSx-side, the patched RLinf gr00t_action_model.py reads this env var and, when true, uses the train-mode noise formula (flow_sde + noise_level yaml default) at eval time instead of the deterministic x_t_std=0 branch. Diagnostic knob for probing whether eval-time sampling temperature affects results. Requires the corresponding FSx-side patch to have any effect. Additive-only; when unset the patched Python code preserves original eval-mode behavior byte-identically.
-  "noise_level"         - Optional string (float). When set, appends NOISE_LEVEL=<val> to the eval head-pod env, and entrypoint-eks.sh emits ++actor.rl_head_config.noise_level=<val> as a Hydra override. Used only when eval_inject_noise=true. Yaml default is 0.3 (flow_sde); sweep values (e.g. {0.1, 0.6, 1.0}) to characterize the noise-vs-success curve. Additive-only; unset preserves the shipped yaml default.
-  "save_video"          - Optional string (EKS eval only). Set to "true" to write MP4 rollout videos to ${LOG_DIR}/video/eval/ (exported to S3 via DRA). Default off — the entrypoint forces SAVE_VIDEO=False unless this is set.
-  "kuberay_version"     - Both EKS backends: matched operator/CRD version from
-                          platform-versions.json (1.2.2). Other values require a
-                          corresponding packaged CRD upgrade.
-  "node_ami_release"    - Required for standard EKS. Verified AL2023 NVIDIA release,
-                          <minor>.<patch>-<date>, matching kubernetes_version.
-  "eks_stack_name"      - Standard EKS stack name (default GR00TRLEKSStack).
-  "eks_cluster_name"    - Standard EKS cluster name (default gr00t-rl-eks).
-  "provision_nodes"     - Standard EKS: false creates node groups at desired size 0.
-                          Direct CDK defaults true; deploy-eks.sh defaults false.
-  "rollout_subnet_ids"  - Optional string (EKS only). Default-off capacity-resilient rollout knob. Unset keeps the RolloutNodes node group on the single-AZ FSx subnet (byte-identical synth). Set to one or more comma-separated private subnet IDs to place the rollout fleet in a different AZ (chasing g6e capacity) while the learner and FSx stay in the FSx AZ. Applies to the RolloutNodes NG ONLY — the learner NG stays on the FSx subnet, and the eval-learner NG stays on the FSx subnet unless eval_learner_subnet_ids is also set. Reversible by omitting the flag; subnet IDs are supplied at deploy via --context and never committed.
-  "eval_learner_subnet_ids" - Optional string (EKS only). Default-off capacity-resilient EVAL knob. Unset keeps the EvalLearnerNodes NG (which runs the eval head pod) on the single-AZ FSx subnet (byte-identical synth). Set to comma-separated private subnet IDs to place the eval-learner in another AZ when the FSx AZ is g6e-capacity-dry; FSx stays put and is read cross-AZ (the static CSI PV has no topology affinity). Pair with rollout_subnet_ids=<same subnet> so the eval head + rollout workers co-locate intra-AZ. Reversible by omitting; subnet IDs supplied at deploy via --context, never committed.
-  "hyperpod_ami_id"     - Required for hyperpod-eks compute. Pin a regional HyperPod AMI
-                          verified with the selected Kubernetes minor and Isaac Sim image.
-  "kubernetes_version"  - EKS control-plane minor (default1.35 for standard EKS;
-                          explicit for HyperPod). One of
-                          1.31, 1.32, 1.33, 1.34, 1.35. Selects BOTH the cluster version
-                          and the matching kubectl Lambda layer, which must stay within one minor
-                          of the control plane or CDK manifest updates and TEARDOWN fail.
-  "fsx_subnet_id"       - Required for hyperpod-eks compute; optional for eks. Pins FSx and
-                          its colocated nodes to a private subnet. For a training plan,
-                          choose the plan's AZ. Reuse the same pin on every redeploy.
+Every context key, with its default, is listed in CONTEXT.md. The runbooks
+under ../runbooks describe the supported deployment procedures.
 """
 import os
 import re
