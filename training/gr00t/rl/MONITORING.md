@@ -177,12 +177,6 @@ several PPO iterations fall within one minute.
   custom metrics, queries and dashboards have their own charges and retention.
   Keep the collector duration and log retention appropriate for the experiment.
 
-Run the local contract checks with:
-
-```bash
-python -m unittest discover -s ../scripts/tests -v
-```
-
 ## TensorBoard
 
 Use TensorBoard to inspect rollout returns and policy and value losses.

@@ -233,8 +233,3 @@ bitwise-identical checkpoints.
   was not tested; P-instance learners and Capacity Block reacquisition were
   not tested on either backend.
 - No cost saving has been measured; see [when it pays off](#when-it-pays-off).
-
-Run `python -m unittest discover -s tests -v` from `infra` with its requirements
-and the test dependency `PyYAML` installed. For native CPU adapter checks, also install the runtime's pinned Ray,
-PyTorch, Hydra and OmegaConf versions and set `RLINF_SOURCE` to the pinned
-synchronous RLinf checkout. These checks do not allocate AWS resources.

@@ -91,8 +91,7 @@ operator-host collector publishes the RL application measurements.
 The HyperPod cluster box denotes managed compute, while the customer subnet
 contains its network attachments and FSx. Connections show the logical workflow.
 
-Editable sources, vector exports, AWS icon provenance and rendering instructions
-for both views are in [diagrams/](diagrams/).
+Vector exports of both views are in [diagrams/](diagrams/README.md).
 
 ### Resource ownership
 

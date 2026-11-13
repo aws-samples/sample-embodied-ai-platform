@@ -24,7 +24,7 @@ the system design, training flow, and trade-offs.
 | Evaluate and release resources | [Per-stage sweeps](#per-stage-sweeps) and [teardown](#teardown) |
 | Look up a deployment setting | [Context reference](infra/CONTEXT.md) |
 | Review the sample's security defaults | [Security considerations](ARCHITECTURE.md#security-considerations) |
-| Diagnose a failure or run the tests | [Troubleshooting](#troubleshooting) and [running the tests](#running-the-tests) |
+| Diagnose a failure | [Troubleshooting](#troubleshooting) |
 
 ## Compute backends
 
@@ -703,27 +703,3 @@ teleoperation, and utility modules are interdependent.
 | FSx files missing | `_STAGING_COMPLETE`, DRA state, mount status, and import progress |
 | Evaluation emits no metric | Environment/node divisibility, actor-batch divisibility, checkpoint file path, and head logs |
 | FSDP or compile hangs | Preserve the configured CPU-offload and `TORCHDYNAMO_DISABLE` workarounds |
-
-## Running the tests
-
-The tests are offline: they synthesize templates and simulate AWS and
-Kubernetes responses, and make no AWS calls.
-
-```bash
-cd training/gr00t/rl/infra
-python -m pip install -r requirements.txt pyyaml
-python -m unittest discover -s tests
-
-cd ../scripts
-python -m pip install -r requirements-monitoring.txt
-python -m unittest discover -s tests
-```
-
-Some tests are skipped unless their inputs are present:
-
-| Tests | Enable with |
-|---|---|
-| Checkpoint and batch payload formats | CPU PyTorch installed |
-| Checks against the pinned RLinf source | `RLINF_SOURCE=<path to the pinned RLinf checkout>`, with Ray and NumPy installed |
-| Ray scheduler placement | `RUN_RAY_SCHEDULER_TEST=1` |
-| Template comparison with an earlier revision | `EKS_TEMPLATE_BASELINE_INFRA=<path to that revision's infra directory>` |

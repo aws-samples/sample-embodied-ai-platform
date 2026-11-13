@@ -15,21 +15,9 @@ Each ZIP has `Chart.yaml` at its root, as required by the CDK provider.
 Its adjacent JSON records the checksum and provenance. The operator and device
 plugin packages preserve every upstream chart file's contents.
 
-To rebuild those packages, download the archives identified in their JSON files,
-then run from `infra/`:
-
-```bash
-python vendor-helm-charts.py kuberay-operator \
-  --archive /path/to/kuberay-operator-1.2.2.tgz
-python vendor-helm-charts.py nvidia-device-plugin \
-  --archive /path/to/nvidia-device-plugin-0.20.0.tgz
-python -m unittest discover -s tests -p test_helm_assets.py -v
-```
-
-The vendor script checks the pinned upstream checksum before writing files.
-When upgrading, update `platform-versions.json`, the script's pins, and the
-associated licenses and notices. Update the KubeRay CRD companion package with
-`vendor-kuberay-crds.py` at the same time as the operator.
+Synthesis verifies each archive against its recorded checksum. The chart
+versions are fixed with `platform-versions.json`; changing one means replacing
+the archive, its JSON record and the associated licenses and notices together.
 
 Upstream license and notice files are retained in [licenses](licenses/), with
 their source URLs and checksums in [SOURCES.json](licenses/SOURCES.json).

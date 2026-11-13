@@ -1,2 +1,14 @@
 .monitoring/
 .cloudwatch-monitor-state.json*
+
+# Development tooling kept out of the published tree
+infra/tests/
+scripts/tests/
+infra/vendor-helm-charts.py
+infra/vendor-kuberay-crds.py
+diagrams/render-diagrams.py
+diagrams/aws-icons/
+diagrams/aws-icons.json
+diagrams/aws-icons-source.json
+diagrams/aws-diagrams-config.json
+diagrams/*.mmd
