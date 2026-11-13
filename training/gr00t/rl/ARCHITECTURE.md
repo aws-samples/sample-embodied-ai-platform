@@ -150,6 +150,27 @@ the work limit. HyperPod defaults to 30 minutes. Explicit `TEARDOWN_TIMEOUT`
 values override either default without resetting an active cleanup deadline.
 Control-plane and FSx charges continue until the foundation is destroyed.
 
+### RLinf and workflow revisions
+
+The default staging workflow uses fixed Git commits for reproducibility:
+
+| Component | Commit | Usage |
+|---|---|---|
+| RLinf, synchronous PPO | `649e7579775997ade74efff33a7c23e90c61e60a` | Default checkout at `third_party/RLinf/` |
+| i4h-workflows, `v0.5.0` | `fb7727ef12e980022997fccb6cbca5621e4616e4` | Workflow source, with this repository's RL configuration overlay |
+| RLinf, asynchronous PPO | `fbc72dd6eef6c6ecf69b26a67d13325fcf4de74c` | Optional, separately staged checkout at `third_party/RLinf-async/` |
+
+The [staging script](infra/stage-s3-eks.sh) defines the default revisions and
+applies the [broadcast error-propagation patch](patches/RLinf-649e7579-broadcast-raise.patch)
+to synchronous RLinf. The i4h-workflows commit is fixed; the version tag is
+informational.
+
+Async RLinf and its matching task configuration are not staged by the default
+preparation workflow. The [entrypoint](docker/entrypoint-eks.sh) selects that
+separate checkout when `PPO_MODE=async` reaches the container environment;
+exporting it in the operator shell alone does not configure the pods.
+The deployment and evaluation commands in this guide use synchronous PPO.
+
 ## HyperPod on EKS
 
 HyperPod replaces the EKS managed GPU node groups with SageMaker-managed instance
@@ -184,7 +205,7 @@ Three explicit inputs are required, including for the first infrastructure pass:
 | `kubernetes_version` | Selects the control plane and matching kubectl layer; use `1.35` for new clusters (minimum `1.34`) |
 | `hyperpod_ami_id` | Pins a regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
-The documented compatibility baseline is EKS `1.35`, kubelet `1.35.2` and
+This backend was tested with EKS `1.35`, kubelet `1.35.2` and
 L40S driver `580.167.08`. Verify the allocated nodes against that baseline;
 supplying an AMI ID does not verify its contents.
 Existing groups without an explicit `ImageId` need a separate migration
@@ -472,6 +493,26 @@ independently of the optional reference comparison.
 The HyperPod stack orders managed-resource deletion ahead of the network and IAM
 permissions needed for cleanup. Preserve those dependencies when editing
 security groups, kubectl resources, or the HyperPod execution role.
+
+## Security considerations
+
+This is a sample. Its defaults favour a short path to a working deployment, and
+several should be tightened before production use:
+
+| Default | Why it is this way | Consider for production |
+|---|---|---|
+| The EKS API endpoint is reachable from the internet (CDK default, protected by IAM authentication) | The deploy wrappers and controllers run `kubectl` from the operator host | Restrict the endpoint to known CIDR ranges or make it private and run the operator host inside the VPC |
+| The cluster admin role trusts the account root, so any principal in the account that is allowed `sts:AssumeRole` on it can administer the cluster | One role works for every operator without listing identities | Narrow the trust policy to the operators' roles |
+| The FSx CSI driver role uses the `AmazonFSxFullAccess` managed policy | Matches the driver's documented installation | Replace it with a policy limited to this filesystem |
+| FSx is linked to the root of the data bucket, so every pod that mounts FSx can read and write everything in that bucket | Staged inputs, checkpoints and results share one filesystem | Use a bucket dedicated to this workload; do not link a bucket that holds other data |
+| Pods receive AWS permissions through their node or service-account roles: evaluation results, on-demand lifecycle and cross-Region roles are limited to their prefixes and node groups | Least privilege where the sample defines its own roles | Review these roles against your organization's policies |
+| The container image starts from `nvcr.io/nvidia/isaac-sim:5.1.0` by tag, installs one prebuilt wheel from a GitHub release URL without a checksum, and leaves some Python packages with lower bounds only | Follows the upstream workflow's build | Pin the base image by digest, verify the wheel's checksum, and build from a lock file |
+| Logs and S3 objects use service-default encryption | No key management is needed to start | Use customer-managed KMS keys where required; the evaluation head role then needs access to the key |
+| Simulation nodes download assets from public endpoints at run time ([runtime asset access](README.md#runtime-asset-access)) | The task assets are hosted by their publishers | Mirror the assets or restrict egress to those hosts |
+
+The deployed image is always referenced by digest, the Helm charts are installed
+from vendored archives with verified checksums, and RLinf and the workflows are
+staged from fixed commits.
 
 ## Design choices
 

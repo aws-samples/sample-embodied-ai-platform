@@ -1,7 +1,7 @@
 # Checkpoints and evaluation metrics
 
 Use this reference with the [deployment guide](README.md) and the
-[pinned runtime revisions](README.md#rlinf-and-workflow-revisions).
+[pinned runtime revisions](ARCHITECTURE.md#rlinf-and-workflow-revisions).
 
 ## Starting checkpoint files
 

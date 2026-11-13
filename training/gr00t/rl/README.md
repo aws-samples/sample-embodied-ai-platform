@@ -11,16 +11,20 @@ the system design, training flow, and trade-offs.
 
 | Task | Guide |
 |---|---|
+| Run one small training job end to end | [Quick start](#quick-start) |
 | Understand the platform | [Architecture and backend views](ARCHITECTURE.md#backend-architecture-views) |
 | Prepare dependencies and assets | [Prerequisites](#prerequisites) and [shared image and data](#prepare-the-shared-image-and-data) |
 | Deploy compute | [EKS](#eks-and-kuberay) or [HyperPod](#hyperpod-on-eks) |
 | Operate or upgrade a backend | [EKS notes](runbooks/eks.md), [HyperPod notes](runbooks/hyperpod-eks.md), and [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
-| Start with a small fleet | [Minimal HyperPod example](#minimal-hyperpod-example) |
+| Start with a small fleet | [Small PPO profile](#small-ppo-profile) on EKS or the [minimal HyperPod example](#minimal-hyperpod-example) |
 | Release the learner during rollout collection (experimental) | [HyperPod](runbooks/on-demand-ppo-learner.md) or [EKS with On-Demand or an existing Capacity Block](runbooks/eks-capacity-block-learner.md); read [when it pays off](runbooks/on-demand-ppo-learner.md#when-it-pays-off) first |
 | Run rollouts and the learner in different Regions | [Cross-region PPO](runbooks/cross-region-ppo.md) (optional; EKS only) |
 | Select or restore a checkpoint | [Checkpoint reference](CHECKPOINTS.md) |
 | Monitor a run | [CloudWatch dashboard](MONITORING.md#cloudwatch-operator-dashboard) and [TensorBoard](MONITORING.md#tensorboard) |
 | Evaluate and release resources | [Per-stage sweeps](#per-stage-sweeps) and [teardown](#teardown) |
+| Look up a deployment setting | [Context reference](infra/CONTEXT.md) |
+| Review the sample's security defaults | [Security considerations](ARCHITECTURE.md#security-considerations) |
+| Diagnose a failure or run the tests | [Troubleshooting](#troubleshooting) and [running the tests](#running-the-tests) |
 
 ## Compute backends
 
@@ -38,6 +42,77 @@ rollout nodes. HyperPod defaults to one `ml.p5.48xlarge` learner and eight
 
 Each rollout pod requests 24 vCPUs, 200 GiB RAM, and one GPU. Choose instances
 that fit those requests; the configured worker does not fit a `g6e.4xlarge`.
+
+## Quick start
+
+This path runs one PPO iteration on a small EKS fleet (one four-GPU
+`g6e.12xlarge` learner and two `g6e.8xlarge` rollout nodes) and saves a
+checkpoint. Allow about three hours, of which about one hour uses GPU nodes. A
+run of this path cost roughly $40 at On-Demand prices, most of it for the GPU
+nodes and the image build; prices vary by Region. It checks that the pipeline
+works; one iteration does not improve the policy.
+
+Read the [prerequisites](#prerequisites) first: tools, the CDK CLI version, GPU
+quota and outbound access. Each step links to the section that explains it.
+
+```bash
+# 1. Environment, CDK bootstrap and data bucket (see Prerequisites)
+cd training/gr00t/rl/infra
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -r requirements.txt
+export AWS_REGION='<region>'
+export AWS_DEFAULT_REGION="$AWS_REGION" CDK_DEFAULT_REGION="$AWS_REGION"
+export CDK_DEFAULT_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+export S3_DATA_BUCKET='<your-data-bucket>'
+cdk bootstrap "aws://${CDK_DEFAULT_ACCOUNT}/${AWS_REGION}"
+aws s3 mb "s3://${S3_DATA_BUCKET}" --region "$AWS_REGION"
+
+# 2. Network, only if you have no suitable VPC (see Optional network bootstrap)
+cdk deploy GR00TRLNetworkStack --context compute_backend=network
+export VPC_ID='<VpcId output>'
+export FSX_SUBNET_ID='<a PrivateSubnetId output in a zone with g6e capacity>'
+
+# 3. Image and data, about 30 minutes (see Prepare the shared image and data)
+cdk deploy GR00TRLArtifactsStack --context compute_backend=eks \
+  --context artifacts_only=true --context "s3_data_bucket=${S3_DATA_BUCKET}"
+./prepare-artifacts.sh --backend eks --region "$AWS_REGION" --bucket "$S3_DATA_BUCKET"
+export IMAGE_URI='<image URI with sha256 digest printed by the command above>'
+
+# 4. EKS and FSx without GPU nodes, about 30 minutes (see EKS and KubeRay)
+export KUBERNETES_VERSION='1.35'
+export EKS_NODE_AMI_RELEASE='<verified-1.35-node-release>'
+export EKS_STACK_NAME='GR00TRLEKSStack' EKS_CLUSTER_NAME='gr00t-rl-eks'
+export MODE=eval NUM_ROLLOUT_WORKERS=1 EKS_NUM_ROLLOUT_WORKERS=1 EVAL_TOTAL_ENVS=8
+export EKS_ROLLOUT_INSTANCE_TYPE=g6e.8xlarge
+export EKS_ROLLOUT_SUBNET_IDS="$FSX_SUBNET_ID" EKS_EVAL_LEARNER_SUBNET_IDS="$FSX_SUBNET_ID"
+./deploy-eks.sh            # preview
+./deploy-eks.sh --execute
+# Run the KubeconfigCommand printed in the stack outputs.
+
+# 5. Train: acquires three GPU nodes, about one hour (see Small PPO profile)
+./deploy-eks.sh --execute --provision-nodes \
+  --context resource_profile=small-node --context mode=train \
+  --context num_rollout_workers=2 --context envs_per_worker=2 \
+  --context max_epochs=1 \
+  --context "train_run_id=quickstart-$(date -u +%Y%m%d-%H%M%S)"
+kubectl logs -n training -l ray.io/node-type=head -f
+
+# 6. Release the GPU nodes as soon as training has finished
+./deploy-eks.sh --release-nodes --execute
+```
+
+Training has finished when the head log prints `TRAINING_RESULT` with
+`"exit_code": 0`. The checkpoint is then exported to
+`s3://<bucket>/rl-training/results/.../checkpoints/global_step_1/` (see
+[training outputs](#training-outputs)). GPU nodes are billed until step 6
+confirms that all node groups are empty; repeat the command if it reports nodes
+still draining. EKS, FSx and the NAT gateway are billed until
+[teardown](#teardown).
+
+Step 4 creates the cluster in evaluation mode because that mode needs no run
+settings; the training command in step 5 switches it. From here, run a
+[longer training job](#training), [evaluate a checkpoint](#checkpoint-evaluation),
+or use [HyperPod](#hyperpod-on-eks).
 
 ## Prerequisites
 
@@ -61,28 +136,12 @@ For G-family EKS nodes, check **Running On-Demand G and VT instances**
 (`L-DB2E81BA`). Eight `g6e.8xlarge` nodes need 256 vCPUs; include a G-family
 learner in that quota total. Request increases before scheduling a run.
 
-Replace the placeholders below. Commands run from `training/gr00t/rl/infra`
-unless a different directory is shown.
-
-```bash
-cd training/gr00t/rl/infra
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-
-export AWS_REGION='<region>'
-export AWS_DEFAULT_REGION="$AWS_REGION" CDK_DEFAULT_REGION="$AWS_REGION"
-export CDK_DEFAULT_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
-export S3_DATA_BUCKET='<your-data-bucket>'
-```
-
-Bootstrap CDK once per account/region and create the data bucket if needed.
-Without deployment context the app prints an expected "No stack selected" note:
-
-```bash
-cdk bootstrap "aws://${CDK_DEFAULT_ACCOUNT}/${AWS_REGION}"
-aws s3 mb "s3://${S3_DATA_BUCKET}" --region "$AWS_REGION"
-```
+Commands run from `training/gr00t/rl/infra` unless a different directory is
+shown. Step 1 of the [quick start](#quick-start) creates the Python
+environment, exports the Region, account and bucket variables used throughout
+this guide, bootstraps CDK once per account and Region, and creates the data
+bucket. Without deployment context the app prints an expected "No stack
+selected" note during bootstrap.
 
 ### Optional network bootstrap
 
@@ -153,26 +212,8 @@ source asset captured at synthesis time.
 For a local image build, run `scripts/build_unified_and_push.sh --region <region>`
 from `training/gr00t/rl`, then use its image digest with the staging workflow.
 
-### RLinf and workflow revisions
-
-The default staging workflow uses fixed Git commits for reproducibility:
-
-| Component | Commit | Usage |
-|---|---|---|
-| RLinf, synchronous PPO | `649e7579775997ade74efff33a7c23e90c61e60a` | Default checkout at `third_party/RLinf/` |
-| i4h-workflows, `v0.5.0` | `fb7727ef12e980022997fccb6cbca5621e4616e4` | Workflow source, with this repository's RL configuration overlay |
-| RLinf, asynchronous PPO | `fbc72dd6eef6c6ecf69b26a67d13325fcf4de74c` | Optional, separately staged checkout at `third_party/RLinf-async/` |
-
-The [staging script](infra/stage-s3-eks.sh) defines the default revisions and
-applies the [broadcast error-propagation patch](patches/RLinf-649e7579-broadcast-raise.patch)
-to synchronous RLinf. The i4h-workflows commit is fixed; the version tag is
-informational.
-
-Async RLinf and its matching task configuration are not staged by the default
-preparation workflow. The [entrypoint](docker/entrypoint-eks.sh) selects that
-separate checkout when `PPO_MODE=async` reaches the container environment;
-exporting it in the operator shell alone does not configure the pods.
-The deployment and evaluation commands in this guide use synchronous PPO.
+Staging uses fixed Git commits of RLinf and i4h-workflows; see
+[RLinf and workflow revisions](ARCHITECTURE.md#rlinf-and-workflow-revisions).
 
 ## Deploy
 
@@ -184,21 +225,8 @@ Use Kubernetes `1.35` for new deployments. Pin a matching AL2023 NVIDIA node
 release after checking its regional availability and driver compatibility.
 See [image selection and upgrades](infra/EKS-UPGRADES.md).
 
-```bash
-export VPC_ID='<vpc-id>'
-export FSX_SUBNET_ID='<private-subnet-id>'
-export KUBERNETES_VERSION='1.35'
-export EKS_NODE_AMI_RELEASE='<verified-1.35-node-release>'
-export EKS_STACK_NAME='GR00TRLEKSStack'
-export EKS_CLUSTER_NAME='gr00t-rl-eks'
-export MODE=eval NUM_ROLLOUT_WORKERS=1 EKS_NUM_ROLLOUT_WORKERS=1 EVAL_TOTAL_ENVS=8
-export EKS_ROLLOUT_INSTANCE_TYPE=g6e.8xlarge
-export EKS_ROLLOUT_SUBNET_IDS="$FSX_SUBNET_ID"
-export EKS_EVAL_LEARNER_SUBNET_IDS="$FSX_SUBNET_ID"
-
-./deploy-eks.sh
-./deploy-eks.sh --execute
-```
+Export the variables and run the two `deploy-eks.sh` commands shown in step 4
+of the [quick start](#quick-start).
 
 The first command previews deployment. The second verifies AWS identity, image,
 add-on availability and any existing foundation, then deploys EKS, FSx and node
@@ -236,9 +264,9 @@ The following pins are required for synthesis, dry-run, and execution:
 | `KUBERNETES_VERSION` | `kubernetes_version` | Use `1.35` for new clusters (minimum `1.34`); preserve the deployed minor on routine updates |
 | `HYPERPOD_AMI_ID` | `hyperpod_ami_id` | Regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
-The compatibility baseline is EKS `1.35`, kubelet `1.35.2` and L40S driver
-`580.167.08` with an AL2023 HyperPod AMI. The AMI guard checks that a pin is supplied;
-verify its actual driver and kubelet using the
+This backend was tested with EKS `1.35`, kubelet `1.35.2` and L40S driver
+`580.167.08` on an AL2023 HyperPod AMI. The deploy script checks only that an
+AMI is pinned; verify its driver and kubelet using the
 [HyperPod runbook](runbooks/hyperpod-eks.md).
 Upgrade existing clusters one minor at a time, aligning node images and add-ons
 at each step.
@@ -288,7 +316,7 @@ This selects four L4 learner ranks, micro-batch size 4 and save interval 1.
 After reviewing the preview, add `--execute` for initial creation only; use the
 update procedure above for an existing HyperPod cluster. Omitting the learner
 override selects four L40S GPUs on `ml.g6e.12xlarge`, a learner that has been
-run on standard EKS only (see the [small PPO smoke profile](#small-ppo-smoke-profile)).
+run on standard EKS only (see the [small PPO profile](#small-ppo-profile)).
 Preflight checks the selected hardware and HyperPod quotas; a quota grant does
 not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate deadline for
 releasing compute.
@@ -315,7 +343,9 @@ Run a two-iteration pipeline check:
 The default save interval is two iterations, so this produces `global_step_2`.
 The run ID keeps outputs separate and makes the head wait for teardown after
 training exits. `max_epochs` limits steps, not AWS capacity; set a separate
-teardown deadline. Use `envs_per_worker=8` on L40S rollout nodes (the default of
+teardown deadline, for example with
+[`watchdog-hard-deadline.sh`](infra/watchdog-hard-deadline.sh), which scales the
+cluster's node groups to zero at a fixed time. Use `envs_per_worker=8` on L40S rollout nodes (the default of
 32 exceeded memory); `--context "model_path=<fsx-model-dir>"` trains from SFT.
 
 After a provisioning deploy, the wrapper reconciles node-group sizes with the
@@ -334,11 +364,11 @@ the learner's GPUs, CPU and memory against the profile, not its availability.
 
 The experimental [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md)
 releases the learner between updates, on On-Demand capacity or an existing
-Capacity Block. It completed two PPO rounds across two Regions on standard EKS
-with G-family instances; HyperPod, P-instance learners and Capacity Block
-reacquisition were not tested with it.
+Capacity Block. It has run two PPO rounds across two Regions on standard EKS
+with G-family instances, and has not been run on HyperPod, with P-instance
+learners or with Capacity Block reacquisition.
 
-### Small PPO smoke profile
+### Small PPO profile
 
 Use a four-L40S learner and two rollout nodes to exercise one PPO iteration and
 save `global_step_1`:
@@ -348,7 +378,7 @@ save `global_step_1`:
   --context resource_profile=small-node --context mode=train \
   --context num_rollout_workers=2 --context envs_per_worker=2 \
   --context max_epochs=1 \
-  --context "train_run_id=ppo-smoke-$(date -u +%Y%m%d-%H%M%S)" \
+  --context "train_run_id=ppo-small-$(date -u +%Y%m%d-%H%M%S)" \
   --context "model_path=/mnt/fsx/models/<matching-SFT-model-directory>"
 ```
 
@@ -363,8 +393,8 @@ capacity. Evaluate it with the normal one-GPU-per-node evaluation fleet; unset
 
 The head writes `training-result.json` into its run directory and waits for
 teardown after success or failure, so a container restart cannot repeat
-training. This training-only profile does not establish policy convergence. It
-completed one iteration with the four-L4 learner and with the default four-L40S
+training. This profile checks the pipeline; it is too small to improve the
+policy. It has run with the four-L4 learner and with the default four-L40S
 learner (two `g6e.8xlarge` rollout nodes, EKS 1.35); check the model's memory
 requirements before changing the learner.
 
@@ -428,22 +458,13 @@ For 64 episodes on eight nodes, set that variable to `7`. Use the deployment
 environment for the chosen backend; EKS stack/cluster overrides do not apply to
 HyperPod.
 
-The controller resolves the ECR image to a digest before deployment. Before
-opening the first stage's start gate, it checks the actual kubelet, Ray version,
-GPU driver branch, image and mounted payload on every requested node. Each stage
-receives an explicit success threshold, checked against the simulator’s applied
-termination setting. The head writes a terminal
-JSON result to `s3://<bucket>/rl-eval-results/<run-id>/stage-<N>.json`; the controller
-checks its run, stage, checkpoint, image and observed episode count before
-reporting the success rate and Wilson interval. Shared task files stay unchanged.
-The evaluation runtime is supplied through a ConfigMap.
-
-HyperPod keeps its requested fleet active while continuous provisioning retries
-allocation. The controller waits for all requested nodes to register usable GPUs
-in Kubernetes and for the Ray pods to become Ready, then starts evaluation
-automatically. An `InService` status alone is insufficient. Provisioning errors
-are printed and saved in the local run directory. This is an active capacity
-request: partial allocations remain held and incur charges while waiting.
+Before the first stage starts, the controller checks the kubelet, Ray version,
+GPU driver, image and mounted files on every node. Each stage writes its result
+to `s3://<bucket>/rl-eval-results/<run-id>/stage-<N>.json`; the controller
+validates it and reports the success rate with a Wilson interval. On HyperPod
+the requested fleet is held, and billed, while capacity is still being
+allocated. [Per-stage evaluation](ARCHITECTURE.md#per-stage-evaluation)
+describes the start gate, result contract and cleanup in detail.
 
 The controller deploys once, restarts its Ray pods between stages, and attempts
 compute cleanup on completion, error or timeout. A separate local watchdog starts
@@ -458,16 +479,14 @@ before deployment. The limits are seconds:
 | `--max-total-runtime` | 10800 | Deployment, waiting and all stages combined |
 
 The overall limit always wins; starting another stage never extends it.
-`TEARDOWN_TIMEOUT` defaults to 3600 seconds for standard EKS and 1800 for
-HyperPod. Cleanup requests begin immediately; this budget covers confirmation
-of release from the first cleanup attempt;
-retries and watchdog takeover share that deadline. During cleanup, the work
-deadline no longer raises an alarm. An exit-zero execution means every requested
-stage completed and compute release was verified. `--ref "100,93.75,85.9,78.1"`
-adds an optional statistical comparison without changing execution success.
-Results remain in S3 and the
-printed local run directory. Keep the controller host running; its watchdog
-cannot survive host loss.
+`TEARDOWN_TIMEOUT` (3600 seconds for standard EKS, 1800 for HyperPod) bounds
+the confirmation that compute was released. Exit code zero means every
+requested stage completed and the release was verified. To compare against
+known results, pass four reference success rates in percent for stages 1 to 4,
+for example `--ref "100,92,85,82"`; the comparison is reported and does not
+change the exit code. Results remain in S3 and in the printed local run
+directory. Keep the controller host running: its watchdog cannot survive host
+loss.
 
 HyperPod execution requires the subnet, Kubernetes and AMI pins above and refuses
 an existing HyperPod cluster. EKS execution requires an existing idle stack,
@@ -478,25 +497,21 @@ filesystem's subnet; cross-AZ placement uses `EKS_ROLLOUT_SUBNET_IDS` and
 `EKS_EVAL_LEARNER_SUBNET_IDS`. Compute cleanup retains the EKS control plane,
 FSx and other persistent resources.
 
-The evaluation head receives an IAM role scoped to the bucket's
-`rl-eval-results/` prefix. The operator needs read access to that prefix plus the
-deployment and teardown permissions. A customer-managed KMS key also needs to
-permit the head role to encrypt/decrypt these objects.
+The evaluation head's IAM role is limited to the bucket's `rl-eval-results/`
+prefix; the operator needs read access to it, and a customer-managed KMS key
+must allow the head role. Keep `/mnt/fsx/rl-eval-results/` reserved for results:
+the bucket is linked to FSx, so other writers there can alter them.
 
-The producer uses conditional S3 writes. The bucket remains linked to FSx, so
-external writes to `/mnt/fsx/rl-eval-results/` can still alter those objects; keep
-that directory reserved for evaluation results.
-
-The evaluation compatibility baselines use two L40S nodes at eight episodes:
+Evaluation was tested on two L40S nodes with eight episodes:
 
 | Backend | Kubernetes / kubelet | NVIDIA driver |
 |---|---|---|
-| Standard EKS | 1.35 / 1.35.7 | 580.178.04 |
+| Standard EKS (node release `1.35.7-20260903`) | 1.35 / 1.35.7 | 580.178.04 |
 | HyperPod EKS | 1.35 / 1.35.2 | 580.167.08 |
 
-The standard-EKS baseline uses node release `1.35.7-20260903`; verify regional
-availability and compatibility when selecting an image. Confirm final instance
-state during cleanup: desired counts reaching zero do not establish release.
+Check that a node image is available in your Region and compatible before
+selecting it. After cleanup, confirm that the instances are gone; a desired
+count of zero does not show that.
 
 ## Monitor and retrieve results
 
@@ -537,20 +552,16 @@ MAX_RECOVERIES=1 MAX_MONITOR_SECONDS=21600 \
   ../scripts/auto-recover.sh
 ```
 
-For a named training run, `../scripts/auto-recover.sh` runs on the operator host
-and resumes from a checkpoint after a trainer failure or repeated collective
-errors. Use `train_run_id` as shown above: the monitor requires
-`TRAIN_HOLD_AFTER_EXIT=true` and an explicit run identity; `RUN_DIR` can select
-an existing run that already has that mode enabled. The monitor stops on
-success, including when the filesystem result write fails, and refuses
-evaluation pods and changes to the run identity or training configuration.
-Named runs retain a launch record on FSx: a replacement head waits for
-checkpoint resume instead of starting from zero, and a successful run stays
-stopped. `MAX_RECOVERIES` and `MAX_MONITOR_SECONDS` bound the monitor;
-`RECOVERY_START_TIMEOUT` bounds waiting for the replacement head. Keep the fleet
-teardown deadline: the monitor does not allocate or release AWS capacity.
-Training with this recipe is not bitwise repeatable; treat a resumed run as
-equivalent to a fresh one up to the measured
+The monitor runs on the operator host and resumes a named training run from a
+checkpoint after a trainer failure or repeated collective errors. It needs a
+run started with `train_run_id` as shown above, stops when the run succeeds, and
+refuses evaluation pods and changed run settings. `MAX_RECOVERIES` and
+`MAX_MONITOR_SECONDS` bound it; `RECOVERY_START_TIMEOUT` bounds the wait for a
+replacement head. It does not allocate or release AWS capacity, so keep the
+fleet teardown deadline. See
+[checkpoints and failures](ARCHITECTURE.md#checkpoints-and-failures) for how a
+run is recorded and resumed. Training with this recipe is not bitwise
+repeatable; treat a resumed run as equivalent to a fresh one up to the measured
 [run-to-run variation](runbooks/on-demand-ppo-learner.md#resume-equivalence).
 
 ## Teardown
@@ -665,7 +676,7 @@ EKS and HyperPod write to FSx; the DRA exports files to the matching S3 keys.
 |---|---|
 | [`docker/Dockerfile.unified`](docker/Dockerfile.unified) | Shared container image |
 | [`docker/entrypoint-eks.sh`](docker/entrypoint-eks.sh) | EKS/HyperPod runtime and mode selection |
-| [`infra/app.py`](infra/app.py) | CDK backend routing and context parameters |
+| [`infra/app.py`](infra/app.py), [`infra/CONTEXT.md`](infra/CONTEXT.md) | CDK backend routing; reference for every context setting |
 | [`infra/artifacts_stack.py`](infra/artifacts_stack.py) | Persistent image/staging pipeline |
 | [`infra/stage-s3-eks.sh`](infra/stage-s3-eks.sh) | Dependency pins, patch application, and S3 staging |
 | [`infra/eval-checkpoint.sh`](infra/eval-checkpoint.sh) | Evaluation lifecycle and per-stage metrics |
@@ -673,7 +684,7 @@ EKS and HyperPod write to FSx; the DRA exports files to the matching S3 keys.
 | [`infra/assets/`](infra/assets/README.md) | Vendored Helm chart archives with checksums and licenses |
 | [`docker/on_demand/`](docker/on_demand/) | On-demand learner controller, cross-region coordinator and deadline guard |
 | [`scripts/`](scripts/) | Local image build, recovery monitor and CloudWatch collector |
-| [`runbooks/`](runbooks/) | [EKS](runbooks/eks.md), [HyperPod](runbooks/hyperpod-eks.md), [on-demand learner](runbooks/on-demand-ppo-learner.md), [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md) [cross-region PPO](runbooks/cross-region-ppo.md); see also [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
+| [`runbooks/`](runbooks/) | [EKS](runbooks/eks.md), [HyperPod](runbooks/hyperpod-eks.md), [on-demand learner](runbooks/on-demand-ppo-learner.md), [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md), [cross-region PPO](runbooks/cross-region-ppo.md); see also [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
 
 The repository supplies a configuration overlay. Staging clones the complete
 pinned upstream workflow tree before applying it; its simulation, policy,
@@ -693,5 +704,26 @@ teleoperation, and utility modules are interdependent.
 | Evaluation emits no metric | Environment/node divisibility, actor-batch divisibility, checkpoint file path, and head logs |
 | FSDP or compile hangs | Preserve the configured CPU-offload and `TORCHDYNAMO_DISABLE` workarounds |
 
-Run the offline infrastructure checks from `infra` with
-`python -m unittest discover -s tests -v`.
+## Running the tests
+
+The tests are offline: they synthesize templates and simulate AWS and
+Kubernetes responses, and make no AWS calls.
+
+```bash
+cd training/gr00t/rl/infra
+python -m pip install -r requirements.txt pyyaml
+python -m unittest discover -s tests
+
+cd ../scripts
+python -m pip install -r requirements-monitoring.txt
+python -m unittest discover -s tests
+```
+
+Some tests are skipped unless their inputs are present:
+
+| Tests | Enable with |
+|---|---|
+| Checkpoint and batch payload formats | CPU PyTorch installed |
+| Checks against the pinned RLinf source | `RLINF_SOURCE=<path to the pinned RLinf checkout>`, with Ray and NumPy installed |
+| Ray scheduler placement | `RUN_RAY_SCHEDULER_TEST=1` |
+| Template comparison with an earlier revision | `EKS_TEMPLATE_BASELINE_INFRA=<path to that revision's infra directory>` |

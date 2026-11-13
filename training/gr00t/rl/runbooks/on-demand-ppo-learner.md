@@ -149,7 +149,7 @@ phase. Collection requires the learner to be absent. Pending capacity consumes
 the existing budget. Default work/acquisition/phase/cleanup limits are
 six/one/three/one hours.
 
-For a shorter functional smoke on this four-environment profile, add
+For a shorter functional check on this four-environment profile, add
 `--rollout-rounds 2` to both preview and execution. This reduces collection from
 eight rounds to two while retaining a complete 2,048-sample optimizer batch.
 The selected workload is frozen in the run specification; it is not directly
