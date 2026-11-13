@@ -73,7 +73,9 @@ scales that Region's GPU node group to zero at a fixed time even if the
 coordinator has died.
 
 The learner node is released during collection. Rollout nodes are acquired for
-the first collection and stay allocated until the run ends.
+the first collection and stay allocated until the run ends. Each collection
+starts only after the learner release has finished, which took seven to nine
+minutes in testing; the rollout nodes wait during that time.
 
 ## Prerequisites
 
@@ -84,8 +86,12 @@ the first collection and stay allocated until the run ends.
   staged into **each** Region's bucket from the same revisions, so both FSx
   filesystems hold identical code and model files.
 - One image, available in both Regions **with the same digest**. Build it once
-  and copy it (for example with Amazon ECR cross-Region replication); a rebuild
-  produces a different digest and is rejected.
+  and copy it; a rebuild produces a different digest and is rejected. With
+  Amazon ECR cross-Region replication, deploy `GR00TRLArtifactsStack` in both
+  Regions and add the replication rule **before** the build, because replication
+  copies only images pushed after the rule exists. Then run
+  `prepare-artifacts.sh` in the build Region and
+  `prepare-artifacts.sh --mode data` in the other Region.
 - On the operator host: `kubectl`, `jq`, the AWS CDK, and Python with
   `pip install -r infra/requirements.txt`. Its AWS identity needs, in each
   Region, the node-group permissions listed in the
@@ -96,6 +102,8 @@ the first collection and stay allocated until the run ends.
 
 Run from `training/gr00t/rl/infra`, once per Region. Use the same values in both
 deployments for everything except the Region-specific inputs and the role.
+Deploy one Region after the other, or give each `cdk` command its own
+`--output <directory>`: two CDK commands cannot share one `cdk.out`.
 
 ```bash
 # Shared by both deployments
@@ -192,6 +200,10 @@ nohup python -m on_demand.cross_region --config "$WORK/cross-region.json" \
   --execute > "$WORK/coordinator.log" 2>&1 < /dev/null &
 ```
 
+Step 2 reads the staged code and model metadata from FSx to record what the
+run was prepared with. On a new filesystem this took about eight minutes with no
+output; later runs take about a minute.
+
 `--steps` is the number of PPO rounds; `--rollout-rounds 2` is the short
 collection used with this four-environment example. Step 2 acquires no GPUs. The
 specification is prepared once and used unchanged in both Regions, which is why
@@ -209,8 +221,8 @@ are ready, or all are gone when `count` is zero, and raises at the deadline.
 
 | What | Where |
 |---|---|
-| Coordinator progress and errors | `$WORK/coordinator.log` |
-| Requests per step and their deadlines | `$WORK/journal/phases/` |
+| Coordinator errors and the final result (empty while the run is healthy) | `$WORK/coordinator.log` |
+| Progress: requests per step and their deadlines | `$WORK/journal/phases/` |
 | Verified result of each finished step | `$WORK/journal/results/` |
 | Final outcome and whether GPUs were released | `$WORK/journal/coordinator-result.json` |
 | The Job for a step | `kubectl --context <role> -n training get jobs` |
@@ -262,13 +274,14 @@ the three `cross_region_*` context values and
 
 ## Limits
 
-- Tested once, for two rounds, on standard EKS with G-family instances as
-  described above. HyperPod and P-instance learners have not been run with this
-  option, and the default capacity adapter supports EKS managed node groups only.
-- The default capacity adapter and the `--init` helper are covered by offline
-  tests with simulated AWS and Kubernetes responses; they have not been run
-  against live clusters. Run the two-round example above before
-  committing to a long run.
+- Tested for two rounds on standard EKS with G-family instances as described
+  above, including one run that followed this runbook as written with the
+  default capacity adapter, the `--init` helper and both deadline guards. It
+  took 3 hours 12 minutes: about 37 minutes per learn step, and 20 minutes for
+  the first collection and 9 for the second. HyperPod and P-instance learners
+  have not been run with this option, and the default capacity adapter supports
+  EKS managed node groups only. Run the two-round example before committing to
+  a long run.
 - The standard deployment wrapper (`deploy-eks.sh`) does not accept the
   `cross_region_*` settings, so its preflight checks are not applied; deploy
   with `cdk` as shown and verify the image digest and node releases yourself.
