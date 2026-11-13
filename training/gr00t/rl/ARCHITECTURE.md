@@ -157,18 +157,14 @@ The default staging workflow uses fixed Git commits for reproducibility:
 |---|---|---|
 | RLinf, synchronous PPO | `649e7579775997ade74efff33a7c23e90c61e60a` | Default checkout at `third_party/RLinf/` |
 | i4h-workflows, `v0.5.0` | `fb7727ef12e980022997fccb6cbca5621e4616e4` | Workflow source, with this repository's RL configuration overlay |
-| RLinf, asynchronous PPO | `fbc72dd6eef6c6ecf69b26a67d13325fcf4de74c` | Optional, separately staged checkout at `third_party/RLinf-async/` |
 
 The [staging script](infra/stage-s3-eks.sh) defines the default revisions and
 applies the [broadcast error-propagation patch](patches/RLinf-649e7579-broadcast-raise.patch)
 to synchronous RLinf. The i4h-workflows commit is fixed; the version tag is
 informational.
 
-Async RLinf and its matching task configuration are not staged by the default
-preparation workflow. The [entrypoint](docker/entrypoint-eks.sh) selects that
-separate checkout when `PPO_MODE=async` reaches the container environment;
-exporting it in the operator shell alone does not configure the pods.
-The deployment and evaluation commands in this guide use synchronous PPO.
+This sample runs RLinf's synchronous PPO. RLinf also provides an asynchronous
+PPO that overlaps rollout collection with learning; it is not included here.
 
 ## HyperPod on EKS
 

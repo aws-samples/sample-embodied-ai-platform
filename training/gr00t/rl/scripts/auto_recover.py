@@ -54,8 +54,7 @@ def inspect_run(directory, started):
     for proc in pathlib.Path("/proc").glob("[0-9]*"):
         try:
             args = (proc / "cmdline").read_bytes().decode(errors="replace").split("\0")
-            if any(pathlib.PurePosixPath(arg).name in
-                   ("train_embodied_agent.py", "train_async.py") for arg in args):
+            if any(pathlib.PurePosixPath(arg).name == "train_embodied_agent.py" for arg in args):
                 pids.append(int(proc.name))
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             pass
@@ -74,9 +73,7 @@ def run_directory(pod, root_override=None, run_override=None):
         raise ValueError("Auto-recovery is only for training; refusing this evaluation pod")
     if env.get("TRAIN_HOLD_AFTER_EXIT") != "true":
         raise ValueError("Recovery requires TRAIN_HOLD_AFTER_EXIT=true; deploy with train_run_id")
-    config = env.get("CONFIG_NAME") or (
-        "isaaclab_async_ppo_gr00t_assemble_trocar" if env.get("PPO_MODE") == "async"
-        else "isaaclab_ppo_gr00t_assemble_trocar")
+    config = env.get("CONFIG_NAME") or "isaaclab_ppo_gr00t_assemble_trocar"
     root = PurePosixPath(root_override or
         "/mnt/fsx/rl-training/results/"
         f"{config}_"

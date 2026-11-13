@@ -25,18 +25,14 @@ echo "NODE_ROLE: ${NODE_ROLE:-unset}"
 # ==============================================================
 FSX_MOUNT="/mnt/fsx"
 
-# --- RLinf checkout selection ------------------------------------------------
-# PPO_MODE=async uses a separate RLinf checkout with native async PPO at
-# ${FSX_MOUNT}/third_party/RLinf-async. The default sync mode uses
-# ${FSX_MOUNT}/third_party/RLinf, which infra/stage-s3-eks.sh stages with
-# patches/RLinf-649e7579-broadcast-raise.patch applied. RLINF_PATH is chosen
-# here, before PYTHONPATH is built, so that train_async.py and its imports
-# resolve from the async checkout and not the sync one.
-if [ "${PPO_MODE:-sync}" = "async" ]; then
-    RLINF_PATH="${FSX_MOUNT}/third_party/RLinf-async"
-else
-    RLINF_PATH="${FSX_MOUNT}/third_party/RLinf"
+# This sample runs synchronous PPO from the RLinf checkout that
+# infra/stage-s3-eks.sh stages with patches/RLinf-649e7579-broadcast-raise.patch
+# applied.
+if [ "${PPO_MODE:-sync}" != "sync" ]; then
+    echo "ERROR: PPO_MODE=${PPO_MODE} is not supported; this sample runs synchronous PPO only." >&2
+    exit 1
 fi
+RLINF_PATH="${FSX_MOUNT}/third_party/RLinf"
 GROOT_PATH="${FSX_MOUNT}/third_party/Isaac-GR00T"
 EMBODIED_PATH="${FSX_MOUNT}/third_party/embodied-ai-platform"
 ISAACLAB_PATH="${FSX_MOUNT}/third_party/IsaacLab"
@@ -192,25 +188,11 @@ if [ "${MODE:-train}" = "train" ]; then
         # Section 6: Launch training (train mode, learner pod)
         # ==============================================================
         # Training parameters; set the container environment variable to override
-        # a default. The defaults depend on PPO_MODE: sync uses the sync config
-        # with micro batch 32 and gradient checkpointing on; async uses the async
-        # config with micro batch 128 and gradient checkpointing off. These are
-        # passed as Hydra overrides below, so the async defaults repeat the values
-        # in the async config. rollout_epoch is left to the config.
-        if [ "${PPO_MODE:-sync}" = "async" ]; then
-            _DEFAULT_CONFIG_NAME="isaaclab_async_ppo_gr00t_assemble_trocar"
-            _DEFAULT_MICRO_BATCH_SIZE="128"
-            _DEFAULT_GRADIENT_CHECKPOINTING="False"
-            _DEFAULT_TRAIN_SCRIPT="${RLINF_PATH}/examples/embodiment/train_async.py"
-        else
-            _DEFAULT_CONFIG_NAME="isaaclab_ppo_gr00t_assemble_trocar"
-            _DEFAULT_MICRO_BATCH_SIZE="32"
-            _DEFAULT_GRADIENT_CHECKPOINTING="True"
-            _DEFAULT_TRAIN_SCRIPT="${RLINF_PATH}/examples/embodiment/train_embodied_agent.py"
-        fi
-        CONFIG_NAME="${CONFIG_NAME:-${_DEFAULT_CONFIG_NAME}}"
-        MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-${_DEFAULT_MICRO_BATCH_SIZE}}"
-        GRADIENT_CHECKPOINTING="${GRADIENT_CHECKPOINTING:-${_DEFAULT_GRADIENT_CHECKPOINTING}}"
+        # a default. They are passed as Hydra overrides below; rollout_epoch is
+        # left to the config.
+        CONFIG_NAME="${CONFIG_NAME:-isaaclab_ppo_gr00t_assemble_trocar}"
+        MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-32}"
+        GRADIENT_CHECKPOINTING="${GRADIENT_CHECKPOINTING:-True}"
         ENVS_PER_WORKER="${ENVS_PER_WORKER:-32}"
         MAX_EPOCHS="${MAX_EPOCHS:-1000}"
         SAVE_INTERVAL="${SAVE_INTERVAL:-2}"
@@ -219,7 +201,7 @@ if [ "${MODE:-train}" = "train" ]; then
         # the interval.
         VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:--1}"
 
-        TRAIN_SCRIPT="${_DEFAULT_TRAIN_SCRIPT}"
+        TRAIN_SCRIPT="${RLINF_PATH}/examples/embodiment/train_embodied_agent.py"
         EXT_CONFIG_PATH="/tmp/rlinf_config_eks"
         if [ -n "${RESUME_DIR:-}" ] && [ -n "${RESUME_LOG_DIR:-}" ]; then
             LOG_DIR="${RESUME_LOG_DIR}"
@@ -369,12 +351,9 @@ with open(path) as source:
 global_batch = int(cfg["actor"]["global_batch_size"])
 if global_batch % (micro * gpus):
     raise ValueError("PPO global batch must be divisible by micro batch times learner GPUs")
-# Async PPO consumes a continuous trajectory store. Its per-update sample count
-# is not determined by the synchronous algorithm.rollout_epoch setting.
-if cfg["algorithm"].get("loss_type") != "decoupled_actor_critic":
-    samples = envs * int(cfg["algorithm"]["rollout_epoch"]) * int(cfg["env"]["train"]["max_steps_per_rollout_epoch"])
-    if samples % global_batch:
-        raise ValueError("PPO global batch must divide synchronous rollout samples")
+samples = envs * int(cfg["algorithm"]["rollout_epoch"]) * int(cfg["env"]["train"]["max_steps_per_rollout_epoch"])
+if samples % global_batch:
+    raise ValueError("PPO global batch must divide the collected rollout samples")
 cfg["cluster"]["num_nodes"] = workers + 1
 cfg["cluster"]["component_placement"] = {
     "actor": f"0-{gpus - 1}" if gpus > 1 else "0",

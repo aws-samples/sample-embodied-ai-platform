@@ -52,7 +52,7 @@ matches an uninterrupted one only up to the run-to-run variation described in
 
 The initial implementation supports synchronous GR00T FSDP, one learner with
 four or eight GPUs, and up to 16 single-GPU rollout nodes. The HyperPod path rejects training
-plans, asynchronous PPO, actor CPU offload and in-training evaluation. Preserve
+plans, actor CPU offload and in-training evaluation. Preserve
 the learner GPU count, image digest, model directory and configuration for a run.
 Build the unified image with its pinned Boto3/Botocore 1.43.123 dependencies.
 Older images can lack HyperPod scaling and AMI fields even when training works.

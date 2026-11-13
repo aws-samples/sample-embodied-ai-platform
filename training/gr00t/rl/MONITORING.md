@@ -206,8 +206,7 @@ aws s3 ls "s3://${S3_DATA_BUCKET}/rl-training/results/${RUN_GROUP}/"
 ```
 
 The example selects synchronous HyperPod training. For standard EKS, use the
-`_eks_train` suffix; for an async or custom configuration, use its actual config
-name. Select the run ID or timestamp directory from the listing. It must match
+`_eks_train` suffix; for a custom configuration, use its actual config name. Select the run ID or timestamp directory from the listing. It must match
 the training head's logged `Log dir`; a resume using `RESUME_LOG_DIR` keeps the
 original prefix.
 
