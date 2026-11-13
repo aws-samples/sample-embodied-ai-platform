@@ -123,19 +123,19 @@ MODE="${MODE:-train}"
 [[ "$MODE" == "eval" ]] && LEARNER_GPUS=1
 # Eval-only context (ignored in train mode). Provide MODEL_PATH (a /mnt/fsx model
 # dir) OR EVAL_CKPT (a .pt actor checkpoint). EVAL_TOTAL_ENVS optionally shrinks the
-# eval for a quick smoke (omit => yaml default 64).
+# eval for a quick check (omit => yaml default 64).
 MODEL_PATH="${MODEL_PATH:-}"
 EVAL_CKPT="${EVAL_CKPT:-}"
 EVAL_TOTAL_ENVS="${EVAL_TOTAL_ENVS:-}"
-# Optional in-TB eval cadence for TRAIN mode (additive + default-off). Empty => no
-# --context val_check_interval => entrypoint keeps it -1 (off) => byte-identical to
-# today. When set to N, PPO runs an in-TensorBoard eval every N steps; SAVE_INTERVAL
-# must be divisible by it.
+# Optional in-training evaluation cadence (train mode). Empty passes no
+# val_check_interval context, so the entrypoint keeps it at -1 (off). When set to
+# N, PPO runs an evaluation every N steps and logs it to TensorBoard;
+# SAVE_INTERVAL must be divisible by it.
 VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-}"
-# Optional envs-per-rollout-worker (train). Unset => entrypoint default 32/worker,
-# which CUDA-OOMs the 46 GiB g6e L40S at the Eagle-VLM lm_head on the first
-# predict_action_batch (root cause of a real OOM). LOWER it (e.g. 8) to shrink the
-# co-located rollout footprint: total_num_envs = NUM_ROLLOUT_WORKERS * ENVS_PER_WORKER.
+# Optional environments per rollout worker (train). Unset uses the entrypoint
+# default of 32, which can exhaust the 46 GiB L40S GPU that the rollout policy
+# shares with the simulator. Lower it (for example 8) to reduce the footprint:
+# total_num_envs = NUM_ROLLOUT_WORKERS * ENVS_PER_WORKER.
 ENVS_PER_WORKER="${ENVS_PER_WORKER:-}"
 # Optional cross-AZ rollout placement (capacity resilience). Unset => the rollout
 # instance group inherits the cluster-level FSx subnet. Set comma-separated private
@@ -177,11 +177,11 @@ fi
 
 # HyperPod Helm chart source (aws/sagemaker-hyperpod-cli).
 HYPERPOD_CLI_REPO="https://github.com/aws/sagemaker-hyperpod-cli.git"
-# PIN the dependencies chart. Previously this cloned the repo's MOVING default branch, so
-# two deploys weeks apart installed different charts. This commit is the one this backend
-# was actually validated against; it is NEWER than tag v3.10.0 and their charts differ in
-# 13 files (incl. health-monitoring + deep-health-check templates), so the tag is NOT a
-# drop-in substitute. Override HYPERPOD_CLI_COMMIT to move deliberately, then re-smoke-test.
+# Pin the dependencies chart to a commit so that every deploy installs the same
+# chart; the repository's default branch moves. This backend is validated against
+# this commit. It is newer than tag v3.10.0 and its chart differs from the tag's
+# (including the health-monitoring and deep-health-check templates), so the tag is
+# not a substitute. Override HYPERPOD_CLI_COMMIT to change it, then re-validate.
 HYPERPOD_CLI_COMMIT="${HYPERPOD_CLI_COMMIT:-2fef76865f50df9a522c73bd918cb1207eb7ccec}"
 HYPERPOD_CHART_SUBPATH="helm_chart/HyperPodHelmChart"
 HYPERPOD_HELM_RELEASE="hyperpod-dependencies"
@@ -394,12 +394,11 @@ run aws s3 cp "$LIFECYCLE_SCRIPT" \
 # =============================================================================
 #  STEP 3 — cdk deploy PHASE 1 (EKS + FSx + KubeRay + RayCluster; NO CfnCluster)
 # =============================================================================
-# TWO-PHASE ORDERING (a real deploy): SageMaker validates that the HyperPod
-# dependencies Helm chart is already installed in the EKS cluster BEFORE it will
-# create the HyperPod CfnCluster (else CREATE fails "missing required dependencies
-# ... install-packages-using-helm-chart" / NotStabilized). So we deploy the EKS
-# control plane FIRST *without* the cluster (create_hyperpod_cluster=false), install
-# the deps chart in STEP 4, then add the cluster in STEP 7 (phase 2).
+# Two-phase ordering: SageMaker checks that the HyperPod dependencies Helm chart
+# is installed in the EKS cluster before it creates the HyperPod cluster; otherwise
+# creation fails with "missing required dependencies". So this step deploys the EKS
+# control plane without the HyperPod cluster (create_hyperpod_cluster=false),
+# STEP 4 installs the chart, and STEP 7 (phase 2) adds the cluster.
 say "STEP 3 — cdk deploy PHASE 1: ${STACK_NAME} (create_hyperpod_cluster=false)"
 echo "    Creates: EKS control plane, FSx for Lustre + DRA, FSx CSI addon,"
 echo "    Matched KubeRay operator/CRDs (${KUBERAY_VERSION}), training namespace,"
@@ -440,10 +439,9 @@ if [[ "$MODE" == "eval" ]]; then
   CDK_CONTEXT_ARGS+=( --context "eval_ckpt=${EVAL_CKPT}" )
   [[ -n "$EVAL_TOTAL_ENVS" ]]  && CDK_CONTEXT_ARGS+=( --context "eval_total_envs=${EVAL_TOTAL_ENVS}" )
 else
-  # Train: optionally point PPO at the SFT base per the the pinned training-config
-  # decision (e.g. MODEL_PATH=/mnt/fsx/models/GR00T-N1.5-3B_Assemble_Trocar). Unset
-  # MODEL_PATH => no context arg => the entrypoint falls back to its RL-checkpoint
-  # default and the head env is byte-identical to today (additive + reversible).
+  # Train: MODEL_PATH optionally selects the base model, for example the SFT base
+  # at /mnt/fsx/models/GR00T-N1.5-3B_Assemble_Trocar. Unset passes no context
+  # argument and the entrypoint uses its default RL checkpoint.
   [[ -n "$MODEL_PATH" ]]         && CDK_CONTEXT_ARGS+=( --context "model_path=${MODEL_PATH}" )
   [[ -n "$TRAIN_RUN_ID" ]]       && CDK_CONTEXT_ARGS+=( --context "train_run_id=${TRAIN_RUN_ID}" )
   [[ -n "$MAX_EPOCHS" ]]         && CDK_CONTEXT_ARGS+=( --context "max_epochs=${MAX_EPOCHS}" )
@@ -465,12 +463,10 @@ echo "    Installing HyperPod dependencies chart (idempotent: helm upgrade --ins
 echo "    Creates the immutable 'aws-hyperpod' namespace and installs device/EFA"
 echo "    plugins, Kubeflow training operator, health-monitoring agent, deep-health-"
 echo "    check RBAC, and the job-auto-restart controller. ADDITIVE to KubeRay."
-# --set global.region: WITHOUT it the chart's global.region defaults to "" and the
-# aws-efa-k8s-device-plugin subchart falls back to the us-west-2 EKS ECR
-# (602401143452.dkr.ecr.us-west-2...) -> ImagePullBackOff ("no basic auth credentials")
-# in any non-us-west-2 region, so g6e/p5 nodes join EKS but never become Schedulable.
-# Passing the deploy region points the device-plugin images at the correct regional ECR.
-# (learned from a real deploy)
+# --set global.region: without it the chart's global.region is empty and the
+# aws-efa-k8s-device-plugin subchart falls back to the us-west-2 EKS add-on
+# registry. Passing the deploy region points the device-plugin images at that
+# region's registry, so the pulls succeed and GPU nodes become schedulable.
 run helm upgrade --install "$HYPERPOD_HELM_RELEASE" \
   "${WORKDIR}/sagemaker-hyperpod-cli/${HYPERPOD_CHART_SUBPATH}" \
   --namespace "$HYPERPOD_HELM_NAMESPACE" \

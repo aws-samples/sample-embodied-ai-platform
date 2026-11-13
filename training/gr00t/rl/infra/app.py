@@ -127,7 +127,7 @@ app = cdk.App()
 # stack then would require inputs that bootstrap never supplies, so emit an empty
 # assembly instead. Every input of this app is a lower_snake_case context key;
 # CDK feature flags, cached lookups and CLI settings contain ':', '/' or '-'.
-# Supplying ANY app input opts into the normal routing and its validation below.
+# Supplying any app input opts into the normal routing and its validation below.
 if not any(re.fullmatch(r"[a-z][a-z0-9_]*", key) for key in app.node.get_all_context()):
     print(
         "[app] No stack selected: no deployment context was supplied, so this "
@@ -146,16 +146,12 @@ if not any(re.fullmatch(r"[a-z][a-z0-9_]*", key) for key in app.node.get_all_con
 if os.environ.get("DEPLOYMENT_OWNER"):
     cdk.Tags.of(app).add("DeploymentOwner", os.environ["DEPLOYMENT_OWNER"])
 
-# Region portability: derive the region from the environment with NO baked default.
-# A hardcoded default (previously "us-west-2") silently misdeploys when the operator
-# sets only a partial region env (e.g. AWS_REGION but not CDK_DEFAULT_REGION) while the
-# rest of the bash tooling/docs default elsewhere. Fail closed instead: require one of
-# the region env vars to be exported to the intended target region.
+# The region comes from the environment and has no default: a built-in default
+# would deploy to the wrong region whenever only some of the region variables are
+# set. One of the three variables must be exported.
 #
-# Additionally REJECT disagreement: if two of the three region env vars are set to
-# DIFFERENT non-empty values, that is an operator error (partial re-export) that
-# would otherwise silently resolve to whichever wins the precedence order below —
-# and misdeploy to a region where the S3/VPC/FSx don't live. Fail closed instead.
+# Variables that disagree are rejected for the same reason. Resolving them by
+# precedence could deploy to a region that does not hold the bucket, VPC or FSx.
 _region_sources = {
     "CDK_DEFAULT_REGION": os.environ.get("CDK_DEFAULT_REGION"),
     "AWS_REGION": os.environ.get("AWS_REGION"),
@@ -210,18 +206,16 @@ if compute_backend == "sagemaker":
     )
 
 # ===================================================================================
-# NETWORK SELECTOR — resolved FIRST, before ANY backend/artifacts routing.
+# Network selector: resolved before any artifacts or backend routing.
 # ===================================================================================
-# Opt-in cold-start network bootstrap: a SEPARATE, PERSISTENT stack that creates an
-# EKS-ready VPC (>=2 AZs, private+public subnets, NAT egress, EKS subnet tags) and
-# OUTPUTS its VpcId + subnet IDs. Deploy it ONCE on a fresh account with no VPC, then
-# pass --context vpc_id=<VpcId> into the normal EKS deploy. It is NOT the default and
-# does NOT touch the vpc_id path. Synthesizes on its own — needs neither image_uri nor
-# vpc_id (and no s3_data_bucket). Gate: compute_backend=network OR create_network=true.
+# Optional network bootstrap: a separate, persistent stack that creates an EKS-ready
+# VPC (two or more AZs, private and public subnets, NAT egress, EKS subnet tags) and
+# outputs its VPC and subnet IDs. Deploy it once in an account with no VPC, then pass
+# --context vpc_id=<VpcId> to the compute deploy. It needs no image_uri, vpc_id or
+# s3_data_bucket. Selected by compute_backend=network or create_network=true.
 #
-# This gate is EXCLUSIVE and resolved before the artifacts stack (below) and any
-# backend routing: when the network selector is on we synth ONLY GR00TRLNetworkStack
-# and stop, so the artifacts/EKS stacks are never instantiated alongside it.
+# The selector is exclusive: when it is on, only GR00TRLNetworkStack is synthesized
+# and the artifacts and compute stacks are never instantiated alongside it.
 _create_network = str(
     app.node.try_get_context("create_network") or ""
 ).lower() in ("1", "true", "yes")
@@ -229,8 +223,8 @@ _create_network = str(
 if _create_network or compute_backend == "network":
     if learner_capacity_mode is not None:
         raise SystemExit("learner_capacity_mode applies to EKS compute, not network bootstrap")
-    # Conflict guard: create_network + an EXPLICIT non-network backend is ambiguous.
-    # (A bare default compute_backend is NOT explicit — the network selector wins.)
+    # create_network with an explicit non-network backend is ambiguous and rejected.
+    # An omitted compute_backend is not explicit, so the network selector applies.
     if _create_network and _raw_backend and _raw_backend != "network":
         raise SystemExit(
             "Conflicting selectors: create_network=true is mutually exclusive with "
@@ -257,16 +251,11 @@ if _create_network or compute_backend == "network":
     app.synth()
     raise SystemExit(0)
 
-# Shared artifacts stack (persistent ECR repo `gr00t-rl-unified` + the mode-switched
-# GR00T-RL-Pipeline CodeBuild project). Used by the EKS-family backends, which are
-# pure consumers of the built image + staged bucket. Deploy this FIRST, then drive it
-# with infra/prepare-artifacts.sh, then deploy the backend stack with the resolved
-# image_uri. Instantiated as its own stack so it OWNS those resources persistently
-# (independent of any single backend deploy).
-#
-# Both EKS-family backends need it: hyperpod-eks consumes the SAME unified image and the
-# SAME staged bucket as eks. Gating this on "eks" alone left a hyperpod-eks operator with
-# no way to build the image or stage the data.
+# Shared artifacts stack: the persistent ECR repository and the GR00T-RL-Pipeline
+# CodeBuild project. Both backends consume the same unified image and staged bucket,
+# so both instantiate it. It is a separate stack so that these resources outlive any
+# single compute deploy. Deploy it first, run infra/prepare-artifacts.sh, then deploy
+# the compute stack with the resolved image_uri.
 if compute_backend in ("eks", "hyperpod-eks"):
     if not app.node.try_get_context("s3_data_bucket"):
         raise SystemExit(
@@ -293,14 +282,12 @@ _artifacts_only = str(
 if compute_backend in ("eks", "hyperpod-eks") and (
     _artifacts_only or not app.node.try_get_context("image_uri")
 ):
-    # The EKS stack is a PURE consumer of a pre-built image — it requires an explicit,
-    # verified image_uri (digest preferred) and never fabricates a floating :latest.
-    # With no image_uri we do NOT silently skip: that could be mistaken for a complete
-    # deployment (esp. `cdk deploy --all`). Phase-1 (deploy ONLY the artifacts stack,
-    # before any image digest exists) must OPT IN explicitly with artifacts_only=true;
-    # anything else fails closed with guidance.
-    # Explicit artifact preparation also skips compute when an old image remains
-    # in context. Both EKS-family backends use the same artifact pipeline.
+    # The compute stacks consume a pre-built image: they require an explicit
+    # image_uri (preferably a digest) and never fall back to ':latest'. A missing
+    # image_uri is an error and not a silent skip, which `cdk deploy --all` could
+    # mistake for a complete deployment. Deploying only the artifacts stack, before
+    # any image exists, requires artifacts_only=true. That flag also skips compute
+    # when an image_uri is present in context.
     if _artifacts_only:
         print(
             "[app] artifacts_only=true — synthesizing GR00TRLArtifactsStack only "
@@ -355,15 +342,12 @@ elif compute_backend == "eks":
         mode=app.node.try_get_context("mode") or "train",
         eval_ckpt=app.node.try_get_context("eval_ckpt"),
         model_path=app.node.try_get_context("model_path"),
-        # None => train head pod omits VAL_CHECK_INTERVAL => historical behavior.
+        # None leaves in-training evaluation off.
         val_check_interval=app.node.try_get_context("val_check_interval"),
-        # None => entrypoint default ENVS_PER_WORKER=32 (total_num_envs =
-        # num_rollout_workers * 32). Lower it to shrink the co-located rollout
-        # L40S GPU footprint (32/GPU OOMs the 46 GiB L40S at the Eagle lm_head).
+        # None uses the entrypoint default of 32 environments per rollout worker.
+        # Lower it to reduce GPU memory use on the rollout nodes.
         envs_per_worker=app.node.try_get_context("envs_per_worker"),
-        # None => entrypoint default MAX_EPOCHS=1000. Set to N to bound a train
-        # run to N global_steps (cost-bounded / deterministic stop) — pairs with
-        # save_interval so a short run still writes an eval-able checkpoint.
+        # None uses the entrypoint default of 1000 global steps.
         max_epochs=app.node.try_get_context("max_epochs"),
         eval_total_envs=app.node.try_get_context("eval_total_envs"),
         eval_actor_gbs=app.node.try_get_context("eval_actor_gbs"),
@@ -373,15 +357,15 @@ elif compute_backend == "eks":
         task_description=app.node.try_get_context("task_description"),
         eval_inject_noise=app.node.try_get_context("eval_inject_noise"),
         noise_level=app.node.try_get_context("noise_level"),
-        # None => entrypoint default SAVE_VIDEO=False (eval videos off). Set
-        # --context save_video=true to write MP4 rollouts to ${LOG_DIR}/video/eval/.
+        # None leaves eval videos off; save_video=true writes MP4 rollouts to
+        # ${LOG_DIR}/video/eval/.
         save_video=app.node.try_get_context("save_video"),
         kuberay_version=app.node.try_get_context("kuberay_version"),
         rollout_subnet_ids=app.node.try_get_context("rollout_subnet_ids"),
         eval_learner_subnet_ids=app.node.try_get_context("eval_learner_subnet_ids"),
         fsx_subnet_id=app.node.try_get_context("fsx_subnet_id"),
-        # Container Insights pod logs to CloudWatch: ON by default; disable with
-        # --context enable_cloudwatch_logs=false. Any of false/0/no disables.
+        # Container Insights pod logs to CloudWatch are on by default; any of
+        # false/0/no disables them.
         enable_cloudwatch_logs=(
             str(app.node.try_get_context("enable_cloudwatch_logs")).lower()
             not in ("false", "0", "no")
@@ -405,32 +389,30 @@ elif compute_backend == "hyperpod-eks":
         fsx_capacity_gib=int(
             app.node.try_get_context("fsx_capacity_gib") or 1200
         ),
-        # Pins FSx + both instance groups to one subnet/AZ. REQUIRED when
-        # training_plan_arn is set: a Flexible Training Plan reserves capacity in a single
-        # AZ, and an instance group in the wrong AZ never fills (InService at 0/1, no error).
+        # Pins FSx and both instance groups to one subnet. A Flexible Training Plan
+        # reserves capacity in a single AZ, and an instance group in another AZ never
+        # fills and reports no error, so use the plan's AZ.
         fsx_subnet_id=app.node.try_get_context("fsx_subnet_id"),
-        # EKS control-plane minor. Bump IN STEP with a live cluster upgrade so the
-        # kubectl Lambda layer stays within one minor of the control plane; otherwise
-        # CDK manifest updates and teardown start failing against the upgraded cluster.
+        # EKS control-plane minor. It also selects the kubectl Lambda layer, which
+        # must stay within one minor of the control plane or manifest updates and
+        # stack deletion fail. Change it together with the cluster upgrade.
         kubernetes_version=app.node.try_get_context("kubernetes_version"),
         kuberay_version=app.node.try_get_context("kuberay_version"),
         learner_instance_type=app.node.try_get_context("learner_instance_type"),
         rollout_instance_type=(
             app.node.try_get_context("rollout_instance_type") or "ml.g6e.8xlarge"
         ),
-        # Non-HyperPod capacity for the FSx helper pod (stack region 4b). Created at
-        # desired=0, so it is free until eval-checkpoint.sh scales it up for an eval.
-        # HyperPod capacity seam: a Flexible Training Plan for the p5 learner, created
-        # out-of-band via `aws sagemaker create-training-plan`. May be None for synth —
-        # the learner then falls back to on-demand at deploy (which needs the p5
-        # "for cluster usage" quota). g6e is NOT plan-eligible, so rollout is on-demand.
+        # Flexible Training Plan for the learner, created separately with
+        # `aws sagemaker create-training-plan`. None uses on-demand capacity, which
+        # needs the learner instance type's cluster-usage quota. Rollout is always
+        # on-demand.
         training_plan_arn=app.node.try_get_context("training_plan_arn"),
-        # Two-phase deploy seam: SageMaker requires the HyperPod dependencies Helm chart
-        # present in the EKS cluster BEFORE the HyperPod cluster is created. Phase 1
-        # (create_hyperpod_cluster=false) builds EKS+FSx+KubeRay+RayCluster; the deploy
-        # script helm-installs the deps; phase 2 (=true) adds the cluster. Default true.
-        # WARNING: passing false against an EXISTING stack omits the CfnCluster from the
-        # template and CloudFormation will DELETE the live HyperPod cluster.
+        # Two-phase deploy: SageMaker requires the HyperPod dependencies Helm chart
+        # in the EKS cluster before the HyperPod cluster is created. Phase 1 (false)
+        # builds EKS, FSx, KubeRay and the RayCluster; the deploy script installs the
+        # chart; phase 2 (true, the default) adds the cluster.
+        # Warning: false against an existing stack removes the HyperPod cluster from
+        # the template, and CloudFormation then deletes the live cluster.
         create_hyperpod_cluster=(
             (app.node.try_get_context("create_hyperpod_cluster") or "true").lower()
             != "false"
@@ -449,20 +431,17 @@ elif compute_backend == "hyperpod-eks":
         task_description=app.node.try_get_context("task_description"),
         eval_inject_noise=app.node.try_get_context("eval_inject_noise"),
         noise_level=app.node.try_get_context("noise_level"),
-        # Additive + default-off: optional in-TensorBoard eval cadence for the train
-        # path. None => the train head pod omits VAL_CHECK_INTERVAL (eval off).
+        # None leaves in-training evaluation off.
         val_check_interval=app.node.try_get_context("val_check_interval"),
-        # None => entrypoint default ENVS_PER_WORKER=32. LOWER it (e.g. 8) to shrink the
-        # co-located rollout footprint: 32 envs/GPU CUDA-OOMs the 46 GiB g6e L40S at the
-        # Eagle-VLM lm_head. Mirrors the eks path's envs_per_worker knob.
+        # None uses the entrypoint default of 32 environments per rollout worker.
+        # Lower it (for example 8) to reduce GPU memory use on the rollout nodes.
         envs_per_worker=app.node.try_get_context("envs_per_worker"),
-        # None => the rollout instance group inherits the cluster's FSx-AZ subnet. Set to
-        # comma-separated subnet IDs to place ONLY the rollout fleet cross-AZ when the FSx
-        # AZ is g6e-capacity-dry; the learner + FSx stay in the FSx AZ and are read
-        # cross-AZ (the static FSx CSI PV has no topology affinity).
+        # None keeps the rollout instance group on the FSx subnet. Comma-separated
+        # subnet IDs place only the rollout fleet in another AZ; the learner and FSx
+        # stay put and rollout nodes mount FSx across AZs.
         rollout_subnet_ids=app.node.try_get_context("rollout_subnet_ids"),
-        # Container Insights pod logs to CloudWatch: ON by default; disable with
-        # --context enable_cloudwatch_logs=false (any of false/0/no disables).
+        # Container Insights pod logs to CloudWatch are on by default; any of
+        # false/0/no disables them.
         enable_cloudwatch_logs=(
             str(app.node.try_get_context("enable_cloudwatch_logs")).lower()
             not in ("false", "0", "no")

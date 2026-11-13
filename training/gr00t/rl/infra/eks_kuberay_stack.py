@@ -8,10 +8,10 @@ Deploys an EKS cluster with:
   - FSx for Lustre (PERSISTENT_2) backed by S3 via Data Repository Association
   - RayCluster CR with heterogeneous head (8 GPU) + workers (1 GPU each)
 
-This stack is a pure CONSUMER of the unified image + staged data bucket. The
-image is built and the bucket is staged by the standalone GR00TRLArtifactsStack
-(infra/artifacts_stack.py) — deploy that first, then drive it with
-infra/prepare-artifacts.sh, then deploy this stack with the resolved image_uri.
+This stack consumes the unified image and the staged data bucket; it builds
+neither. GR00TRLArtifactsStack (infra/artifacts_stack.py) owns the build and
+staging pipeline: deploy it first, run infra/prepare-artifacts.sh, then deploy
+this stack with the resolved image_uri.
 
 Deploy an idle foundation with infra/deploy-eks.sh. Supply explicit Kubernetes,
 node AMI release, placement and image pins; add --execute after the preview.
@@ -97,9 +97,8 @@ class EKSKubeRayStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # Validate mode at synth time — the entrypoint's fail-fast handles the
-        # mode=eval / eval_ckpt coupling at pod startup,
-        # so we only guard against typos in the mode string here.
+        # Reject an unknown mode at synth. The entrypoint validates the
+        # mode=eval / eval_ckpt combination at pod startup.
         if mode not in ("train", "eval"):
             raise ValueError(f"Unknown mode: {mode}. Expected 'train' or 'eval'.")
         is_eval = mode == "eval"
@@ -160,18 +159,13 @@ class EKSKubeRayStack(Stack):
             if int(envs_per_worker) < 1 or int(max_epochs) < 1:
                 raise ValueError("small-node envs_per_worker and max_epochs must be positive")
 
-        # Effective container image. This stack only CONSUMES an image; it never
-        # builds one (that is GR00TRLArtifactsStack's job). image_uri is REQUIRED and
-        # must be an explicit, verified reference — ideally a digest.
-        #
-        # We deliberately do NOT fall back to a floating ':latest' tag. A mutable tag
-        # can resolve to an unverified or half-built image, and can even resolve to a
-        # DIFFERENT digest between synth and the pod's pull — quietly landing the wrong
-        # image on a GPU cluster. Fail closed at synth instead. The normal path is
-        # infra/prepare-artifacts.sh, which builds+verifies the image and passes the
-        # pinned gr00t-rl-unified@sha256:<digest> on the deploy line; app.py also skips
-        # instantiating this stack when no image_uri is in context, so the phase-1
-        # artifacts-stack deploy (before any digest exists) is unaffected.
+        # This stack consumes an image and never builds one, so image_uri is
+        # required and should be a digest. There is no ':latest' fallback: a mutable
+        # tag can resolve to an unverified image, or to a different digest between
+        # synth and the pod's pull. infra/prepare-artifacts.sh builds and verifies
+        # the image and supplies gr00t-rl-unified@sha256:<digest>. app.py does not
+        # instantiate this stack for an artifacts-only deploy, which runs before any
+        # digest exists.
         if not image_uri:
             raise ValueError(
                 "GR00TRLEKSStack requires an explicit image_uri (no ':latest' "
@@ -276,12 +270,10 @@ class EKSKubeRayStack(Stack):
         # ==============================================================
         # region 4. FSx for Lustre filesystem + Data Repository Association
         # ==============================================================
-        # FSx is single-AZ — pick one private subnet and pin node groups to it.
-        # Default (fsx_subnet_id unset): first PRIVATE_WITH_EGRESS subnet, so the
-        # synthesized template is byte-identical to the historical single-AZ default.
-        # Set fsx_subnet_id (--context) to pin FSx + the CB/on-demand learner NG to a
-        # SPECIFIC subnet (e.g. the AZ that actually has g6e/H100 capacity) instead of
-        # whichever subnet lands at index 0.
+        # FSx for Lustre is single-AZ, so one private subnet hosts the filesystem and
+        # the node groups pinned to it. fsx_subnet_id selects that subnet, for example
+        # the AZ of a Capacity Block or one with GPU capacity. Unset selects the
+        # first PRIVATE_WITH_EGRESS subnet.
         if fsx_subnet_id:
             fsx_subnet = ec2.Subnet.from_subnet_id(self, "FsxSubnet", fsx_subnet_id)
         else:
@@ -378,12 +370,9 @@ class EKSKubeRayStack(Stack):
             )
             learner_ng = cluster.add_nodegroup_capacity("LearnerNodes", **learner_ng_kwargs)
         elif not is_eval and cross_region_role != "rollout":
-            # Train mode with NO capacity reservation: still create a schedulable
-            # learner NG, otherwise the head pod (nodeSelector node-role=learner)
-            # has nowhere to land and the RayCluster never forms. This is a plain
-            # ON_DEMAND nodegroup (no capacity-block launch template) with the same
-            # node-role=learner label + desired size 1. Eval mode is unaffected — it
-            # routes the head pod to the eval-learner NG below.
+            # Train mode without a capacity reservation: an ordinary On-Demand
+            # learner group with the node-role=learner label, so the head pod has a
+            # node to schedule on. Eval mode uses the eval-learner group below.
             learner_ng = cluster.add_nodegroup_capacity(
                 "LearnerNodes",
                 instance_types=[ec2.InstanceType(learner_instance_type)],
@@ -397,15 +386,12 @@ class EKSKubeRayStack(Stack):
                 subnets=ec2.SubnetSelection(subnets=[fsx_subnet]),
             )
 
-        # Eval-learner NG subnet selection (capacity-resilient eval knob, mirrors the
-        # rollout_subnet_ids pattern). Default-off: when eval_learner_subnet_ids is unset,
-        # this is exactly [fsx_subnet] so the synthesized template is byte-identical to
-        # the single-AZ default. Set it (comma-separated private subnet IDs at deploy via
-        # --context) to place the eval-learner — which runs the eval head pod — in another
-        # AZ (e.g. us-east-2b) when the FSx AZ (2a) is g6e-capacity-dry. FSx stays in 2a and
-        # is read cross-AZ (the static CSI PV has no topology/nodeAffinity, so a pod in
-        # another AZ binds + mounts it over the VPC; cross-AZ data-transfer cost applies).
-        # Pair with rollout_subnet_ids=<same subnet> so head + workers co-locate intra-AZ.
+        # Eval-learner subnet selection. Unset keeps the group on the FSx subnet.
+        # eval_learner_subnet_ids (comma-separated private subnet IDs) places the
+        # eval head node in another AZ when the FSx AZ has no GPU capacity. FSx stays
+        # where it is: the static CSI volume has no topology affinity, so a pod in
+        # another AZ mounts it over the VPC, with cross-AZ data-transfer charges.
+        # Set rollout_subnet_ids to the same subnet to keep head and workers in one AZ.
         if eval_learner_subnet_ids:
             eval_learner_subnets = [
                 ec2.Subnet.from_subnet_id(self, f"EvalLearnerSubnet{i}", sid.strip())
@@ -414,11 +400,10 @@ class EKSKubeRayStack(Stack):
         else:
             eval_learner_subnets = [fsx_subnet]
 
-        # Eval learner NG: ON_DEMAND, no CR, no LT. Independent of the training
-        # NG's capacity-block launch template — so `cdk deploy --context mode=eval`
-        # can succeed even after the training NG's CR has expired. Both NGs coexist
-        # in the cluster; scaling is orthogonal. Head pod nodeSelector routes by
-        # is_eval (region 11).
+        # Eval-learner group: On-Demand, with no capacity reservation or launch
+        # template, so an eval deploy does not depend on the training group's
+        # Capacity Block. The head pod's nodeSelector chooses between the two groups
+        # by mode (region 11).
         eval_learner_ng = None
         if cross_region_role is None:
             eval_learner_ng = cluster.add_nodegroup_capacity(
@@ -434,14 +419,10 @@ class EKSKubeRayStack(Stack):
                 subnets=ec2.SubnetSelection(subnets=eval_learner_subnets),
             )
 
-        # Rollout NG subnet selection (capacity-resilient knob).
-        # Default-off: when rollout_subnet_ids is unset, this list is exactly
-        # [fsx_subnet] so the synthesized template is byte-identical to the
-        # single-AZ default. When set (comma-separated private subnet IDs passed
-        # at deploy via --context), it overrides ONLY the rollout NG subnet(s) —
-        # enabling a cross-AZ rollout fleet (e.g. us-east-2b) while the learner
-        # (2a Capacity-Block launch template) and FSx stay in us-east-2a.
-        # Reversible by omitting the flag. IDs never committed here.
+        # Rollout subnet selection. Unset keeps the group on the FSx subnet.
+        # rollout_subnet_ids (comma-separated private subnet IDs) moves only the
+        # rollout group, so the rollout fleet can run in another AZ while the
+        # learner and FSx stay in the FSx AZ.
         if rollout_subnet_ids:
             rollout_subnets = [
                 ec2.Subnet.from_subnet_id(self, f"RolloutSubnet{i}", sid.strip())
@@ -472,21 +453,17 @@ class EKSKubeRayStack(Stack):
         # ==============================================================
         # region 5.5. CloudWatch Container Insights — durable pod/application logs
         # ==============================================================
-        # On by default; disable with --context enable_cloudwatch_logs=false. Installs the
-        # amazon-cloudwatch-observability EKS add-on (CloudWatch agent + Fluent Bit), which
-        # ships ALL container stdout/stderr to CloudWatch Logs at
-        # /aws/containerinsights/<cluster>/application (+ /host, /dataplane) and enables
-        # Container Insights metrics. AWS's recommended EKS pod-logging path (control-plane
-        # logging captures only api/audit/scheduler, NOT pod stdout, so it would miss the
-        # training/eval logs).
+        # On by default; disable with --context enable_cloudwatch_logs=false. The
+        # amazon-cloudwatch-observability add-on (CloudWatch agent and Fluent Bit)
+        # ships container stdout/stderr to CloudWatch Logs under
+        # /aws/containerinsights/<cluster>/{application,host,dataplane} and enables
+        # Container Insights metrics. EKS control-plane logging does not capture pod
+        # output, so it cannot replace this for training and evaluation logs.
         #
-        # Fluent Bit creates those log groups at RUNTIME (not via CloudFormation), so they
-        # PERSIST after `cdk destroy` — the training/eval logs (incl. eval/success_once)
-        # survive teardown for post-hoc review, which raw `kubectl logs` do not. LogRetention
-        # bounds them to 30 days WITHOUT CDK owning the group (create-if-absent + set-retention
-        # via a custom resource; no re-deploy collision, not deleted on teardown). The agent
-        # authenticates via the node instance role (CloudWatchAgentServerPolicy below) — the
-        # simplest of the two documented auth options (vs IRSA).
+        # Fluent Bit creates the log groups at runtime, outside CloudFormation, so
+        # they remain after `cdk destroy`. LogRetention sets 30-day retention without
+        # making the groups stack-owned. The agent authenticates with the node
+        # instance role (CloudWatchAgentServerPolicy below).
         if enable_cloudwatch_logs:
             _cw_node_groups = [eval_learner_ng, rollout_ng]
             if not is_eval:
@@ -512,9 +489,8 @@ class EKSKubeRayStack(Stack):
             if eval_learner_ng is not None:
                 cw_addon.node.add_dependency(eval_learner_ng)
 
-            # Bound retention on the (runtime-created, non-CFN) Container Insights log
-            # groups. LogRetention creates the group if absent + sets retention via a
-            # custom resource; it does NOT delete the group on teardown, so logs persist.
+            # LogRetention creates each group if absent and sets its retention; it
+            # does not delete the group on stack deletion, so the logs persist.
             for _suffix in ("application", "host", "dataplane"):
                 logs.LogRetention(
                     self,
@@ -689,11 +665,8 @@ class EKSKubeRayStack(Stack):
         # ==============================================================
         # region 11. RayCluster CR (heterogeneous head + workers)
         # ==============================================================
-        # W5-revision: the mode branch is consolidated to a single dict-selection.
-        # Every downstream field that varies between train and eval reads from
-        # head_pod_shape["key"] — no scattered per-field ternaries inside the
-        # manifest literal. A future third mode (e.g., train-with-eval) is a
-        # one-branch addition here, not six sprinkled ternaries.
+        # Train and eval differ only in the head pod. Each mode defines one dict
+        # and the manifest reads every mode-dependent field from head_pod_shape.
         train_head_pod = {
             "num_gpus": str(profile.learner_gpus),
             "node_role": "learner",
@@ -702,27 +675,23 @@ class EKSKubeRayStack(Stack):
                 "memory": profile.memory_request,
                 "nvidia.com/gpu": str(profile.learner_gpus),
             },
-            # No memory limit for training — matches the training head pod's resources.
+            # Training sets no memory limit on the head pod.
             "limits": {
                 "cpu": profile.cpu_limit,
                 "nvidia.com/gpu": str(profile.learner_gpus),
             },
             "num_rollout_workers_env_value": str(num_rollout_workers),
-            # Additive + reversible (mirrors the eval_head_pod train
-            # pattern): when model_path is set, train FROM that checkpoint (e.g.
-            # the SFT base) instead of the entrypoint's RL-checkpoint default;
-            # when val_check_interval is set, stream in-flight aggregate eval to
-            # TensorBoard every N global_steps; when envs_per_worker is set, it
-            # overrides the entrypoint default (32) that drives
-            # env.train.total_num_envs = num_rollout_workers * ENVS_PER_WORKER —
-            # lowering it shrinks the co-located rollout L40S GPU footprint (the
-            # Eagle/Qwen3 lm_head logits AND the Isaac Sim allocation both scale
-            # with envs/GPU; 32 envs/GPU OOM'd a 46 GiB L40S in testing).
-            # When max_epochs is set, it bounds the run to N global_steps
-            # (overrides the entrypoint default of 1000 -> runner.max_epochs=N),
-            # giving a cost-bounded, deterministic stop for short/plumbing runs.
-            # All unset => extra_env is empty and the train head env is
-            # byte-identical to historical behavior.
+            # Each optional variable is emitted only when its input is set; the
+            # entrypoint applies its own default otherwise.
+            # - MODEL_PATH: train from this model (for example the SFT base)
+            #   instead of the entrypoint's default RL checkpoint.
+            # - VAL_CHECK_INTERVAL: run an aggregate evaluation every N global
+            #   steps and log it to TensorBoard.
+            # - ENVS_PER_WORKER: overrides the default of 32 in
+            #   env.train.total_num_envs = num_rollout_workers * ENVS_PER_WORKER.
+            #   Policy inference and the simulator share each rollout GPU and both
+            #   scale with this value; 32 can exhaust a 46 GiB L40S.
+            # - MAX_EPOCHS: stop after N global steps (entrypoint default 1000).
             "extra_env": [
                 *([{"name": "TRAIN_RUN_ID", "value": train_run_id},
                    {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if train_run_id and resource_profile == "full" else []),
@@ -751,11 +720,10 @@ class EKSKubeRayStack(Stack):
                 "memory": "200Gi",
                 "nvidia.com/gpu": "1",
             },
-            # Eval-mode worker count follows the top-level `num_rollout_workers`
-            # context param. Default 1 is a 2-pod head+worker smoke fleet; for the
-            # benchmark `total_num_envs=64` topology set num_rollout_workers=7 so
-            # 64 ÷ (1 + 7) = 8 envs/GPU across an 8-node fleet. The entrypoint's
-            # Ray-wait loop keys off NUM_ROLLOUT_WORKERS to expect the right count.
+            # The eval worker count follows num_rollout_workers. With
+            # total_num_envs=64, num_rollout_workers=7 gives 64 / (1 + 7) = 8
+            # environments per GPU across eight nodes. The entrypoint waits for
+            # NUM_ROLLOUT_WORKERS workers to join Ray.
             "num_rollout_workers_env_value": str(num_rollout_workers),
             "extra_env": [
                 {"name": "MODE", "value": "eval"},
@@ -766,8 +734,8 @@ class EKSKubeRayStack(Stack):
                 *([{"name": "TASK_DESCRIPTION", "value": task_description}] if task_description else []),
                 *([{"name": "EVAL_INJECT_NOISE", "value": str(eval_inject_noise)}] if eval_inject_noise else []),
                 *([{"name": "NOISE_LEVEL", "value": str(noise_level)}] if noise_level else []),
-                # Eval MP4 rollout videos are OFF by default (entrypoint SAVE_VIDEO:-False);
-                # set --context save_video=true to write them to ${LOG_DIR}/video/eval/.
+                # Eval rollout videos are off unless --context save_video=true, which
+                # writes MP4 files to ${LOG_DIR}/video/eval/.
                 *([{"name": "SAVE_VIDEO", "value": str(save_video)}] if save_video else []),
             ],
             "worker_replicas": num_rollout_workers,
@@ -821,9 +789,8 @@ class EKSKubeRayStack(Stack):
                     },
                 },
                 "spec": {
-                    # Match the Ray shipped in the unified image (2.47.0). A stale
-                    # rayVersion here trips KubeRay's version-compat checks / GCS
-                    # handshake against the real ray binary in the container.
+                    # Must match the Ray version in the unified image. A mismatch
+                    # fails KubeRay's version checks or the GCS handshake.
                     "rayVersion": platform_config.RAY_VERSION,
                     "headGroupSpec": {
                         "rayStartParams": {
@@ -952,16 +919,12 @@ class EKSKubeRayStack(Stack):
                                                 "--",
                                             ],
                                             "args": [
-                                                # Run KubeRay's generated ray-start command WITH its --block
-                                                # (do NOT strip --block + sleep infinity like the head does).
-                                                # --block keeps `ray start` in the foreground so it EXITS when
-                                                # the head restarts and re-keys the Ray GCS; KubeRay then
-                                                # recreates this worker and it reconnects to the CURRENT head.
-                                                # Stripping --block + `sleep infinity` defeats that self-healing:
-                                                # the worker's Ray gets orphaned on the old GCS id while the
-                                                # container sleeps on, requiring a manual `kubectl delete pod`
-                                                # (the head then loops on its "waiting for N nodes" timeout).
-                                                # The worker has no post-ray-start work, so just block on it.
+                                                # Keep KubeRay's --block on the worker; only the head strips
+                                                # it. With --block, `ray start` exits when the head restarts
+                                                # with a new GCS, so KubeRay recreates the worker and it joins
+                                                # the current head. Without it the worker would stay attached
+                                                # to the old GCS and the head would wait for nodes that never
+                                                # arrive. The worker runs nothing after `ray start`.
                                                 "ulimit -n 65536; eval $KUBERAY_GEN_RAY_START_CMD"
                                             ],
                                             "resources": {
@@ -990,12 +953,10 @@ class EKSKubeRayStack(Stack):
                                                     "value": "1",
                                                 },
                                                 {
-                                                    # Rollout L40S (46 GiB) hosts co-located Isaac Sim
-                                                    # (~22 GiB) + GR00T Eagle/Qwen3 policy inference on
-                                                    # one GPU. The first predict_action_batch OOM'd at
-                                                    # the Eagle-VLM lm_head in testing. The
+                                                    # Each rollout GPU (46 GiB L40S) runs both Isaac Sim
+                                                    # (about 22 GiB) and GR00T policy inference. The
                                                     # expandable-segments allocator reduces fragmentation
-                                                    # so the transient logits allocation can fit.
+                                                    # so the policy's large transient allocations fit.
                                                     "name": "PYTORCH_CUDA_ALLOC_CONF",
                                                     "value": "expandable_segments:True",
                                                 },
@@ -1063,18 +1024,17 @@ class EKSKubeRayStack(Stack):
         raycluster.node.add_dependency(fsx_pvc)
         raycluster.node.add_dependency(training_ns)
         raycluster.node.add_dependency(entrypoint_cm)
-        # The FSx Data Repository Association must exist before the RayCluster pods
-        # start, or the first pod to read /mnt/fsx mounts an un-linked filesystem and
-        # sees none of the S3-staged code/model (the DRA is what lazily imports it).
+        # The data repository association must exist before the RayCluster pods
+        # start. It is what imports the staged code and models from S3, so a pod
+        # that mounts /mnt/fsx earlier would see none of them.
         raycluster.node.add_dependency(fsx_dra)
         on_demand_runtime.dependencies(raycluster, [])
         # endregion
 
-        # NOTE: the image build + S3 staging pipeline (ECR repo gr00t-rl-unified +
-        # the GR00T-RL-Pipeline CodeBuild project) formerly lived here. It has been
-        # extracted into the standalone GR00TRLArtifactsStack (infra/artifacts_stack.py)
-        # so it OWNS those resources persistently — this stack only consumes the
-        # resulting image_uri + the DRA-linked bucket. See that stack's docstring.
+        # The image build and S3 staging pipeline (the ECR repository and the
+        # CodeBuild project) belongs to GR00TRLArtifactsStack
+        # (infra/artifacts_stack.py). This stack consumes the resulting image_uri
+        # and the bucket linked to FSx.
 
         # ==============================================================
         # region 13. CfnOutputs

@@ -260,8 +260,8 @@ cp -r "${WORKFLOWS_SRC}/simulation/rl/rlinf_ext/config/." \
       "${WORKFLOWS_SCRIPTS}/simulation/rl/rlinf_ext/config/" \
   || die "failed to overlay custom RL config onto the staged workflows."
 # Assert the interdependent sibling packages actually landed in the STAGED tree
-# (not just the clone) BEFORE upload — these are the exact ones a subset-vendored
-# tree dropped (ModuleNotFoundError: teleop_devices / simulation.assets, smoke bugs #2/#3).
+# (not just the clone) before upload. A partial copy of the workflows tree omits
+# them and fails later with ModuleNotFoundError: teleop_devices / simulation.assets.
 [[ -d "${WORKFLOWS_SCRIPTS}/teleop_devices" && -d "${WORKFLOWS_SCRIPTS}/simulation/assets" ]] \
   || die "staged workflows missing teleop_devices/ or simulation/assets/ after copy (fail closed)."
 ok "workflows staged: complete i4h rheo/scripts @ ${I4H_WORKFLOWS_HUMAN} (${I4H_WORKFLOWS_SHA:0:7}) + custom RL config overlay"
@@ -305,10 +305,10 @@ s3_sync "${WORKFLOWS_STAGE}"            "s3://${S3_DATA_BUCKET}/workflows/"
 # =============================================================================
 if [[ "$EXECUTE" -eq 1 ]]; then
   say "STEP 6 — Verify uploaded key prefixes (FAIL CLOSED — marker withheld if any missing)"
-  # Each prefix MUST resolve to >=1 object or we abort BEFORE writing _STAGING_COMPLETE,
-  # so a half-staged bucket can never be marked ready. The last two entries are the
-  # interdependent sibling packages a subset-vendored tree silently dropped (smoke
-  # bugs #2/#3: ModuleNotFoundError teleop_devices / simulation.assets).
+  # Each prefix must contain at least one object, or the script aborts before
+  # writing _STAGING_COMPLETE, so a half-staged bucket is never marked ready. The
+  # last two entries are sibling packages the simulation code imports
+  # (teleop_devices and simulation.assets).
   for _pfx in "third_party/RLinf/" "third_party/Isaac-GR00T/" "third_party/IsaacLab/" \
               "third_party/IsaacLab-Arena/" "models/${MODEL_DIRNAME}/" \
               "workflows/rheo/scripts/simulation/" \

@@ -2,15 +2,12 @@
 # =============================================================================
 # GR00T RL Training Entrypoint — EKS/KubeRay Mode
 # =============================================================================
-# This entrypoint runs ONLY on the head pod AFTER KubeRay has started Ray via
-# $KUBERAY_GEN_RAY_START_CMD. Worker pods run `sleep infinity` after Ray starts
-# (handled in RayCluster CR args, not this script).
+# This entrypoint runs on the head pod after KubeRay's generated command
+# ($KUBERAY_GEN_RAY_START_CMD) has started Ray. Worker pods run only that
+# command, as set in the RayCluster container args, and never run this script.
 #
-# KubeRay manages Ray cluster formation — this script does NOT run `ray start`.
-# It sets up paths, waits for workers to join, then launches training.
-#
-# Invoked by RayCluster head container args:
-#   "ulimit -n 65536; $KUBERAY_GEN_RAY_START_CMD && /opt/entrypoint-eks.sh"
+# KubeRay forms the Ray cluster, so this script does not run `ray start`. It
+# sets up paths, waits for workers to join, then launches training or evaluation.
 # =============================================================================
 
 set -euo pipefail
@@ -28,20 +25,13 @@ echo "NODE_ROLE: ${NODE_ROLE:-unset}"
 # ==============================================================
 FSX_MOUNT="/mnt/fsx"
 
-# --- PPO_MODE async branch ---------------------------------------------------
-# The async arm uses a SEPARATE RLinf checkout at
-# ${FSX_MOUNT}/third_party/RLinf-async (@ fbc72dd6, native async PPO + upstream
-# #1414 _broadcast fix), leaving the frozen sync checkout at
-# ${FSX_MOUNT}/third_party/RLinf (@ 649e7579, with the _broadcast patch applied at
-# S3-staging time by infra/stage-s3-eks.sh — see patches/RLinf-649e7579-broadcast-raise.patch)
-# byte-untouched. This RLINF_PATH reassignment happens HERE — BEFORE the
-# PYTHONPATH construction below — so that under PPO_MODE=async, python imports
-# (including train_async.py's own package imports) resolve from RLinf-async and
-# NOT the sync checkout. Deferring this to Section 6 would leave PYTHONPATH
-# pinned at the sync RLinf, silently importing the wrong framework while running
-# train_async.py — the one failure that would invalidate the paid comparison.
-# When PPO_MODE is unset (or "sync"), RLINF_PATH is byte-identical to the
-# historical default and the sync arm is unchanged.
+# --- RLinf checkout selection ------------------------------------------------
+# PPO_MODE=async uses a separate RLinf checkout with native async PPO at
+# ${FSX_MOUNT}/third_party/RLinf-async. The default sync mode uses
+# ${FSX_MOUNT}/third_party/RLinf, which infra/stage-s3-eks.sh stages with
+# patches/RLinf-649e7579-broadcast-raise.patch applied. RLINF_PATH is chosen
+# here, before PYTHONPATH is built, so that train_async.py and its imports
+# resolve from the async checkout and not the sync one.
 if [ "${PPO_MODE:-sync}" = "async" ]; then
     RLINF_PATH="${FSX_MOUNT}/third_party/RLinf-async"
 else
@@ -165,13 +155,11 @@ else
 fi
 
 # ==============================================================
-# === MODE fork (top level; W2/W3 revision) ====================
-# Fork on ${MODE:-train} BEFORE the NODE_ROLE guard so Sections 1-4
-# are shared. Each mode arm has its OWN internal NODE_ROLE=learner
-# guard; the non-learner `else` inlines the Section 7 worker
-# fallback (sleep infinity) so worker reachability is preserved
-# under both modes. An unknown MODE value drops into the top-level
-# `else` and exits 1 regardless of role.
+# === MODE fork ================================================
+# Sections 1-4 are shared by both modes. Each mode branch checks
+# NODE_ROLE=learner itself; any other role blocks with `sleep
+# infinity` (Section 7). An unknown MODE exits 1 regardless of
+# role.
 # ==============================================================
 if [ "${MODE:-train}" = "train" ]; then
     if [ "${NODE_ROLE:-}" = "learner" ]; then
@@ -203,15 +191,12 @@ if [ "${MODE:-train}" = "train" ]; then
         # ==============================================================
         # Section 6: Launch training (train mode, learner pod)
         # ==============================================================
-        # User-configurable training parameters (override via container env vars)
-        # PPO_MODE-gated defaults. When PPO_MODE is unset or "sync", every default
-        # below is byte-identical to the sync arm (CONFIG_NAME=isaaclab_ppo_gr00t_assemble_trocar,
-        # mbs 32, gradient_checkpointing True, train_embodied_agent.py). When "async", the
-        # defaults switch to the async config + validated H100 async FSDP settings
-        # (mbs 128, gradient_checkpointing False) so the entrypoint's own Hydra CLI
-        # overrides below do NOT clobber the async yaml's baked settings. Explicit
-        # container env vars still win in either mode (the ${VAR:-default} pattern).
-        # rollout_epoch is NOT touched here — the async yaml keeps it at 1.
+        # Training parameters; set the container environment variable to override
+        # a default. The defaults depend on PPO_MODE: sync uses the sync config
+        # with micro batch 32 and gradient checkpointing on; async uses the async
+        # config with micro batch 128 and gradient checkpointing off. These are
+        # passed as Hydra overrides below, so the async defaults repeat the values
+        # in the async config. rollout_epoch is left to the config.
         if [ "${PPO_MODE:-sync}" = "async" ]; then
             _DEFAULT_CONFIG_NAME="isaaclab_async_ppo_gr00t_assemble_trocar"
             _DEFAULT_MICRO_BATCH_SIZE="128"
@@ -229,11 +214,9 @@ if [ "${MODE:-train}" = "train" ]; then
         ENVS_PER_WORKER="${ENVS_PER_WORKER:-32}"
         MAX_EPOCHS="${MAX_EPOCHS:-1000}"
         SAVE_INTERVAL="${SAVE_INTERVAL:-2}"
-        # Additive + default-off (mirrors EVAL_TOTAL_ENVS/TASK_DESCRIPTION):
-        # optional in-TB eval cadence. -1 => OFF => NO Hydra override is emitted below, so
-        # the train launch args stay byte-identical to the default behavior. When set to
-        # N, emits runner.val_check_interval=N via the conditional VAL_CHECK_ARGS array.
-        # NOTE: runner.save_interval MUST be divisible by val_check_interval.
+        # Optional in-training evaluation every N steps. -1 (the default) is off
+        # and emits no Hydra override. runner.save_interval must be divisible by
+        # the interval.
         VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:--1}"
 
         TRAIN_SCRIPT="${_DEFAULT_TRAIN_SCRIPT}"
@@ -242,10 +225,9 @@ if [ "${MODE:-train}" = "train" ]; then
             LOG_DIR="${RESUME_LOG_DIR}"
             echo "Resuming run, reusing existing log dir: ${LOG_DIR}"
         else
-            # Provenance-in-path: <config>_<backend>_<mode>/<timestamp>. COMPUTE_BACKEND
-            # is set by the CDK RayCluster env; defaults to eks.
-            # Distinguishes backend and train vs eval at a glance (was ..._eks/,
-            # which collided across modes).
+            # Results path: <config>_<backend>_<mode>/<run id or timestamp>. The
+            # RayCluster manifest sets COMPUTE_BACKEND (default eks), so the path
+            # identifies the backend and separates train from eval results.
             LOG_DIR="${FSX_MOUNT}/rl-training/results/${CONFIG_NAME}_${COMPUTE_BACKEND:-eks}_train/${TRAIN_RUN_ID:-$(date +'%Y%m%d-%H%M%S')}"
         fi
         TOTAL_ENVS=$((NUM_EXPECTED_WORKERS * ENVS_PER_WORKER))
@@ -424,9 +406,7 @@ PYCONFIG
             RESUME_ARGS+=("runner.resume_dir=${RESUME_DIR}")
         fi
 
-        # Additive in-TB eval override (conditional-args-array pattern, mirrors RESUME_ARGS):
-        # emit runner.val_check_interval ONLY when VAL_CHECK_INTERVAL != -1. When -1/unset the
-        # array is empty and the launch args are byte-identical to today (reversibility).
+        # Emit runner.val_check_interval only when VAL_CHECK_INTERVAL is not -1.
         VAL_CHECK_ARGS=()
         if [ "${VAL_CHECK_INTERVAL}" != "-1" ]; then
             echo "  Val check interval: ${VAL_CHECK_INTERVAL} (in-TB eval every N steps)"
@@ -514,16 +494,15 @@ elif [ "${MODE}" = "eval" ]; then
         # Section 6b: Launch eval (eval mode, learner pod)
         # ==============================================================
         CONFIG_NAME="${CONFIG_NAME:-isaaclab_ppo_gr00t_assemble_trocar}"
-        # Provenance-in-path (see train branch): <config>_<backend>_eval/<timestamp>.
+        # Results path: <config>_<backend>_eval/<timestamp> (see the train branch).
         LOG_DIR="${FSX_MOUNT}/rl-training/results/${CONFIG_NAME}_${COMPUTE_BACKEND:-eks}_eval/$(date +'%Y%m%d-%H%M%S')"
         EVAL_SCRIPT="/opt/gr00t-eval/eval_driver.py"
 
         # Video sink parent must exist before Hydra evaluates env.eval.video_cfg.
         mkdir -p "${LOG_DIR}/video/eval"
 
-        # Wait for config to be available on FSx (DRA lazy-loads from S3)
-        # W2 revision: eval branch mirrors the training branch's config-wait
-        # loop so a cold FSx-DRA state doesn't fail with "file not found".
+        # Wait for the config to be available on FSx (the data repository
+        # association loads it from S3 lazily).
         CONFIG_SRC="${FSX_MOUNT}/workflows/rheo/scripts/simulation/rl/rlinf_ext/config"
         echo "Waiting for eval config on FSx..."
         for i in $(seq 1 30); do
@@ -535,9 +514,9 @@ elif [ "${MODE}" = "eval" ]; then
             sleep 10
         done
 
-        # NOTE: eval mode does NOT copy or sed the config. All differences
-        # from the training-shaped YAML are expressed as Hydra CLI overrides
-        # below. The shared FSx YAML is not mutated.
+        # Eval mode does not copy or edit the config. Every difference from the
+        # training YAML is a Hydra override below, so the shared file on FSx is
+        # not modified.
 
         # Start GPU monitoring in background (logs to FSx for post-run analysis)
         GPU_LOG_DIR="${LOG_DIR}/gpu_metrics"
@@ -552,117 +531,66 @@ elif [ "${MODE}" = "eval" ]; then
         echo "  Log dir: ${LOG_DIR}"
         echo "  Video sink: ${LOG_DIR}/video/eval/"
 
-        # Hydra overrides (eval-mode component placement + topology):
-        #   cluster.component_placement=...       (RESET to eval-shaped dict; the YAML default
-        #                                          may be Format A (actor/env,rollout keys) or
-        #                                          Format B (single actor,env,rollout key) —
-        #                                          either way we replace the whole dict via
-        #                                          Hydra's `+key=...` syntax after clearing it)
-        #   cluster.num_nodes=${TOTAL_EXPECTED}   (1 head + N workers, computed from
-        #                                          NUM_ROLLOUT_WORKERS env var which is
-        #                                          injected by CDK from the top-level
-        #                                          `num_rollout_workers` context param)
-        #   env.eval.total_num_envs=${EVAL_TOTAL_ENVS:-64}
-        #                                          (Benchmark topology uses N=64. Default 64 matches
-        #                                          the yaml config byte-identically when EVAL_TOTAL_ENVS
-        #                                          is unset. Setting EVAL_TOTAL_ENVS at deploy time — via
-        #                                          the CDK `--context eval_total_envs=<N>` param —
-        #                                          overrides the yaml default for one deploy without
-        #                                          changing the entrypoint's shipped byte-identical
-        #                                          fallback. N MUST be divisible by cluster.num_nodes.)
-        #   actor.global_batch_size=${EVAL_ACTOR_GBS:-2048}
-        #                                          (RLinf's `validate_embodied_cfg` asserts
-        #                                          `actor.global_batch_size % (actor.micro_batch_size * actor_world_size) == 0`.
-        #                                          At shipped yaml defaults (gbs=2048, mbs=128),
-        #                                          world_size must divide 2048/128 = 16 → world_size
-        #                                          ∈ {1, 2, 4, 8, 16}. Unusual node counts can violate
-        #                                          this; e.g. a 10-node topology needs world_size=10,
-        #                                          which requires EVAL_ACTOR_GBS=1280 (1280/128 = 10).
-        #                                          Safe to override: actor.global_batch_size is consumed
-        #                                          ONLY by the FSDP trainer, which eval_embodied_agent.py
-        #                                          never spawns (only MultiStepRolloutWorker + EnvWorker).
-        #                                          Override is a validator-appeasement no-op in eval mode.
-        #                                          Omit both the context param and env var to keep the
-        #                                          shipped default 2048.)
-        #   ++env.eval.init_params.task_description=${TASK_DESCRIPTION:-install trocar from box}
-        #                                          (RLinf's shipped yaml env/isaaclab_assemble_trocar.yaml
-        #                                          uses `task_description: "install trocar from box"` with a
-        #                                          comment noting it "yields better results than 'assemble
-        #                                          trocar from tray' because the model was trained with
-        #                                          this specific task description". This override lets you
-        #                                          compare against a baseline that used a different prompt
-        #                                          (e.g. "assemble trocar from tray", the SFT dataset's
-        #                                          canonical annotation) without editing the shared yaml.
-        #                                          Omit both the context param and env var to keep the
-        #                                          shipped default "install trocar from box".)
+        # Hydra overrides for evaluation:
+        #   cluster.component_placement       Cleared with `~`, then re-added as one
+        #                                     rank range per component for this
+        #                                     cluster, whatever layout the YAML has.
+        #   cluster.num_nodes                 1 head + NUM_ROLLOUT_WORKERS workers.
+        #   env.eval.total_num_envs           EVAL_TOTAL_ENVS, default 64 (the YAML
+        #                                     value). Must be divisible by
+        #                                     cluster.num_nodes.
+        #   actor.global_batch_size           EVAL_ACTOR_GBS, default 2048 (the YAML
+        #                                     value). RLinf validates that it is
+        #                                     divisible by actor.micro_batch_size
+        #                                     times the node count. With micro batch
+        #                                     128 the default allows 1, 2, 4, 8 or 16
+        #                                     nodes; ten nodes need 1280. Evaluation
+        #                                     starts no trainer, so the value only
+        #                                     has to satisfy the validator.
+        #   env.eval.init_params.task_description
+        #                                     TASK_DESCRIPTION, default "install
+        #                                     trocar from box" (the YAML value, which
+        #                                     is the prompt the RL model was trained
+        #                                     with). Override to evaluate a model
+        #                                     trained with another prompt.
+        #   algorithm.eval_rollout_epoch=1    One episode per environment.
+        #   env.eval.ignore_terminations, use_fixed_reset_state_ids,
+        #   max_episode_steps                 Set explicitly to the YAML values.
+        #   rollout.model.model_path          Base model snapshot.
+        #   actor.model.model_path            Read for the config schema only.
+        #   runner.only_eval=True             Selects the evaluation runner.
+        #   runner.ckpt_path                  RL checkpoint loaded over the base model.
+        #   runner.logger.log_path            Results directory (parent of video/).
+        #   env.eval.video_cfg.save_video     SAVE_VIDEO, default False.
+        #   hydra.searchpath                  Resolves RLinf's shared config files.
         #
-        # EVAL_INJECT_NOISE — diagnostic passthrough (no Hydra override needed here).
-        #                                          When EVAL_INJECT_NOISE=true is set at pod-env level
-        #                                          (via `--context eval_inject_noise=true` in CDK), the
-        #                                          patched RLinf gr00t_action_model.py's `sample_mean_var_val`
-        #                                          reads the env var directly at Python inference time and
-        #                                          switches the mode=="eval" branch to use the train-mode
-        #                                          noise formula (flow_sde + noise_level yaml default).
-        #                                          This is a diagnostic for probing whether eval-time
-        #                                          sampling temperature affects results — by default the
-        #                                          RLinf GR00T eval path is deterministic (x_t_std=0 in
-        #                                          gr00t_action_model.py; huggingface_worker.py only passes
-        #                                          kwargs={"mode": mode}). Default (unset) preserves the
-        #                                          deterministic behavior byte-identically because the FSx-
-        #                                          side patch only takes the alternate branch when
-        #                                          EVAL_INJECT_NOISE=="true". Fully reversible: unset the
-        #                                          env var (and restore the FSx-side patched file).
-        #   algorithm.eval_rollout_epoch=1        (episodes = eval_rollout_epoch × total_num_envs; with
-        #                                          epoch=1 that is exactly total_num_envs episodes, and
-        #                                          ignore_terminations=True; matches yaml)
-        #   ++env.eval.ignore_terminations=True   (matches yaml default, explicit for defense)
-        #   ++env.eval.use_fixed_reset_state_ids=True (matches yaml default, explicit)
-        #   ++env.eval.max_episode_steps=256      (matches yaml default, explicit)
-        #   rollout.model.model_path              (base HF snapshot)
-        #   actor.model.model_path                (schema-only reference, per hf_worker.py:67)
-        #   runner.only_eval=True                 (drives EmbodiedEvalRunner)
-        #   runner.ckpt_path                      (torch.load target at hf_worker.py:74-76)
-        #   runner.logger.log_path                (video sink parent)
-        #   env.eval.video_cfg.save_video=True    (explicit override guards future YAML edits)
-        #   hydra.searchpath                      (resolves default_runtime + trainer.yaml refs)
-        # `++key=val` = set-or-add (works whether the key exists or not).
-        # Used liberally here because RLinf's config schema is a strict struct
-        # and adding new keys via plain `key=val` fails.
-        # NOTE: `~cluster.component_placement` clears any existing dict-key from the YAML
-        # (upstream's `actor: 0-3, env,rollout: 4-7` DGX-shape) then we re-add
-        # ranges scoped to our cluster (0..TOTAL_EXPECTED-1). Placement values MUST
-        # be ranges — a scalar (`env=1`) is parsed as "1 process on GPU rank 1"
-        # and world_size stays at 1 (which piles every env onto one GPU and OOMs). We MUST
-        # include `actor` even though eval doesn't spawn an actor worker, because
-        # RLinf's shared `validate_cfg` unconditionally calls `get_world_size('actor')` on
-        # FSDP configs — a matching range satisfies the validator without spawning
-        # anything (the eval script only creates env+rollout).
-        # Build Hydra overrides. `++runner.ckpt_path` is only emitted when
-        # EVAL_CKPT is non-empty — otherwise rollout worker's torch.load()
-        # would receive an empty string. Empty EVAL_CKPT means "base-model
-        # eval": use rollout.model.model_path (base HF snapshot) as-is.
+        # `++key=val` sets or adds a key. RLinf's config is a strict struct, so a
+        # plain `key=val` fails for a key the YAML does not define.
+        #
+        # EVAL_INJECT_NOISE has no Hydra override. A patched RLinf
+        # gr00t_action_model.py reads the variable at inference time and, when it
+        # is "true", samples actions in eval mode with the train-mode noise formula
+        # instead of deterministically. It has no effect without that patch.
+        #
+        # `++runner.ckpt_path` is emitted only when EVAL_CKPT is non-empty, so the
+        # rollout worker never tries to load an empty path. An empty EVAL_CKPT
+        # evaluates the base model at rollout.model.model_path.
         CKPT_ARG=()
         if [ -n "${EVAL_CKPT:-}" ]; then
             CKPT_ARG+=("++runner.ckpt_path=${EVAL_CKPT}")
         fi
 
-        # RLinf placement values must be resource-rank RANGES (e.g. "0-7"), not
-        # scalars. A scalar `env=1` is parsed as "1 process on GPU rank 1" so
-        # world_size stays at 1 regardless of cluster.num_nodes, and all
-        # total_num_envs pile onto a single worker (observed: OOM at
-        # total_num_envs=64). "0-N" gives one worker per GPU across N+1
-        # Ray nodes; actor=0-N is validator-appeasement only (eval never spawns
-        # an actor worker; see rlinf/config.py:validate_cfg for the assertion).
-        # Matches the shipped RLinf eval pattern in
-        # examples/embodiment/config/robotwin_place_empty_cup_ppo_openvlaoft_eval.yaml.
+        # RLinf placement values must be resource-rank ranges such as "0-7". A
+        # scalar `env=1` means one process on GPU rank 1, which would put every
+        # environment on a single worker and exhaust its GPU memory. "0-N" gives
+        # one worker per GPU across N+1 Ray nodes. The actor range exists only
+        # because RLinf's config validation requires it; evaluation starts no
+        # actor worker.
         RANK_RANGE="0-$((TOTAL_EXPECTED - 1))"
 
-        # Noise-level sweep Hydra override (only emitted when NOISE_LEVEL is set):
-        # `++actor.rl_head_config.noise_level=<X>` overrides the yaml default (0.3) for the
-        # flow_sde train-mode noise formula. Only matters when the FSx-side patch is active
-        # AND EVAL_INJECT_NOISE=true, because otherwise mode=eval takes the deterministic
-        # branch (x_t_std=0). When NOISE_LEVEL unset, entire override is omitted → yaml default
-        # (0.3) applies → byte-identical to the default deterministic-eval behavior.
+        # NOISE_LEVEL overrides actor.rl_head_config.noise_level (YAML default 0.3).
+        # It matters only with EVAL_INJECT_NOISE=true and the RLinf patch described
+        # above; evaluation is otherwise deterministic. Unset emits no override.
         NOISE_LEVEL_ARG=()
         if [ -n "${NOISE_LEVEL:-}" ]; then
             NOISE_LEVEL_ARG+=("++actor.rl_head_config.noise_level=${NOISE_LEVEL}")

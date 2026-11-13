@@ -35,7 +35,7 @@ RUN /isaac-sim/python.sh -c "import json,subprocess,sys; v=json.load(open('/opt/
 COPY requirements-unified.txt /tmp/requirements-unified.txt
 RUN /isaac-sim/python.sh -m pip install --no-cache-dir -r /tmp/requirements-unified.txt
 
-# CRITICAL: Remove Isaac Sim prebundle torch to prevent version conflicts at runtime.
+# Remove Isaac Sim's prebundled torch to prevent version conflicts at runtime.
 # Isaac Sim bundles old torch/functorch/typing_extensions in extension directories that
 # shadow pip-installed packages on the Python path.
 RUN rm -rf /isaac-sim/exts/omni.isaac.ml_archive/pip_prebundle/torch* \
@@ -79,26 +79,24 @@ RUN git clone https://github.com/isaac-sim/IsaacLab-Arena.git /opt/IsaacLab-Aren
     && /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps -e /opt/IsaacLab-Arena \
     && /isaac-sim/python.sh -c "import isaaclab_arena_g1; print(f'IsaacLab-Arena installed: {isaaclab_arena_g1.__file__}')"
 
-# lightwheel-sdk — REQUIRED by IsaacLab-Arena's object_library.py (module-level
-# `from lightwheel_sdk.loader import object_loader`, triggered by Arena's blanket
-# asset registration on any teleop/env import). Arena is installed --no-deps above,
-# so this transitive dep is otherwise missing and the trocar env worker dies with
-# `ModuleNotFoundError: No module named 'lightwheel_sdk'` at env-creation import time.
-# The SDK is Apache-2.0 and public on PyPI. Pinned for byte-repeatable rebuilds.
+# lightwheel-sdk is imported at module level by IsaacLab-Arena's object_library.py
+# (`from lightwheel_sdk.loader import object_loader`), which Arena's asset
+# registration loads on any teleop or environment import. Arena is installed with
+# --no-deps above, so this dependency must be installed explicitly or the trocar
+# environment worker fails with `ModuleNotFoundError: No module named 'lightwheel_sdk'`.
+# The SDK is Apache-2.0 and public on PyPI. The version is pinned for repeatable builds.
 #
-# RUNTIME EGRESS the trocar eval needs (ALL reached WITHOUT credentials in the smoke —
-# the LightWheel API returned HTTP 200 anonymously — but their availability IS a real
-# runtime dependency, so allow-list them on locked-down networks):
-#   * omniverse-content-production.s3-us-west-2.amazonaws.com — the trocar scene/props
-#     USD assets (workflows/.../simulation/assets/assets.py ASSET_PATH, CC-BY-NC-4.0).
-#   * api.lightwheel.net + api-s3-assets.lightwheel.net — Arena's GENERIC object library
-#     (Microwave/CoffeeMachine) calls object_loader.acquire_by_registry() in the class
-#     body at import time (POST /floorplan/v1/registry/get-object -> signed download).
-#     This fires transitively because the trocar task imports teleop unconditionally; it
-#     is NOT the trocar task's own assets. No LightWheel account was required in the smoke,
-#     but this DOES exercise the SDK's hosted API — do not assume it is offline-safe.
-# NOTE: the import check below only confirms the module is importable; it does NOT
-# exercise Arena's registration (that needs the Isaac Sim app context, unavailable here).
+# Runtime egress the trocar environment needs. Neither endpoint requires
+# credentials, but both must be reachable, so allow-list them on restricted networks:
+#   * omniverse-content-production.s3-us-west-2.amazonaws.com: the trocar scene and
+#     prop USD assets (workflows/.../simulation/assets/assets.py ASSET_PATH, CC-BY-NC-4.0).
+#   * api.lightwheel.net and api-s3-assets.lightwheel.net: Arena's generic object
+#     library calls object_loader.acquire_by_registry() at import time
+#     (POST /floorplan/v1/registry/get-object, then a signed download). The trocar
+#     task imports teleop unconditionally, so this runs even though these are not
+#     the trocar task's own assets. The image is therefore not offline-safe.
+# The import check below confirms only that the module is importable. Arena's
+# registration needs the Isaac Sim app context, which is unavailable at build time.
 RUN /isaac-sim/python.sh -m pip install --no-cache-dir "lightwheel-sdk==1.0.3" \
     && /isaac-sim/python.sh -c "from lightwheel_sdk.loader import object_loader; print('lightwheel_sdk import OK (object_loader present)')"
 

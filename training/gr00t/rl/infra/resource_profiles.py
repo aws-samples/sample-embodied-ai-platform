@@ -1,4 +1,4 @@
-"""Named EKS training profiles. A smoke run checks plumbing, not convergence."""
+"""Named EKS training profiles. The small-node profile checks plumbing, not convergence."""
 from dataclasses import dataclass, replace
 
 

@@ -153,8 +153,8 @@ class HyperPodEKSStack(Stack):
                 not str(envs_per_worker).isdigit() or int(envs_per_worker) < 1):
             raise ValueError("small-node envs_per_worker must be a positive integer")
 
-        # image_uri is REQUIRED — fail closed at synth on an empty/None value rather
-        # than baking a blank image reference into the RayCluster manifest (mirrors eks).
+        # Reject an empty image_uri at synth instead of writing a blank image
+        # reference into the RayCluster manifest.
         if not image_uri:
             raise ValueError(
                 "GR00TRLHyperPodEKSStack requires a non-empty image_uri (prefer a digest: "
@@ -196,8 +196,7 @@ class HyperPodEKSStack(Stack):
         # ==============================================================
         # authentication_mode=API_AND_CONFIG_MAP is required so HyperPod nodes can
         # join via an EKS access entry (HyperPod supports API / API_AND_CONFIG_MAP;
-        # see sagemaker-hyperpod-eks-prerequisites). This is additive vs the eks
-        # path and lives only in this stack.
+        # see sagemaker-hyperpod-eks-prerequisites).
         masters_role = iam.Role(
             self,
             "ClusterAdminRole",
@@ -334,39 +333,33 @@ class HyperPodEKSStack(Stack):
             ),
             batch_import_meta_data_on_create=True,
         )
-        # DRA SEMANTICS YOU MUST KNOW BEFORE RELYING ON THIS (all per the FSx docs):
+        # Data repository association behavior to rely on (per the FSx documentation):
         #
-        # 1. AUTO-EXPORT IS NOT A LIVE MIRROR. A file's CONTENT is propagated to S3 only
-        #    after it is CLOSED. Long-lived append-only files — TensorBoard tfevents
-        #    being the case that matters here — are held open for the life of a run and
-        #    therefore do NOT appear in S3 while that run is in flight. Read live metrics
-        #    from the FSx mount, never from S3. (Checkpoints are fine: torch.save closes.)
+        # 1. Auto-export is not a live mirror. A file's content reaches S3 only after
+        #    the file is closed. TensorBoard event files stay open for the life of a
+        #    run, so they do not appear in S3 while it is in flight. Read live metrics
+        #    from the FSx mount. Checkpoints are unaffected: torch.save closes the file.
         #
-        # 2. DELETING THE FILESYSTEM WITH AN EXPORT BACKLOG LOSES THAT BACKLOG. If the
-        #    CloudWatch metric AgeOfOldestQueuedMessage (dimension AutoExport) is > 0 when
-        #    the filesystem or the DRA is deleted, the not-yet-exported changes never
-        #    reach S3 — i.e. `cdk destroy` can silently drop the tail of a run. Drain it
-        #    to zero before destroying anything you care about.
+        # 2. Deleting the filesystem or the association discards any export backlog.
+        #    Wait for the CloudWatch metric AgeOfOldestQueuedMessage (dimension
+        #    AutoExport) to reach zero before `cdk destroy`, or the tail of a run
+        #    never reaches S3.
         #
-        # 3. BIDIRECTIONAL DRA HAS NO DEFINED WRITE PRECEDENCE. With BOTH auto-import and
-        #    auto-export enabled (as here), AWS states that if the same file is modified
-        #    in both places either side may overwrite the other, and a later edit is NOT
-        #    guaranteed to win. The rule this repo follows: FSx-mounted files are edited
-        #    ONLY from the FSx side. Never "optimize" a config write by putting the object
-        #    in S3 and waiting for import — auto-import is best-effort with no
-        #    per-object readiness signal, so that is a silent-wrong-config race.
+        # 3. Bidirectional sync has no defined write precedence. If the same file is
+        #    modified in S3 and on FSx, either side may overwrite the other. Edit
+        #    FSx-mounted files from the FSx side only; auto-import has no per-object
+        #    readiness signal, so writing a config to S3 and waiting for it races.
         #
-        # 4. ATTACHING A DRA DISABLES FSx FILESYSTEM BACKUPS. S3 is the durability story
-        #    for this filesystem; there are no FSx-native backups to fall back on.
+        # 4. Attaching an association disables FSx filesystem backups. S3 is the
+        #    durable copy of this filesystem.
         # endregion
 
         # ==============================================================
-        # region 5. HyperPod instance-group compute  (REPLACES eks region 5)
+        # region 5. HyperPod instance-group compute  (replaces eks region 5)
         # ==============================================================
-        # NO self-managed EKS nodegroups here — no capacity-block launch template,
-        # no AL2023_X86_64_NVIDIA AMI, no on-demand eval NG. HyperPod owns the
-        # worker EC2 lifecycle (its DLAMI + Node Recovery System). Capacity comes
-        # from a Flexible Training Plan (learner) + on-demand (rollout).
+        # This stack defines no EKS node groups for GPU compute. HyperPod owns the
+        # worker instance lifecycle (its AMI and node recovery). Capacity comes
+        # from a Flexible Training Plan (learner) and on-demand (rollout).
 
         # HyperPod instance execution role: must carry
         # AmazonSageMakerClusterInstanceRolePolicy (S3 scoped to sagemaker-* buckets).
@@ -379,41 +372,31 @@ class HyperPodEKSStack(Stack):
                 iam.ManagedPolicy.from_aws_managed_policy_name(
                     "AmazonSageMakerClusterInstanceRolePolicy"
                 ),
-                # VPC CNI (aws-node) ENI/IP management. WITHOUT this the aws-node ipamd
-                # crash-loops at "Checking for IPAM connectivity", the aws-cni plugin never
-                # comes up, and EVERY pod sandbox fails "failed to find plugin aws-cni" ->
-                # nvidia.com/gpu never becomes allocatable and no workload can schedule.
-                # Standard EKS managed nodegroups attach this to the node role; the HyperPod
-                # instance role does not get it by default. (learned from a real deploy)
+                # VPC CNI (aws-node) ENI/IP management. The HyperPod instance role does
+                # not include it by default. Without it aws-node crash-loops at
+                # "Checking for IPAM connectivity", every pod sandbox fails with
+                # "failed to find plugin aws-cni", and no GPU becomes allocatable.
                 iam.ManagedPolicy.from_aws_managed_policy_name("AmazonEKS_CNI_Policy"),
-                # ECR pull. AmazonSageMakerClusterInstanceRolePolicy grants NO ecr:* actions,
-                # so the kubelet credential provider gets no auth token and every image pull
-                # (the EKS-managed 602401143452 registry for aws-node/CoreDNS/EFA/nvidia
-                # plugins AND our own app image) fails "no basic auth credentials". This is
-                # the ACTUAL cause of the device-plugin ImagePullBackOff — NOT the chart
-                # region (a real deploy was a red herring: the us-west-2 EFA image pulls fine
-                # once ECR auth works cross-region). (learned from a real deploy)
+                # ECR pull. AmazonSageMakerClusterInstanceRolePolicy grants no ecr:*
+                # actions, so without this every image pull (EKS add-on images, the
+                # device plugins and the training image) fails with
+                # "no basic auth credentials" and pods stay in ImagePullBackOff.
                 iam.ManagedPolicy.from_aws_managed_policy_name(
                     "AmazonEC2ContainerRegistryReadOnly"
                 ),
             ],
         )
-        # Custom-VPC permissions (REQUIRED). VPC config is MANDATORY for EKS-orchestrated
-        # HyperPod, and AmazonSageMakerClusterInstanceRolePolicy alone (CloudWatch/S3/SSM)
-        # has no EC2 access -> AWS::SageMaker::Cluster CREATE fails at ~18min with
-        # "Unable to retrieve subnets ... has all the permissions required to create a
-        # cluster" when SageMaker uses this role to resolve the customer VPC subnets/ENIs.
-        # Exact set per AWS docs (sagemaker-hyperpod-prerequisites-iam.html, "Additional
-        # permissions for using SageMaker HyperPod with Amazon VPC"). (learned from a real deploy)
-        # Defined as an EXPLICIT iam.Policy (not add_to_policy) so the CfnCluster can take a
-        # deletion-ordering dependency on it below (see hyperpod_cluster.node.add_dependency).
-        # TEARDOWN-RACE FIX: on stack delete, CFN was removing this policy BEFORE
-        # the cluster delete finished — but SageMaker deletes the cluster's VPC ENIs
-        # asynchronously using this exact role, so the ENI cleanup lost ec2:DeleteNetworkInterface
-        # mid-teardown and the cluster hung in Deleting for ~14h ("Failed to delete Network
-        # Interfaces because ... does not have permission to perform ec2:DeleteNetworkInterface").
-        # Making the cluster depend on this policy forces CFN to delete the cluster (and its
-        # ENIs) FIRST, so the delete perms survive until the ENIs are gone.
+        # Custom-VPC permissions. EKS-orchestrated HyperPod requires a VPC config, and
+        # SageMaker uses this role to resolve the VPC's subnets and manage ENIs.
+        # AmazonSageMakerClusterInstanceRolePolicy has no EC2 access, so without these
+        # actions cluster creation fails with "Unable to retrieve subnets". The action
+        # list follows the AWS documentation ("Additional permissions for using
+        # SageMaker HyperPod with Amazon VPC").
+        # This is a standalone iam.Policy, not add_to_policy, so that the HyperPod
+        # cluster can depend on it. SageMaker deletes the cluster's ENIs asynchronously
+        # with this role; the dependency makes CloudFormation delete the cluster before
+        # the policy, so ec2:DeleteNetworkInterface stays available until the ENIs are
+        # gone. Otherwise cluster deletion can hang.
         hyperpod_vpc_eni_policy = iam.Policy(
             self,
             "HyperPodVpcEniPolicy",
@@ -438,10 +421,10 @@ class HyperPodEKSStack(Stack):
                 )
             ],
         )
-        # S3 read for the LifeCycleConfig scripts. AmazonSageMakerClusterInstanceRolePolicy
-        # only grants S3 read to buckets whose name starts with "sagemaker-"; our data
-        # bucket does NOT match that prefix, so node bootstrap would fail fetching
-        # on_create.sh. Grant explicit read to the lifecycle prefix. (learned from a real deploy)
+        # S3 read for the lifecycle scripts. AmazonSageMakerClusterInstanceRolePolicy
+        # grants S3 read only to buckets named "sagemaker-*", so node bootstrap needs
+        # explicit read access to the lifecycle prefix of the data bucket to fetch
+        # on_create.sh.
         hyperpod_execution_role.add_to_policy(
             iam.PolicyStatement(
                 effect=iam.Effect.ALLOW,
@@ -510,13 +493,13 @@ class HyperPodEKSStack(Stack):
         # ==============================================================
         # region 6.5. CloudWatch Container Insights — durable pod/application logs
         # ==============================================================
-        # On by default; disable with --context enable_cloudwatch_logs=false. Same rationale
-        # as the eks path: the amazon-cloudwatch-observability add-on ships pod stdout/stderr
-        # to CloudWatch (/aws/containerinsights/<cluster>/application), persisting past teardown.
-        # HyperPod worker compute comes from the CfnCluster instance groups (NOT eks managed
-        # node groups), so the CloudWatch agent authenticates via the HyperPod INSTANCE
-        # EXECUTION ROLE — attach CloudWatchAgentServerPolicy there. Retention bounded to 30d
-        # via LogRetention (create-if-absent, not CFN-owned, no re-deploy collision).
+        # On by default; disable with --context enable_cloudwatch_logs=false. The
+        # amazon-cloudwatch-observability add-on ships pod stdout/stderr to CloudWatch
+        # (/aws/containerinsights/<cluster>/application), where it outlives the cluster.
+        # The agent runs on HyperPod instance-group nodes, so it authenticates with the
+        # HyperPod instance execution role; CloudWatchAgentServerPolicy is attached there.
+        # LogRetention sets 30-day retention without making the log groups stack-owned,
+        # so a redeploy does not collide with groups that already exist.
         if enable_cloudwatch_logs:
             hyperpod_execution_role.add_managed_policy(
                 iam.ManagedPolicy.from_aws_managed_policy_name(
@@ -541,13 +524,12 @@ class HyperPodEKSStack(Stack):
         # endregion
 
         # ==============================================================
-        # region 7. NVIDIA device plugin  (OMITTED vs eks region 7)
+        # region 7. NVIDIA device plugin  (omitted; compare eks region 7)
         # ==============================================================
-        # DELIBERATELY NOT INSTALLED. On HyperPod the NVIDIA driver ships with the
-        # DLAMI and the GPU/EFA device plugins are installed by the mandatory
-        # HyperPod Helm chart (a deploy-script step, NOT wired through
-        # CDK). Self-installing nvidia-device-plugin here would double-install and
-        # conflict. See the deploy script.
+        # Not installed here. On HyperPod the NVIDIA driver ships with the AMI, and
+        # the GPU/EFA device plugins come from the HyperPod dependencies Helm chart
+        # that deploy-hyperpod-eks.sh installs. A second nvidia-device-plugin would
+        # conflict with it.
         # endregion
 
         # ==============================================================
@@ -631,7 +613,7 @@ class HyperPodEKSStack(Stack):
         # endregion
 
         # ==============================================================
-        # region 10b. Entrypoint ConfigMap  (mirrors eks region 10b — byte-for-byte)
+        # region 10b. Entrypoint ConfigMap  (same as eks region 10b)
         # ==============================================================
         entrypoint_path = (
             pathlib.Path(__file__).parent.parent / "docker" / "entrypoint-eks.sh"
@@ -653,10 +635,10 @@ class HyperPodEKSStack(Stack):
         entrypoint_cm.node.add_dependency(training_ns)
         # endregion
 
-        # Force CFN to delete every kubectl-managed resource BEFORE the cluster-SG
-        # egress rules (see the teardown-ordering note in region 3). Without this the
-        # rules go first, the provider Lambda loses outbound, and the stack strands in
-        # DELETE_IN_PROGRESS on aws-auth / the RayCluster.
+        # Make CloudFormation delete every kubectl-managed resource before the
+        # cluster security-group egress rules (see region 3). If the rules went
+        # first, the kubectl provider Lambda would lose outbound access and stack
+        # deletion would stall on the Kubernetes resources.
         for _kubectl_res in (
             kuberay_chart, training_ns, fsx_sc, fsx_pv, fsx_pvc, entrypoint_cm,
         ):
@@ -664,53 +646,41 @@ class HyperPodEKSStack(Stack):
                 _kubectl_res.node.add_dependency(_egress)
 
         # ==============================================================
-        # region HP. SageMaker HyperPod CfnCluster (NET-NEW — no eks analog)
+        # region HP. SageMaker HyperPod CfnCluster (no eks counterpart)
         # ==============================================================
-        # Two instance groups labeled with the SAME node-role labels the RayCluster
-        # manifest selects on, so the manifest schedules unchanged. Learner
-        # capacity comes from a Flexible Training Plan (training_plan_arn, a
-        # passthrough context param — may be None for synth); rollout is on-demand
-        # (the HyperPod default when no training plan / capacity_requirements set).
-        # Deep health checks are for large multi-GPU TRAINING clusters. In EVAL mode
-        # (single-GPU g6e nodes, 1 per group) they are actively harmful (learned from a real deploy): "InstanceStress" spawns a DCGM diagnostic pod that reserves nvidia.com/gpu=1
-        # — the ONLY GPU on the node — so the Ray head/worker can't get a GPU and stay
-        # Pending; and "InstanceConnectivity" has no peer node to test against. The health
-        # agent also keeps the node-health taint until the checks pass, which (with no
-        # untainted system nodegroup) blocks coredns/fsx-csi/kuberay-operator too. So run
-        # NO deep health checks in eval; ALSO none for THIS train topology. Observed
-        # Observed: with DHC on, train nodes churned in a replace loop —
-        # "EFA health checks did not run successfully" + DCGM "NvidiaGPUUnhealthy" ->
-        # HMA Replace -> repeat (the p5 learner itself got recycled). Root cause: our
-        # train topology defeats these checks — the learner IG is a SINGLE p5 with no
-        # InstanceConnectivity peer; when rollout_subnet_ids places rollout in another AZ,
-        # EFA cannot span that AZ boundary, so EFA
-        # (which cannot span AZs) can't pass, and the workload uses NCCL-over-TCP
-        # (NCCL_IB_DISABLE=1) so EFA is never exercised anyway. So DHC is inapplicable
-        # here regardless of mode. MUST be None (property omitted), NOT [] — SageMaker
-        # rejects an empty list ("... Member must have length >= 1", 400 InvalidRequest).
+        # Two instance groups carry the node-role labels that the RayCluster manifest
+        # selects on. Learner capacity comes from a Flexible Training Plan when
+        # training_plan_arn is set; rollout is on-demand (the HyperPod default when
+        # no training plan or capacity requirement is given).
+        #
+        # Deep health checks are disabled in both modes because this topology cannot
+        # pass them:
+        # - Eval uses single-GPU nodes. "InstanceStress" runs a diagnostic pod that
+        #   reserves the node's only GPU, leaving the Ray pod Pending, and
+        #   "InstanceConnectivity" has no peer node in a one-node group.
+        # - Train has a single learner node (no connectivity peer), and EFA cannot
+        #   span Availability Zones when rollout_subnet_ids places rollout elsewhere.
+        #   The workload uses NCCL over TCP (NCCL_IB_DISABLE=1) and does not use EFA.
+        # A failing check keeps the node-health taint in place, which also blocks
+        # system pods, and can put nodes into a replacement loop.
+        # The value must be None (property omitted): SageMaker rejects an empty list.
         DEEP_HEALTH_CHECKS = None
 
-        # LifeCycleConfig is MANDATORY for every instance group on EKS-orchestrated
-        # clusters (and for node_provisioning_mode="Continuous") — without it CREATE
-        # fails "LifeCycleConfig is required for instance group <name>". It points at an
-        # S3 prefix containing on_create.sh (uploaded out-of-band by the deploy script;
-        # see hyperpod_lifecycle/on_create.sh in this repo). For EKS orchestration node
-        # join is handled by the HYPERPOD_LINUX access entry, so the script is a minimal
-        # succeed-and-exit bootstrap. (learned from a real deploy)
+        # Every instance group on an EKS-orchestrated cluster requires a
+        # LifeCycleConfig; creation fails without one. It points at the S3 prefix
+        # holding on_create.sh, which deploy-hyperpod-eks.sh uploads (see
+        # hyperpod_lifecycle/on_create.sh). The HYPERPOD_LINUX access entry handles
+        # node join, so the script only needs to exit successfully.
         lifecycle_config = sagemaker.CfnCluster.ClusterLifeCycleConfigProperty(
             source_s3_uri=f"s3://{s3_data_bucket}/hyperpod/lifecycle",
             on_create="on_create.sh",
         )
 
-        # The "head" instance group hosts the Ray head pod. In TRAIN mode this is the
-        # p5 learner (FSDP actor, 8xH100) whose capacity comes from a Flexible Training
-        # Plan. In EVAL mode (MODE=eval — no learner needed) we repurpose it as a
-        # single g6e "eval-learner", mirroring the eks path's eval_learner_ng: the eval
-        # head pod's nodeSelector is node-role=eval-learner and it needs only 1 GPU, so
-        # provisioning a scarce/expensive p5 would be pure waste (and p5 on-demand may
-        # never fill — a real deploy). No training plan => g6e on-demand (g6e is not
-        # plan-eligible anyway). Without this, eval mode was un-runnable: the head
-        # pod selected node-role=eval-learner but no instance group carried that label.
+        # The first instance group hosts the Ray head pod. In train mode it is the
+        # learner, whose capacity can come from a Flexible Training Plan. In eval mode
+        # the head pod needs one GPU and selects node-role=eval-learner, so the group
+        # becomes a single on-demand node of the rollout instance type with that
+        # label and no training plan.
         if is_eval:
             head_group_name = "eval-learner"
             head_instance_type = rollout_instance_type
@@ -722,7 +692,7 @@ class HyperPodEKSStack(Stack):
             head_node_role = "learner"
             head_training_plan_arn = training_plan_arn
 
-        # The required AMI pin applies to BOTH groups, keeping the driver and
+        # The required AMI pin applies to both groups, keeping the driver and
         # kubelet configuration consistent across head and rollout.
         learner_group = sagemaker.CfnCluster.ClusterInstanceGroupProperty(
             instance_group_name=head_group_name,
@@ -736,20 +706,17 @@ class HyperPodEKSStack(Stack):
             kubernetes_config=sagemaker.CfnCluster.ClusterKubernetesConfigProperty(
                 labels={"node-role": head_node_role},
             ),
-            # Flexible Training Plan attach. Passthrough — created
-            # out-of-band via create-training-plan; None => on-demand at deploy.
-            # Forced None in eval mode (g6e is not plan-eligible).
+            # Flexible Training Plan created separately with create-training-plan.
+            # None means on-demand capacity; always None in eval mode.
             training_plan_arn=head_training_plan_arn,
         )
 
-        # Optional cross-AZ rollout placement (capacity resilience — mirrors the eks
-        # rollout_subnet_ids knob). g6e.8xlarge is on-demand and one AZ can be
-        # capacity-dry while another has capacity.
-        # When set, OVERRIDE just the rollout IG's VPC placement to those subnet(s);
-        # the learner IG + cluster-level vpc_config stay on the single-AZ FSx subnet, and
-        # FSx is read cross-AZ (single-AZ FS; same as the proven eks cross-AZ path).
-        # SGs are VPC-wide (not AZ-scoped) so the cluster + FSx SGs work in either AZ.
-        # Unset => override_vpc_config=None => byte-identical single-AZ synth.
+        # Optional cross-AZ rollout placement. On-demand rollout capacity can be
+        # unavailable in the FSx AZ while another AZ has it. When rollout_subnet_ids
+        # is set, only the rollout group moves to those subnets; the learner group
+        # and the cluster-level vpc_config stay on the FSx subnet, and rollout nodes
+        # mount the single-AZ filesystem across AZs. Security groups are VPC-wide, so
+        # the same groups apply. Unset leaves override_vpc_config as None.
         rollout_override_vpc = None
         if rollout_subnet_ids:
             _rollout_subnets = [s.strip() for s in rollout_subnet_ids.split(",") if s.strip()]
@@ -770,26 +737,20 @@ class HyperPodEKSStack(Stack):
             kubernetes_config=sagemaker.CfnCluster.ClusterKubernetesConfigProperty(
                 labels={"node-role": "rollout"},
             ),
-            # Cross-AZ rollout placement when rollout_subnet_ids is set (default None =>
-            # omitted => rollout inherits the cluster-level FSx subnet, byte-identical).
+            # None means the rollout group inherits the cluster-level FSx subnet.
             override_vpc_config=rollout_override_vpc,
-            # No training_plan_arn / capacity_requirements => on-demand. g6e.8xlarge
-            # is NOT training-plan-eligible , hence the hybrid
-            # capacity model: only the learner benefits from a training plan.
+            # No training_plan_arn or capacity requirement, so rollout is on-demand.
+            # Only the learner group can attach a training plan in this stack.
         )
 
-        # TWO-PHASE DEPLOY ORDERING (learned from a real deploy).
-        # SageMaker now validates at CfnCluster CREATE time that the EKS orchestrator
-        # already has the HyperPod dependencies Helm chart installed — otherwise the
-        # cluster CREATE fails "missing one or more required dependencies ... install
-        # -packages-using-helm-chart" and never stabilizes (NotStabilized). Our Helm
-        # install runs in the deploy SCRIPT, AFTER cdk deploy — too late, since
-        # cdk deploy blocks on this CfnCluster. So the AWS-documented order (EKS -> helm
-        # deps -> HyperPod cluster) is enforced by GATING the CfnCluster behind
-        # create_hyperpod_cluster: phase-1 cdk deploy (=False) builds EKS+FSx+KubeRay+
-        # RayCluster; the deploy script then helm-installs the deps; phase-2 cdk deploy
-        # (=True) adds the cluster once the deps are present. Nothing else references
-        # hyperpod_cluster except the cluster-ARN output (also gated).
+        # Two-phase deploy ordering. SageMaker checks when the HyperPod cluster is
+        # created that the EKS cluster already has the HyperPod dependencies Helm
+        # chart installed; otherwise creation fails with "missing one or more
+        # required dependencies". The chart is installed by the deploy script, which
+        # needs the EKS cluster to exist first. create_hyperpod_cluster therefore
+        # gates this resource: phase 1 (False) builds EKS, FSx, KubeRay and the
+        # RayCluster; the script installs the chart; phase 2 (True) adds the HyperPod
+        # cluster. The cluster-ARN output is gated the same way.
         hyperpod_cluster = None
         if create_hyperpod_cluster:
             hyperpod_cluster = sagemaker.CfnCluster(
@@ -820,30 +781,24 @@ class HyperPodEKSStack(Stack):
             # dependency; a blanket construct dependency would create a cycle.
             if not on_demand:
                 hyperpod_cluster.node.add_dependency(cluster)
-            # TEARDOWN-RACE FIX: make the cluster depend on the VPC/ENI policy so
-            # CFN deletes the cluster (and its async ENI cleanup) BEFORE removing the
-            # ec2:Delete* permissions. Without this, CFN removed the policy first and the
-            # cluster hung ~14h in Deleting unable to delete its ENIs. Also keeps CREATE
-            # ordering correct (perms exist before the cluster is created).
+            # Depend on the VPC/ENI policy so the permissions exist before the cluster
+            # is created and outlive its asynchronous ENI cleanup on deletion (see the
+            # policy definition above).
             hyperpod_cluster.node.add_dependency(hyperpod_vpc_eni_policy)
-            # EFA self-egress must exist BEFORE the cluster provisions p5 EFA
-            # interfaces, else the p5's 32-interface EFA health check fails.
-            # BOTH egress rules, not just the EFA one. Depending on self-egress alone
-            # leaves a window on a fresh single-phase deploy where HyperPod starts after
-            # self-egress but before all-outbound is restored, and symmetrically lets
-            # teardown revoke all-outbound while cluster deletion (which needs the AWS
-            # APIs) is still in flight.
+            # Depend on both egress rules. The EFA self-egress rule must exist before
+            # the cluster provisions EFA interfaces, and all-outbound must be in place
+            # before nodes start and remain until cluster deletion, which needs the
+            # AWS APIs, has finished.
             for _egress in self._sg_egress_rules:
                 hyperpod_cluster.node.add_dependency(_egress)
         # endregion
 
         # ==============================================================
-        # region 11. RayCluster CR  (mirrors eks region 11 — byte-for-byte + toleration)
+        # region 11. RayCluster CR  (mirrors eks region 11, plus a toleration)
         # ==============================================================
-        # The ONLY manifest delta vs the eks path: head + worker pods add a
-        # toleration for the sagemaker.amazonaws.com/node-health-status taint, which
-        # HyperPod applies to faulted nodes. On healthy nodes it is a no-op, so the
-        # RayCluster schedules exactly as on the eks path via node-role labels.
+        # Head and worker pods tolerate the sagemaker.amazonaws.com/node-health-status
+        # taint that HyperPod applies to faulted nodes. It has no effect on healthy
+        # nodes, where pods schedule by node-role label as on the eks path.
         HEALTH_TAINT_TOLERATION = {
             "key": "sagemaker.amazonaws.com/node-health-status",
             "operator": "Equal",
@@ -864,11 +819,10 @@ class HyperPodEKSStack(Stack):
                 "nvidia.com/gpu": str(profile.learner_gpus),
             },
             "num_rollout_workers_env_value": str(num_rollout_workers),
-            # Additive + reversible (mirrors eval_head_pod below):
-            # when model_path is set, point the TRAIN head pod at it (e.g. the SFT
-            # base /mnt/fsx/models/GR00T-N1.5-3B_Assemble_Trocar). When model_path is
-            # None the list is EMPTY — byte-identical to the historical `[]`, so the
-            # entrypoint falls back to its RL-checkpoint default (reversibility).
+            # Each optional variable is emitted only when its input is set; the
+            # entrypoint applies its own default otherwise. MODEL_PATH, for example,
+            # points training at another base model such as
+            # /mnt/fsx/models/GR00T-N1.5-3B_Assemble_Trocar.
             "extra_env": [
                 *([{"name": "TRAIN_RUN_ID", "value": train_run_id},
                    {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if train_run_id else []),
@@ -879,16 +833,14 @@ class HyperPodEKSStack(Stack):
                   if resource_profile == "small-node" else []),
                 *([{"name": "MAX_EPOCHS", "value": str(max_epochs)}] if max_epochs else []),
                 *([{"name": "MODEL_PATH", "value": model_path}] if model_path else []),
-                # Additive + default-off: optional in-TB eval cadence. Unset => not
-                # emitted => entrypoint's VAL_CHECK_INTERVAL stays -1 (off) => launch
-                # byte-identical to today.
+                # Optional in-training evaluation cadence. Unset leaves the
+                # entrypoint's VAL_CHECK_INTERVAL at -1 (off).
                 *([{"name": "VAL_CHECK_INTERVAL", "value": str(val_check_interval)}] if val_check_interval else []),
-                # Additive + default-off: environments per rollout worker pod
-                # (total_num_envs = num_rollout_workers * ENVS_PER_WORKER). Unset =>
-                # entrypoint default 32/worker. LOWER it (e.g. 8) to shrink the
-                # co-located rollout L40S GPU footprint — 32/GPU CUDA-OOMs the 46 GiB
-                # g6e L40S at the Eagle-VLM lm_head on the first predict_action_batch
-                # (root cause of a real failure). Mirrors the eks path's envs_per_worker knob.
+                # Environments per rollout worker pod (total_num_envs =
+                # num_rollout_workers * ENVS_PER_WORKER); the entrypoint default is 32.
+                # Lower it (for example 8) when the rollout policy shares the worker's
+                # 46 GiB L40S GPU with the simulator: 32 environments per GPU runs out
+                # of GPU memory in the policy's first action batch.
                 *([{"name": "ENVS_PER_WORKER", "value": str(envs_per_worker)}] if envs_per_worker else []),
             ],
             "worker_replicas": num_rollout_workers,
@@ -992,22 +944,19 @@ class HyperPodEKSStack(Stack):
                                                 "value": "/isaac-sim/kit/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                                             },
                                             {
-                                                # Force graphics/Vulkan driver caps for Isaac Sim's
-                                                # RTX renderer (cameras). Good practice / harmless on
-                                                # both paths. NOTE: live testing (learned from a real deploy) showed HyperPod DOES honor this (ICD, libGLX,
-                                                # caps all present) — it is NOT the eval blocker. The
-                                                # real blocker is the HyperPod DLAMI's NVIDIA driver
-                                                # 595.71.05 being too new for Isaac Sim 5.1
-                                                # (recommended 535.161.07) -> RTX renderer native
-                                                # crash at omni.usd stage/scene creation. Unresolved
-                                                # on the current DLAMI (see the driver note in the skill runbook).
+                                                # Expose the graphics/Vulkan driver capabilities that
+                                                # Isaac Sim's RTX renderer (cameras) needs. This does
+                                                # not make an unsupported host driver work: the AMI
+                                                # selected by hyperpod_ami_id must carry an NVIDIA
+                                                # driver that Isaac Sim supports, or the renderer
+                                                # crashes at stage creation.
                                                 "name": "NVIDIA_DRIVER_CAPABILITIES",
                                                 "value": "all",
                                             },
                                             {
-                                                # Provenance: entrypoint-eks.sh puts this in the
-                                                # results dir name (<config>_hyperpod-eks_<mode>/)
-                                                # so hyperpod runs are distinguishable from eks.
+                                                # entrypoint-eks.sh puts this in the results
+                                                # directory name (<config>_hyperpod-eks_<mode>/)
+                                                # to distinguish HyperPod runs from eks runs.
                                                 "name": "COMPUTE_BACKEND",
                                                 "value": "hyperpod-eks",
                                             },
@@ -1111,14 +1060,12 @@ class HyperPodEKSStack(Stack):
                                                 "--",
                                             ],
                                             "args": [
-                                                # Keep KubeRay's --block on the worker (do NOT strip it +
-                                                # sleep infinity like the head does). --block makes `ray start`
-                                                # exit when the head restarts + re-keys the Ray GCS, so KubeRay
-                                                # recreates this worker and it reconnects to the current head.
-                                                # Stripping --block + sleeping orphans the worker on the old GCS
-                                                # id (head then loops on its "waiting for N nodes" timeout,
-                                                # needing a manual `kubectl delete pod`). Worker has no
-                                                # post-ray-start work, so just block on it.
+                                                # Keep KubeRay's --block on the worker; only the head strips
+                                                # it. With --block, `ray start` exits when the head restarts
+                                                # with a new GCS, so KubeRay recreates the worker and it joins
+                                                # the current head. Without it the worker would stay attached
+                                                # to the old GCS and the head would wait for nodes that never
+                                                # arrive. The worker runs nothing after `ray start`.
                                                 "ulimit -n 65536; eval $KUBERAY_GEN_RAY_START_CMD"
                                             ],
                                             "resources": {
@@ -1139,10 +1086,8 @@ class HyperPodEKSStack(Stack):
                                                     "value": "/isaac-sim/kit/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                                                 },
                                                 {
-                                                    # Graphics/Vulkan caps for the sim (rollout worker
-                                                    # runs Isaac Sim). Set as good practice; confirmed
-                                                    # NOT the crash cause (the DLAMI driver
-                                                    # 595 is too new for Isaac Sim 5.1's RTX renderer).
+                                                    # Graphics/Vulkan driver capabilities for Isaac Sim
+                                                    # on the rollout worker (see the head container).
                                                     "name": "NVIDIA_DRIVER_CAPABILITIES",
                                                     "value": "all",
                                                 },

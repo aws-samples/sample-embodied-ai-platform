@@ -1,28 +1,24 @@
 """Standalone artifacts stack for GR00T RL heterogeneous training.
 
-Owns the SHARED, PERSISTENT build+stage artifacts that the EKS backend only
-CONSUMES:
+Owns the shared, persistent build and staging resources that the compute
+backends consume:
   - ECR repo `gr00t-rl-unified` (RETAIN) for the unified image
   - CodeBuild project `GR00T-RL-Pipeline` (mode-switched: build-image | stage-data
     | all) that builds+pushes the image and/or stages pinned third-party code +
     the RL model + workflows to the S3 data bucket the FSx-Lustre DRA imports from
 
-Why a separate stack? These resources must outlive any single backend deploy.
-Putting them INSIDE the EKS stack created a circular bootstrap (the EKS stack
-needs an image to run, but built the image only when no image_uri was given) and
-an ownership-flip bug (re-deploying the EKS stack WITH a resolved digest set
-build_image=False, which then tried to REMOVE the ECR repo + pipeline out from
-under a running system). This stack owns them once, persistently; the EKS stack
-goes back to being a pure consumer of `image_uri` + the staged bucket.
+Why a separate stack? These resources must outlive any single backend deploy,
+and a compute stack cannot build the image it needs in order to run. The
+compute stacks therefore only consume `image_uri` and the staged bucket.
 
-Deploy this FIRST (before the backend stack), then drive it with
+Deploy this stack before the backend stack, then drive it with
 infra/prepare-artifacts.sh:
   cdk deploy GR00TRLArtifactsStack --context compute_backend=eks \\
     --context artifacts_only=true \\
     --context s3_data_bucket=<your-s3-bucket>
 
-There is intentionally NO auto-trigger custom resource here — triggering /
-gating / verification lives in infra/prepare-artifacts.sh.
+Nothing here starts a build automatically. infra/prepare-artifacts.sh starts
+builds and verifies their results.
 """
 
 import os
@@ -69,10 +65,10 @@ class GR00TRLArtifactsStack(Stack):
             lifecycle_rules=[ecr.LifecycleRule(max_image_count=10, rule_priority=1)],
         )
 
-        # Source asset is the whole rl/ dir (NOT just docker/) so the buildspec can
-        # reach docker/Dockerfile.unified, infra/stage-s3-eks.sh, patches/, and
-        # workflows/. Dockerfiles are NOT excluded (build-image needs them). cdk.out,
-        # bytecode, and .git are excluded to keep the asset small.
+        # The source asset is the whole rl/ directory, not only docker/, so the
+        # buildspec can reach docker/Dockerfile.unified, infra/stage-s3-eks.sh,
+        # patches/ and workflows/. cdk.out, bytecode and .git are excluded to keep
+        # the asset small.
         rl_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         asset = s3_assets.Asset(
             self,
@@ -89,8 +85,8 @@ class GR00TRLArtifactsStack(Stack):
             ],
         )
 
-        # ONE mode-switched CodeBuild project (STAGE_MODE=build-image|stage-data|all,
-        # default "all"). No auto-startBuild — prepare-artifacts.sh drives it.
+        # One CodeBuild project with three modes (STAGE_MODE=build-image|stage-data|all,
+        # default "all"). prepare-artifacts.sh starts its builds.
         project = codebuild.Project(
             self,
             "PipelineBuild",
