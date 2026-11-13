@@ -21,7 +21,7 @@
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
-REGION="${REGION:-${AWS_REGION:-us-east-2}}"
+REGION="${REGION:-${AWS_REGION:-}}"
 CLUSTER="${CLUSTER:-gr00t-rl-eks}"
 NODEGROUPS="${NODEGROUPS:-}"                 # comma-sep; empty => auto-discover
 DEADLINE_EPOCH="${DEADLINE_EPOCH:-}"         # unix ts; or pass --deadline
@@ -40,6 +40,8 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+[ -n "$REGION" ] || { echo "ERROR: set REGION or AWS_REGION, or pass --region" >&2; exit 2; }
 
 # Resolve the deadline: explicit epoch wins; else parse a "+Nh" / date spec.
 if [ -z "$DEADLINE_EPOCH" ]; then
