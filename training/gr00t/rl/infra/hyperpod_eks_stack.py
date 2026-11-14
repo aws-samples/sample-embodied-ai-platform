@@ -1207,9 +1207,9 @@ class HyperPodEKSStack(Stack):
             self,
             "LearnerInstanceGroup",
             value=(
-                f"{head_instance_type} x1 (node-role={head_node_role}, on-demand)"
-                if is_eval
-                else f"{head_instance_type} x1 (node-role={head_node_role}, training-plan)"
+                f"{head_instance_type} x1 (node-role={head_node_role}, training-plan)"
+                if training_plan_arn and not is_eval
+                else f"{head_instance_type} x1 (node-role={head_node_role}, on-demand)"
             ),
             description=(
                 "HyperPod eval-learner instance group (g6e, no p5)"
