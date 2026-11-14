@@ -35,10 +35,41 @@ layout. Before staging:
 - Keep the task configuration overlay from the same repository revision.
   Scene assets and code are staged separately from the model weights.
 
-Upload the complete selected directory to a distinct prefix:
+Set the directory once for the commands below:
 
 ```bash
 export SFT_LOCAL_DIR='<complete-local-SFT-directory>'
+```
+
+### Match the camera resolution in the model metadata
+
+The simulator renders 640×480 camera images, and the model checks incoming
+frames against the resolution recorded in `experiment_cfg/metadata.json`. The
+public task checkpoint
+[`nvidia/GR00T-N1.5-3B_Assemble_Trocar`](https://huggingface.co/nvidia/GR00T-N1.5-3B_Assemble_Trocar)
+records 224×224 for its three cameras, so training or evaluation from an
+unmodified copy stops with a resolution mismatch reported by
+`VideoToTensor.check_input`. Set the recorded resolution to the rendered size
+before uploading. The model still resizes frames to its own input size, so its
+weights and behaviour are unchanged. The RL model staged by default already
+records 640×480.
+
+```bash
+python3 - "$SFT_LOCAL_DIR/experiment_cfg/metadata.json" <<'PY'
+import json, shutil, sys
+path = sys.argv[1]
+shutil.copyfile(path, path + ".orig")
+metadata = json.load(open(path))
+for embodiment in metadata.values():
+    for camera in embodiment["modalities"]["video"].values():
+        camera["resolution"] = [640, 480]
+json.dump(metadata, open(path, "w"), indent=4)
+PY
+```
+
+Upload the complete selected directory to a distinct prefix:
+
+```bash
 aws s3 sync "${SFT_LOCAL_DIR%/}/" \
   "s3://${S3_DATA_BUCKET}/models/gr00t-trocar-sft/" \
   --exclude '.cache/*' --exclude '.git/*'
