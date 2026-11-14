@@ -201,7 +201,7 @@ Three explicit inputs are required, including for the first infrastructure pass:
 | `hyperpod_ami_id` | Pins a regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
 This backend was tested with EKS `1.35`, kubelet `1.35.2` and
-L40S driver `580.167.08`. Verify the allocated nodes against that baseline;
+NVIDIA driver branch 580 (`580.159.04` and `580.167.08`). Verify the allocated nodes against that baseline;
 supplying an AMI ID does not verify its contents.
 Existing groups without an explicit `ImageId` need a separate migration
 assessment before adding a pin. Kubernetes and add-on

@@ -264,9 +264,12 @@ The following pins are required for synthesis, dry-run, and execution:
 | `KUBERNETES_VERSION` | `kubernetes_version` | Use `1.35` for new clusters (minimum `1.34`); preserve the deployed minor on routine updates |
 | `HYPERPOD_AMI_ID` | `hyperpod_ami_id` | Regional AMI verified with that Kubernetes minor and the Isaac Sim image |
 
-This backend was tested with EKS `1.35`, kubelet `1.35.2` and L40S driver
-`580.167.08` on an AL2023 HyperPod AMI. The deploy script checks only that an
-AMI is pinned; verify its driver and kubelet using the
+This backend was tested with EKS `1.35`, kubelet `1.35.2` and NVIDIA driver
+branch 580 (`580.159.04` and `580.167.08`) on AL2023 HyperPod AMIs. AMI IDs
+differ by Region and newer builds can carry a newer driver branch, so check
+`nvidia-smi` on the first node. HyperPod quotas ("for cluster usage") are
+separate per Region. The deploy script checks only that an AMI is pinned; verify
+its driver and kubelet using the
 [HyperPod runbook](runbooks/hyperpod-eks.md).
 Upgrade existing clusters one minor at a time, aligning node images and add-ons
 at each step.
@@ -315,8 +318,8 @@ unset TRAINING_PLAN_ARN
 This selects four L4 learner ranks, micro-batch size 4 and save interval 1.
 After reviewing the preview, add `--execute` for initial creation only; use the
 update procedure above for an existing HyperPod cluster. Omitting the learner
-override selects four L40S GPUs on `ml.g6e.12xlarge`, a learner that has been
-run on standard EKS only (see the [small PPO profile](#small-ppo-profile)).
+override selects four L40S GPUs on `ml.g6e.12xlarge` with micro-batch size 8;
+both learners have completed this example on HyperPod.
 Preflight checks the selected hardware and HyperPod quotas; a quota grant does
 not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate deadline for
 releasing compute.
@@ -448,7 +451,8 @@ denominators and the known `success_at_end` limitation in the pinned adapter.
 
 Use `--backend eks` for managed node groups, `--model-path` for a base/SFT model,
 or `--stages "3 4"` for a subset. The command previews the run; add `--execute`
-after reviewing the deployment inputs. Install `infra/requirements.txt` in the
+after reviewing the deployment inputs, and type `eval-checkpoint` when asked to
+confirm. Install `infra/requirements.txt` in the
 Python environment used by `python3`; the caller also needs ECR DescribeImages access.
 Execution checks CDK CLI/library compatibility before deployment. HyperPod also
 requires an AWS CLI v2 with the cluster event APIs and continuous-provisioning inputs.
@@ -507,7 +511,7 @@ Evaluation was tested on two L40S nodes with eight episodes:
 | Backend | Kubernetes / kubelet | NVIDIA driver |
 |---|---|---|
 | Standard EKS (node release `1.35.7-20260903`) | 1.35 / 1.35.7 | 580.178.04 |
-| HyperPod EKS | 1.35 / 1.35.2 | 580.167.08 |
+| HyperPod EKS | 1.35 / 1.35.2 | 580.159.04, 580.167.08 |
 
 Check that a node image is available in your Region and compatible before
 selecting it. After cleanup, confirm that the instances are gone; a desired
