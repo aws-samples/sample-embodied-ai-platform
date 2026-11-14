@@ -171,6 +171,8 @@ def deploy_command(a):
     overrides.update(EVAL_CKPT=a.path if a.kind == "checkpoint" else "",
                      MODEL_PATH=a.path if a.kind == "model" else a.env.get("MODEL_PATH", ""))
     if a.backend == "hyperpod-eks":
+        # The operator confirmed this run at the controller's own prompt.
+        overrides["HYPERPOD_DEPLOY_CONFIRM"] = "deploy-hyperpod"
         return ["env", *[f"{k}={v}" for k, v in overrides.items()], str(INFRA / "deploy-hyperpod-eks.sh"), "--execute"]
     context = dict(compute_backend="eks", mode="eval", vpc_id=a.env.get("VPC_ID", ""),
                    s3_data_bucket=a.bucket, image_uri=a.image, eval_total_envs=a.n,

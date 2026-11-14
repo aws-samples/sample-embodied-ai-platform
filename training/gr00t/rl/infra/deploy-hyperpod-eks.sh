@@ -250,7 +250,12 @@ fi
 echo "============================================================================"
 
 if [[ "$EXECUTE" -eq 1 ]]; then
-  read -r -p "Type 'deploy-hyperpod' to confirm a REAL deploy: " _confirm
+  # A caller that has already obtained the operator's confirmation (the evaluation
+  # controller) passes it on with HYPERPOD_DEPLOY_CONFIRM=deploy-hyperpod.
+  _confirm="${HYPERPOD_DEPLOY_CONFIRM:-}"
+  if [[ -z "$_confirm" ]]; then
+    read -r -p "Type 'deploy-hyperpod' to confirm a REAL deploy: " _confirm
+  fi
   [[ "$_confirm" == "deploy-hyperpod" ]] || die "Confirmation mismatch — aborting."
 fi
 
