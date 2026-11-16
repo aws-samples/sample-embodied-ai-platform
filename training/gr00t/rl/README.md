@@ -321,6 +321,10 @@ After reviewing the preview, add `--execute` for initial creation only; use the
 update procedure above for an existing HyperPod cluster. Omitting the learner
 override selects four L40S GPUs on `ml.g6e.12xlarge` with micro-batch size 8;
 both learners have completed this example on HyperPod.
+By default the learner and the rollout nodes share the FSx subnet, so choose a
+subnet in an Availability Zone that offers both instance types
+(`aws ec2 describe-instance-type-offerings --location-type availability-zone`
+lists them per zone); not every zone with L40S instances also has L4 instances.
 Preflight checks the selected hardware and HyperPod quotas; a quota grant does
 not establish capacity. `MAX_EPOCHS` bounds steps; keep a separate deadline for
 releasing compute.
