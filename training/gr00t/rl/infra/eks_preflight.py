@@ -23,14 +23,18 @@ def training_shape(context, ec2):
         raise RuntimeError("EC2 did not return the requested learner instance type")
     actual = rows[0]
     gpus = sum(gpu["Count"] for gpu in actual.get("GpuInfo", {}).get("Gpus", []))
-    if gpus != profile.learner_gpus:
+    # single-node also schedules every rollout worker pod on the learner machine.
+    shared = int(context.get("num_rollout_workers") or profile.rollout_workers) \
+        if context.get("resource_profile") == resource_profiles.SINGLE_NODE else 0
+    if gpus != profile.learner_gpus + shared:
         raise RuntimeError(
             f"{instance_type} has {gpus} GPUs; resource_profile="
-            f"{context.get('resource_profile', 'full')} requires {profile.learner_gpus}. "
+            f"{context.get('resource_profile', 'full')} requires {profile.learner_gpus + shared}. "
             "Select a matching training profile before deployment."
         )
-    if (actual["VCpuInfo"]["DefaultVCpus"] < int(profile.cpu_request)
-            or actual["MemoryInfo"]["SizeInMiB"] < int(profile.memory_request.removesuffix("Gi")) * 1024):
+    cpu = int(profile.cpu_request) + shared * resource_profiles.ROLLOUT_POD_CPU
+    memory = int(profile.memory_request.removesuffix("Gi")) + shared * resource_profiles.ROLLOUT_POD_MEMORY_GIB
+    if actual["VCpuInfo"]["DefaultVCpus"] < cpu or actual["MemoryInfo"]["SizeInMiB"] < memory * 1024:
         raise RuntimeError(f"{instance_type} cannot fit the training pod's CPU/memory requests")
     return actual
 

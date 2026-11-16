@@ -68,7 +68,7 @@ HyperPod, on every deploy.
 | Key | Description | Default |
 | --- | --- | --- |
 | `mode` | `train` or `eval`. | `train` |
-| `resource_profile` | `full`, or `small-node` for a short run on a four-GPU learner and two rollout nodes that checks the pipeline end to end. | `full` |
+| `resource_profile` | `full`; `small-node` for a short run on a four-GPU learner and two rollout nodes that checks the pipeline end to end; or `single-node` (EKS only) to run four learner GPUs and four rollout workers on one `g6e.48xlarge`. | `full` |
 | `learner_instance_type` | Learner instance type. HyperPod types start with `ml.`. | EKS: `g6e.48xlarge` (`g6e.12xlarge` for `small-node`). HyperPod: `ml.p5.48xlarge` (`ml.g6e.12xlarge` for `small-node`) |
 | `rollout_instance_type` | Rollout instance type. A rollout pod requests 24 vCPU and 200 GiB of memory. | `g6e.8xlarge` (EKS), `ml.g6e.8xlarge` (HyperPod) |
 | `num_rollout_workers` | Number of rollout worker pods, one per rollout node. | EKS: `4`. HyperPod: `8`. `small-node`: `2` |

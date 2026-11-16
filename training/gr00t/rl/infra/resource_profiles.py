@@ -1,4 +1,9 @@
-"""Named EKS training profiles. The small-node profile checks plumbing, not convergence."""
+"""Named EKS training profiles.
+
+full and small-node place the learner and each rollout worker on separate nodes;
+small-node checks plumbing, not convergence. single-node runs the learner and the
+rollout workers on the GPUs of one machine.
+"""
 from dataclasses import dataclass, replace
 
 
@@ -17,14 +22,23 @@ class Profile:
 PROFILES = {
     "full": Profile("g6e.48xlarge", 4, 8, "90", "600Gi", "192", "128Gi"),
     "small-node": Profile("g6e.12xlarge", 2, 4, "40", "280Gi", "48", "64Gi", 8),
+    # Four learner GPUs and four one-GPU rollout pods (24 vCPUs, 200 GiB each) share
+    # the eight GPUs, 192 vCPUs and 1,536 GiB of one g6e.48xlarge.
+    "single-node": Profile("g6e.48xlarge", 4, 4, "80", "600Gi", "96", "128Gi"),
 }
+SINGLE_NODE = "single-node"
+# Requests of one rollout worker pod, used to check that a single machine fits them.
+ROLLOUT_POD_CPU, ROLLOUT_POD_MEMORY_GIB = 24, 200
 
 
 def profile(name, learner_instance_type=None):
     try:
         selected = PROFILES[name]
     except KeyError:
-        raise ValueError("resource_profile must be full or small-node") from None
+        raise ValueError("resource_profile must be full, small-node or single-node") from None
+
+    if name == SINGLE_NODE and learner_instance_type not in (None, selected.learner_instance_type):
+        raise ValueError("single-node runs on one g6e.48xlarge")
 
     if name == "small-node" and learner_instance_type:
         if learner_instance_type == "g6.24xlarge":

@@ -158,6 +158,16 @@ class EKSKubeRayStack(Stack):
             max_epochs = max_epochs or "1"
             if int(envs_per_worker) < 1 or int(max_epochs) < 1:
                 raise ValueError("small-node envs_per_worker and max_epochs must be positive")
+        # single-node: the rollout worker pods run on the learner machine's other
+        # GPUs, so only the learner node group is provisioned.
+        single_node = resource_profile == resource_profiles.SINGLE_NODE
+        if single_node:
+            if is_eval:
+                raise ValueError("single-node is a PPO training profile; use full for the separate evaluation fleet")
+            if on_demand or cross_region_role or capacity_reservation_id:
+                raise ValueError("single-node supports an always-on, On-Demand learner in one Region")
+            if learner_instance_type != profile.learner_instance_type or num_rollout_workers != profile.rollout_workers:
+                raise ValueError("single-node requires one g6e.48xlarge and four rollout workers")
 
         # This stack consumes an image and never builds one, so image_uri is
         # required and should be a digest. There is no ':latest' fallback: a mutable
@@ -440,7 +450,7 @@ class EKSKubeRayStack(Stack):
                 release_version=node_ami_release,
                 min_size=0,
                 max_size=num_rollout_workers,
-                desired_size=num_rollout_workers if provision_nodes else 0,
+                desired_size=num_rollout_workers if provision_nodes and not single_node else 0,
                 disk_size=200,
                 labels={"node-role": "rollout"},
                 subnets=ec2.SubnetSelection(subnets=rollout_subnets),
@@ -694,7 +704,8 @@ class EKSKubeRayStack(Stack):
             # - MAX_EPOCHS: stop after N global steps (entrypoint default 1000).
             "extra_env": [
                 *([{"name": "TRAIN_RUN_ID", "value": train_run_id},
-                   {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if train_run_id and resource_profile == "full" else []),
+                   {"name": "TRAIN_HOLD_AFTER_EXIT", "value": "true"}] if train_run_id and resource_profile != "small-node" else []),
+                *([{"name": "LEARNER_GPUS", "value": str(profile.learner_gpus)}] if single_node else []),
                 *([{"name": "TRAIN_RUN_ID", "value": train_run_id}] if train_run_id and resource_profile == "small-node" else []),
                 *([{"name": "LEARNER_GPUS", "value": "4"},
                    {"name": "MICRO_BATCH_SIZE", "value": str(profile.micro_batch_size)},
@@ -908,7 +919,7 @@ class EKSKubeRayStack(Stack):
                             "template": {
                                 "metadata": {"labels": {"ray-role": "worker"}},
                                 "spec": {
-                                    "nodeSelector": {"node-role": "rollout"},
+                                    "nodeSelector": {"node-role": "learner" if single_node else "rollout"},
                                     "containers": [
                                         {
                                             "name": "ray-worker",

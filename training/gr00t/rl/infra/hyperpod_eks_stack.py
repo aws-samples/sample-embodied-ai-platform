@@ -118,6 +118,8 @@ class HyperPodEKSStack(Stack):
         import re
         if train_run_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", train_run_id):
             raise ValueError("train_run_id must be a safe identifier of at most 80 characters")
+        if resource_profile == resource_profiles.SINGLE_NODE:
+            raise ValueError("resource_profile=single-node is available on the EKS backend only")
         profile = resource_profiles.profile(resource_profile)
         learner_instance_type = learner_instance_type or (
             "ml." + profile.learner_instance_type if resource_profile == "small-node" else "ml.p5.48xlarge")

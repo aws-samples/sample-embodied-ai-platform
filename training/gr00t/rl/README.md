@@ -17,6 +17,7 @@ the system design, training flow, and trade-offs.
 | Deploy compute | [EKS](#eks-and-kuberay) or [HyperPod](#hyperpod-on-eks) |
 | Operate or upgrade a backend | [EKS notes](runbooks/eks.md), [HyperPod notes](runbooks/hyperpod-eks.md), and [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
 | Start with a small fleet | [Small PPO profile](#small-ppo-profile) on EKS or the [minimal HyperPod example](#minimal-hyperpod-example) |
+| Train on one machine | [Single-node PPO profile](#single-node-ppo-profile) (EKS only) |
 | Release the learner during rollout collection (experimental) | [HyperPod](runbooks/on-demand-ppo-learner.md) or [EKS with On-Demand or an existing Capacity Block](runbooks/eks-capacity-block-learner.md); read [when it pays off](runbooks/on-demand-ppo-learner.md#when-it-pays-off) first |
 | Run rollouts and the learner in different Regions | [Cross-region PPO](runbooks/cross-region-ppo.md) (optional; EKS only) |
 | Select or restore a checkpoint | [Checkpoint reference](CHECKPOINTS.md) |
@@ -400,6 +401,41 @@ training. This profile checks the pipeline; it is too small to improve the
 policy. It has run with the four-L4 learner and with the default four-L40S
 learner (two `g6e.8xlarge` rollout nodes, EKS 1.35); check the model's memory
 requirements before changing the learner.
+
+### Single-node PPO profile
+
+Run the learner and the rollout workers on the eight GPUs of one
+`g6e.48xlarge`: four GPUs train the policy and four one-GPU rollout pods
+simulate. Only the learner node group is provisioned; the rollout node group
+stays at zero.
+
+```bash
+./deploy-eks.sh --execute --provision-nodes \
+  --context resource_profile=single-node --context mode=train \
+  --context envs_per_worker=8 --context max_epochs=2 \
+  --context "train_run_id=ppo-single-$(date -u +%Y%m%d-%H%M%S)"
+```
+
+The profile fixes the instance type, four learner ranks and four rollout
+workers, and keeps the full profile's micro-batch size of 32. It supports an
+always-on, On-Demand learner on EKS; it does not combine with a Capacity Block,
+the on-demand learner lifecycle, cross-region PPO, evaluation or HyperPod.
+Release the node and evaluate checkpoints as for any other training run.
+
+Measured on the same workload (32 environments, 65,536 samples per iteration,
+Seoul, On-Demand prices of November 2026, two iterations each):
+
+| Layout | Time per iteration | Cost per iteration |
+|---|---|---|
+| `single-node`: one `g6e.48xlarge`, four learner and four rollout GPUs | 105 minutes | about $65 |
+| `full`: `g6e.48xlarge` learner (eight GPUs) and four `g6e.8xlarge` | 89 minutes | about $88 |
+
+Rollout collection took 32 minutes in both; sharing the machine did not slow
+simulation. The eight-GPU learner shortened the update from 73 to 57 minutes.
+Choose `single-node` for the lowest cost per iteration and one node to obtain;
+choose separate node groups when you need more rollout workers or a larger
+learner than one machine holds. The measured runs applied this pod layout to a
+standard deployment by hand; the profile reproduces that layout.
 
 ### Checkpoint evaluation
 
