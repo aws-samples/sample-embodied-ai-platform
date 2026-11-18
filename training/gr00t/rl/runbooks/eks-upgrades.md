@@ -1,7 +1,7 @@
 # EKS versions and upgrades
 
 Use Kubernetes 1.35 for new EKS-family deployments. The shared version manifest is
-`platform-versions.json`; it pins each minor's add-ons and the KubeRay version.
+[`infra/platform-versions.json`](../infra/platform-versions.json); it pins each minor's add-ons and the KubeRay version.
 Older minors remain available for staged migrations. The evaluation controller
 never upgrades an existing control plane.
 
@@ -37,7 +37,7 @@ managed node group to zero. Retain the existing stack/cluster names, bucket, FSx
 subnet and capacity. Save the deployed template, add-on configuration, Kubernetes
 manifests and the original inputs.
 
-Advance one minor at a time. For each hop, set `KUBERNETES_VERSION` and the matching
+Run the commands below from `training/gr00t/rl/infra`. Advance one minor at a time. For each hop, set `KUBERNETES_VERSION` and the matching
 `EKS_NODE_AMI_RELEASE`, then preview and execute:
 
 ```bash

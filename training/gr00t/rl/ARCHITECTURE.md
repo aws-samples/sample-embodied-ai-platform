@@ -130,7 +130,7 @@ runtime checks verify the actual node and container versions.
 KubeRay's CRDs are bundled unchanged from upstream in a companion Helm chart.
 CDK installs that chart before the operator, whose built-in CRD installation is
 skipped. Both have an explicit lifecycle. Existing unowned CRDs require an
-[inspected migration](infra/EKS-UPGRADES.md), because deleting CRDs also removes
+[inspected migration](runbooks/eks-upgrades.md), because deleting CRDs also removes
 their custom resources. The companion package includes source hashes and license.
 
 The KubeRay operator chart and, on standard EKS, the NVIDIA device plugin chart

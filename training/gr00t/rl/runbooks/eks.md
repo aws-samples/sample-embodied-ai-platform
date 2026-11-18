@@ -19,7 +19,7 @@ EKS inputs for deployment, evaluation and teardown:
 | `NUM_ROLLOUT_WORKERS` | Direct deployment worker count |
 | `EKS_NUM_ROLLOUT_WORKERS` | Evaluation-controller worker count |
 
-Follow [image selection and upgrades](../infra/EKS-UPGRADES.md) when choosing an
+Follow [image selection and upgrades](eks-upgrades.md) when choosing an
 image or changing a minor. Keep Ray and the matched KubeRay operator/CRDs aligned
 with the repository's version declarations.
 

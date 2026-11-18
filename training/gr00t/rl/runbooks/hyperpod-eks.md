@@ -15,7 +15,7 @@ Keep the region, account, VPC, bucket and image digest from setup, plus these pi
 | `KUBERNETES_VERSION` | Preserve the deployed minor on routine updates |
 | `HYPERPOD_AMI_ID` | Regional HyperPod AMI compatible with that minor and Isaac Sim |
 
-Follow [image selection and upgrades](../infra/EKS-UPGRADES.md). Check actual
+Follow [image selection and upgrades](eks-upgrades.md). Check actual
 kubelet/driver versions and simulator execution; supplying an AMI ID does not
 verify its contents. Treat AMI/group replacement and minor upgrades as migrations.
 Existing unowned KubeRay CRDs require the version guide's migration procedure.

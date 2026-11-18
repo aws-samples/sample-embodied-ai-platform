@@ -25,7 +25,7 @@ Evaluate a saved checkpoint: add
     --context mode=eval \\
     --context eval_ckpt=/mnt/fsx/rl-training/results/<run>/checkpoints/global_step_N/actor/model_state_dict/full_weights.pt
 
-Every context key, with its default, is listed in CONTEXT.md. The runbooks
+Every context key, with its default, is listed in README.md in this directory. The runbooks
 under ../runbooks describe the supported deployment procedures.
 """
 import os

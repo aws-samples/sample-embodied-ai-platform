@@ -1,4 +1,4 @@
-# CDK context parameters
+# Deployment settings (CDK context parameters)
 
 `app.py` reads every input as a CDK context key. Pass each one as
 `--context key=value` on the `cdk` command line. The deployment region comes

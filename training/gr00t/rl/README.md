@@ -15,7 +15,7 @@ the system design, training flow, and trade-offs.
 | Understand the platform | [Architecture and backend views](ARCHITECTURE.md#backend-architecture-views) |
 | Prepare dependencies and assets | [Prerequisites](#prerequisites) and [shared image and data](#prepare-the-shared-image-and-data) |
 | Deploy compute | [EKS](#eks-and-kuberay) or [HyperPod](#hyperpod-on-eks) |
-| Operate or upgrade a backend | [EKS notes](runbooks/eks.md), [HyperPod notes](runbooks/hyperpod-eks.md), and [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
+| Operate or upgrade a backend | [EKS notes](runbooks/eks.md), [HyperPod notes](runbooks/hyperpod-eks.md), and [EKS versions and upgrades](runbooks/eks-upgrades.md) |
 | Start with a small fleet | [Small PPO profile](#small-ppo-profile) on EKS or the [minimal HyperPod example](#minimal-hyperpod-example) |
 | Train on one machine | [Single-node PPO profile](#single-node-ppo-profile) (EKS only) |
 | Release the learner during rollout collection (experimental) | [HyperPod](runbooks/on-demand-ppo-learner.md) or [EKS with On-Demand or an existing Capacity Block](runbooks/eks-capacity-block-learner.md); read [when it pays off](runbooks/on-demand-ppo-learner.md#when-it-pays-off) first |
@@ -23,7 +23,7 @@ the system design, training flow, and trade-offs.
 | Select or restore a checkpoint | [Checkpoint reference](CHECKPOINTS.md) |
 | Monitor a run | [CloudWatch dashboard](MONITORING.md#cloudwatch-operator-dashboard) and [TensorBoard](MONITORING.md#tensorboard) |
 | Evaluate and release resources | [Per-stage sweeps](#per-stage-sweeps) and [teardown](#teardown) |
-| Look up a deployment setting | [Context reference](infra/CONTEXT.md) |
+| Look up a deployment setting | [Settings reference](infra/README.md) |
 | Review the sample's security defaults | [Security considerations](ARCHITECTURE.md#security-considerations) |
 | Diagnose a failure | [Troubleshooting](#troubleshooting) |
 
@@ -224,7 +224,7 @@ Use the matching backend workflow. Both consume the shared image and staged data
 
 Use Kubernetes `1.35` for new deployments. Pin a matching AL2023 NVIDIA node
 release after checking its regional availability and driver compatibility.
-See [image selection and upgrades](infra/EKS-UPGRADES.md).
+See [image selection and upgrades](runbooks/eks-upgrades.md).
 
 Export the variables and run the two `deploy-eks.sh` commands shown in step 4
 of the [quick start](#quick-start).
@@ -722,7 +722,7 @@ EKS and HyperPod write to FSx; the DRA exports files to the matching S3 keys.
 |---|---|
 | [`docker/Dockerfile.unified`](docker/Dockerfile.unified) | Shared container image |
 | [`docker/entrypoint-eks.sh`](docker/entrypoint-eks.sh) | EKS/HyperPod runtime and mode selection |
-| [`infra/app.py`](infra/app.py), [`infra/CONTEXT.md`](infra/CONTEXT.md) | CDK backend routing; reference for every context setting |
+| [`infra/app.py`](infra/app.py), [`infra/README.md`](infra/README.md) | CDK backend routing; reference for every context setting |
 | [`infra/artifacts_stack.py`](infra/artifacts_stack.py) | Persistent image/staging pipeline |
 | [`infra/stage-s3-eks.sh`](infra/stage-s3-eks.sh) | Dependency pins, patch application, and S3 staging |
 | [`infra/eval-checkpoint.sh`](infra/eval-checkpoint.sh) | Evaluation lifecycle and per-stage metrics |
@@ -730,7 +730,7 @@ EKS and HyperPod write to FSx; the DRA exports files to the matching S3 keys.
 | [`infra/assets/`](infra/assets/README.md) | Vendored Helm chart archives with checksums and licenses |
 | [`docker/on_demand/`](docker/on_demand/) | On-demand learner controller, cross-region coordinator and deadline guard |
 | [`scripts/`](scripts/) | Local image build, recovery monitor and CloudWatch collector |
-| [`runbooks/`](runbooks/) | [EKS](runbooks/eks.md), [HyperPod](runbooks/hyperpod-eks.md), [on-demand learner](runbooks/on-demand-ppo-learner.md), [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md), [cross-region PPO](runbooks/cross-region-ppo.md); see also [EKS versions and upgrades](infra/EKS-UPGRADES.md) |
+| [`runbooks/`](runbooks/) | [EKS](runbooks/eks.md), [HyperPod](runbooks/hyperpod-eks.md), [on-demand learner](runbooks/on-demand-ppo-learner.md), [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md), [cross-region PPO](runbooks/cross-region-ppo.md), [EKS versions and upgrades](runbooks/eks-upgrades.md) |
 
 The repository supplies a configuration overlay. Staging clones the complete
 pinned upstream workflow tree before applying it; its simulation, policy,
