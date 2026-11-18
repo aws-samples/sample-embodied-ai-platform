@@ -167,7 +167,7 @@ class EKSKubeRayStack(Stack):
             if on_demand or cross_region_role or capacity_reservation_id:
                 raise ValueError("single-node supports an always-on, On-Demand learner in one Region")
             if learner_instance_type != profile.learner_instance_type or num_rollout_workers != profile.rollout_workers:
-                raise ValueError("single-node requires one g6e.48xlarge and four rollout workers")
+                raise ValueError("single-node requires one g6e.48xlarge or g7e.48xlarge and four rollout workers")
 
         # This stack consumes an image and never builds one, so image_uri is
         # required and should be a digest. There is no ':latest' fallback: a mutable

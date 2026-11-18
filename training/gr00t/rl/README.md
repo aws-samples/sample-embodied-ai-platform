@@ -420,8 +420,10 @@ stays at zero.
   --context "train_run_id=ppo-single-$(date -u +%Y%m%d-%H%M%S)"
 ```
 
-The profile fixes the instance type, four learner ranks and four rollout
-workers, and keeps the full profile's micro-batch size of 32. It supports an
+The profile fixes four learner ranks and four rollout workers, and keeps the
+full profile's micro-batch size of 32. It defaults to `g6e.48xlarge`;
+`--context learner_instance_type=g7e.48xlarge` selects eight RTX PRO 6000 GPUs
+with the same pod layout. It supports an
 always-on, On-Demand learner on EKS; it does not combine with a Capacity Block,
 the on-demand learner lifecycle, cross-region PPO, evaluation or HyperPod.
 Release the node and evaluate checkpoints as for any other training run.
