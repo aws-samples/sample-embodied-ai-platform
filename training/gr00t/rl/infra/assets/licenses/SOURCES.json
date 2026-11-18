@@ -10,5 +10,17 @@
   "nvidia-device-plugin-THIRD_PARTY_NOTICES.md": {
     "source_url": "https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/1b826acc6af3079d8923bac395c3124b8861a9a6/THIRD_PARTY_NOTICES.md",
     "sha256": "bebed55031f98e3c93852cacd3e5741c1b1231203db6e93df10e47bce89db8c1"
+  },
+  "LICENSE.BSD": {
+    "extracted_from": "nvidia-device-plugin-THIRD_PARTY_NOTICES.md",
+    "section": "github.com/cyphar/filepath-securejoin, LICENSE.BSD",
+    "note": "Text of the license file that the notice's embedded COPYING.md links to; copied from the same notice so the relative link resolves.",
+    "sha256": "26be8a79415737dfe8edf1be62e71afeb8c770ed5a5605a06270d5701830f47c"
+  },
+  "LICENSE.MPL-2.0": {
+    "extracted_from": "nvidia-device-plugin-THIRD_PARTY_NOTICES.md",
+    "section": "github.com/cyphar/filepath-securejoin, LICENSE.MPL-2.0",
+    "note": "Text of the license file that the notice's embedded COPYING.md links to; copied from the same notice so the relative link resolves.",
+    "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
   }
 }
