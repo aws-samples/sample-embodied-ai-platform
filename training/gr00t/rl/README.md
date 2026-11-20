@@ -132,6 +132,9 @@ or use [HyperPod](#hyperpod-on-eks).
   require subnets in at least two availability zones. Choose subnets that support
   the required services and instance types.
 - An S3 data bucket in the same region as ECR, the VPC, and FSx.
+- A Region where AWS CodeBuild supports Linux container builds, because the
+  image and staged data are prepared there. Not every Region does; the
+  artifacts stack fails at deployment if the Region lacks it.
 
 For G-family EKS nodes, check **Running On-Demand G and VT instances**
 (`L-DB2E81BA`). Eight `g6e.8xlarge` nodes need 256 vCPUs; include a G-family
@@ -431,7 +434,9 @@ stays at zero.
 The profile fixes four learner ranks and four rollout workers, and keeps the
 full profile's micro-batch size of 32. It defaults to `g6e.48xlarge`;
 `--context learner_instance_type=g7e.48xlarge` selects eight RTX PRO 6000 GPUs
-with the same pod layout. It supports an
+with the same pod layout. That instance type has not been run with this
+profile: we could not obtain one. A two-GPU `g7e.12xlarge` ran the same pod
+layout at a quarter of the workload on a Spot node. It supports an
 always-on learner on EKS, On-Demand or Spot; it does not combine with a Capacity Block,
 the on-demand learner lifecycle, cross-region PPO, evaluation or HyperPod.
 Release the node and evaluate checkpoints as for any other training run.
