@@ -106,8 +106,8 @@ _raw_backend = app.node.try_get_context("compute_backend")
 compute_backend = _raw_backend or "eks"
 learner_capacity_mode = app.node.try_get_context("learner_capacity_mode")
 if learner_capacity_mode is not None and (
-        compute_backend != "eks" or learner_capacity_mode not in ("on-demand", "capacity-block")):
-    raise SystemExit("learner_capacity_mode requires compute_backend=eks and on-demand or capacity-block")
+        compute_backend != "eks" or learner_capacity_mode not in ("on-demand", "capacity-block", "spot")):
+    raise SystemExit("learner_capacity_mode requires compute_backend=eks and on-demand, capacity-block or spot")
 cross_region_role = app.node.try_get_context("cross_region_role")
 if cross_region_role is not None and (
         compute_backend != "eks" or cross_region_role not in ("rollout", "learner")):

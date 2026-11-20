@@ -370,6 +370,14 @@ both `learner_instance_type=p5.48xlarge` and an existing
 `capacity_reservation_id`; deployment does not purchase one. The wrapper checks
 the learner's GPUs, CPU and memory against the profile, not its availability.
 
+`--context learner_capacity_mode=spot` requests the learner node as a Spot
+Instance, which can be available and cheaper when On-Demand capacity is not.
+EC2 can reclaim a Spot node with a two-minute notice; training then stops and
+the run reports `TRAINING_RECOVERY_REQUIRED` when its pod returns, so resume it
+from the last exported checkpoint. Use Spot for short runs and save
+checkpoints often. It applies to always-on training only; rollout nodes stay
+On-Demand, and the account needs Spot quota for the learner's vCPUs.
+
 The experimental [EKS learner lifecycle](runbooks/eks-capacity-block-learner.md)
 releases the learner between updates, on On-Demand capacity or an existing
 Capacity Block. It has run two PPO rounds across two Regions on standard EKS
@@ -424,7 +432,7 @@ The profile fixes four learner ranks and four rollout workers, and keeps the
 full profile's micro-batch size of 32. It defaults to `g6e.48xlarge`;
 `--context learner_instance_type=g7e.48xlarge` selects eight RTX PRO 6000 GPUs
 with the same pod layout. It supports an
-always-on, On-Demand learner on EKS; it does not combine with a Capacity Block,
+always-on learner on EKS, On-Demand or Spot; it does not combine with a Capacity Block,
 the on-demand learner lifecycle, cross-region PPO, evaluation or HyperPod.
 Release the node and evaluate checkpoints as for any other training run.
 

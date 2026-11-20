@@ -92,10 +92,13 @@ def settings(argv=None, environment=None):
     if lifecycle not in ("always-on", "on-demand"):
         raise ValueError("learner_lifecycle must be always-on or on-demand")
     capacity_mode = context.get("learner_capacity_mode")
-    if capacity_mode not in (None, "on-demand", "capacity-block"):
-        raise ValueError("learner_capacity_mode must be on-demand or capacity-block")
+    if capacity_mode not in (None, "on-demand", "capacity-block", "spot"):
+        raise ValueError("learner_capacity_mode must be on-demand, capacity-block or spot")
     reservation = context.get("capacity_reservation_id")
     capacity_mode = capacity_mode or ("capacity-block" if reservation else "on-demand")
+    if capacity_mode == "spot" and (mode != "train" or lifecycle != "always-on" or reservation):
+        raise ValueError("learner_capacity_mode=spot applies to always-on training without a capacity reservation; "
+                         "unset it for evaluation")
     if capacity_mode == "on-demand" and reservation:
         raise ValueError("learner_capacity_mode=on-demand conflicts with capacity_reservation_id")
     if capacity_mode == "capacity-block" and mode == "train" and not reservation:

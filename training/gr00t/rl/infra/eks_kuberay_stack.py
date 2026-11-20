@@ -122,10 +122,16 @@ class EKSKubeRayStack(Stack):
                 raise ValueError("A rollout-only deployment must not specify a learner Capacity Block")
         elif cross_region_peer_bucket is not None or cross_region_peer_prefix is not None:
             raise ValueError("Peer permissions require an explicit cross_region_role")
-        if learner_capacity_mode not in (None, "on-demand", "capacity-block"):
-            raise ValueError("learner_capacity_mode must be on-demand or capacity-block")
+        if learner_capacity_mode not in (None, "on-demand", "capacity-block", "spot"):
+            raise ValueError("learner_capacity_mode must be on-demand, capacity-block or spot")
         learner_capacity_mode = learner_capacity_mode or (
             "capacity-block" if capacity_reservation_id else "on-demand")
+        # Spot: the learner node group requests Spot capacity, which EC2 can reclaim
+        # with a two-minute notice. The rollout group stays On-Demand.
+        if learner_capacity_mode == "spot" and (
+                is_eval or on_demand or cross_region_role or capacity_reservation_id):
+            raise ValueError("learner_capacity_mode=spot applies to always-on training in one Region "
+                             "without a capacity reservation; unset it for evaluation")
         if learner_capacity_mode == "on-demand" and capacity_reservation_id:
             raise ValueError("learner_capacity_mode=on-demand conflicts with capacity_reservation_id")
         if (learner_capacity_mode == "capacity-block" and not capacity_reservation_id
@@ -394,6 +400,8 @@ class EKSKubeRayStack(Stack):
                 disk_size=200,
                 labels={"node-role": "learner"},
                 subnets=ec2.SubnetSelection(subnets=[fsx_subnet]),
+                capacity_type=(eks.CapacityType.SPOT if learner_capacity_mode == "spot"
+                               else eks.CapacityType.ON_DEMAND),
             )
 
         # Eval-learner subnet selection. Unset keeps the group on the FSx subnet.

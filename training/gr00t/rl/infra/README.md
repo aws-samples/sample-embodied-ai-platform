@@ -49,7 +49,7 @@ accounts that do not have one; read its `VpcId` output and pass it as `vpc_id`.
 | `rollout_subnet_ids` | Comma-separated private subnet IDs for the rollout nodes only, to use GPU capacity in another Availability Zone. The learner and FSx stay in the FSx subnet. | FSx subnet |
 | `eval_learner_subnet_ids` | EKS only. Comma-separated private subnet IDs for the evaluation head node. Usually set to the same subnet as `rollout_subnet_ids`. | FSx subnet |
 | `capacity_reservation_id` | EKS only. Capacity Block reservation for the learner node group. | none (On-Demand learner) |
-| `learner_capacity_mode` | EKS only. `on-demand` or `capacity-block`. `on-demand` cannot be combined with `capacity_reservation_id`. | `capacity-block` if a reservation is set, otherwise `on-demand` |
+| `learner_capacity_mode` | EKS only. `on-demand`, `capacity-block` or `spot`. `on-demand` and `spot` cannot be combined with `capacity_reservation_id`. `spot` requests Spot capacity for the learner node group in always-on training; EC2 can reclaim it with a two-minute notice, so use it for short runs. | `capacity-block` if a reservation is set, otherwise `on-demand` |
 | `enable_cloudwatch_logs` | `false`, `0` or `no` disables Container Insights and pod log shipping to CloudWatch. | on |
 
 ## HyperPod
