@@ -34,6 +34,8 @@ This repository is organized into modular components. Each component has its own
 
 ## Security
 
+This sample uses an Isaac Lab version affected by CVE-2026-65141 (code execution through crafted config strings). Do not run it with untrusted configs, or upgrade to Isaac Lab v3.0.0.
+
 Review and run security scans before production use. See:
 - Each component and its own security considerations and best practices.
 - [CONTRIBUTING](CONTRIBUTING.md)
