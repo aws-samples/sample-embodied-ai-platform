@@ -109,7 +109,7 @@ def stop_phase(store, *, grace_seconds=5):
         os.killpg(pid, signal.SIGTERM)
         until = time.monotonic() + grace_seconds
         while process_identity(pid) == record["start_ticks"] and time.monotonic() < until:
-            time.sleep(0.1)
+            time.sleep(0.1)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
         if process_identity(pid) == record["start_ticks"]:
             os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -129,7 +129,7 @@ class SubprocessPhases:
         command = [executable, "-m", "on_demand.phase", "--run-directory", str(self.store.root),
                    "--phase", phase, "--version", str(version), "--attempt", str(attempt)]
         with (logs / f"{phase}-{version:08d}-{attempt.name}.log").open("ab") as log:
-            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit
             replace_json(self.store.root / "phase-process.json",
                          {"pid": process.pid, "start_ticks": process_identity(process.pid),
                           "phase": phase, "version": version, "attempt": attempt.name})

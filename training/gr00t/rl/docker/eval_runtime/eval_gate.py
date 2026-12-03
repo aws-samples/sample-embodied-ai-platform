@@ -20,7 +20,7 @@ def wait_for_start(path, run_id, stage, timeout):
         if signal.get("run_id") == run_id and type(signal.get("stage")) is int and signal["stage"] == stage:
             print("Evaluation start authorized by the capacity controller.", flush=True)
             return
-        time.sleep(1)
+        time.sleep(1)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
     raise TimeoutError("evaluation start gate expired before the fleet became ready")
 
 

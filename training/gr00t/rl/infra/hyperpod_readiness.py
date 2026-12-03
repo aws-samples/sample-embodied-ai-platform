@@ -23,7 +23,7 @@ def run_json(argv, timeout=45, environment=None):
     env = {**(os.environ if environment is None else environment),
            "AWS_MAX_ATTEMPTS": "2", "AWS_RETRY_MODE": "standard", "AWS_PAGER": ""}
     try:
-        proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=max(0.1, min(45, timeout)))
+        proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=max(0.1, min(45, timeout)))  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit
     except subprocess.TimeoutExpired as exc:
         raise TransientApiError(f"API command timed out: {argv[:3]}") from exc
     if proc.returncode:

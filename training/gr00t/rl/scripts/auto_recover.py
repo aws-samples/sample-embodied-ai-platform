@@ -97,6 +97,8 @@ class Kubernetes:
     def call(self, *args, input=None, timeout=90):
         rest = "0" if args[0] == "exec" else "20s"
         command = ["kubectl", "--request-timeout=" + rest, "-n", self.namespace, *args]
+        # Argument list, no shell.
+        # nosemgrep: dangerous-subprocess-use-audit
         return subprocess.run(command, input=input, text=True, capture_output=True,
                               check=True, timeout=timeout).stdout
 

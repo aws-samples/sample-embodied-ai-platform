@@ -184,11 +184,11 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="eks-deploy-") as directory:
         if outputs:
             kubeconfig = Path(directory) / "kubeconfig"
-            subprocess.run(eks_preflight.configure_kubectl(a, outputs, kubeconfig), env=a.env, check=True, timeout=45)
+            subprocess.run(eks_preflight.configure_kubectl(a, outputs, kubeconfig), env=a.env, check=True, timeout=45)  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit
             eks_preflight.crd_ownership(kubeconfig, a.env)
         elif a.upgrade:
             raise RuntimeError("--upgrade requires an existing owned stack")
-        subprocess.run(command, cwd=INFRA, env=a.env, check=True)
+        subprocess.run(command, cwd=INFRA, env=a.env, check=True)  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit
         if a.provision_nodes:
             # An unchanged template size is not re-applied by the stack update, and
             # pods created from an earlier RayCluster spec are never replaced.

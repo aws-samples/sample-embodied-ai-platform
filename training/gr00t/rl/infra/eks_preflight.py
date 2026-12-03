@@ -129,7 +129,7 @@ def configure_kubectl(a, outputs, destination):
 def crd_ownership(kubeconfig, environment):
     args = ["kubectl", "--kubeconfig", str(kubeconfig), "--request-timeout=20s",
             "get", "crd", *CRDS, "--ignore-not-found", "-o", "json"]
-    result = subprocess.run(args, env=environment, text=True, capture_output=True, timeout=30)
+    result = subprocess.run(args, env=environment, text=True, capture_output=True, timeout=30)  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit
     if result.returncode:
         raise RuntimeError(f"Cannot verify KubeRay CRD ownership: {result.stderr}")
     for resource in json.loads(result.stdout.strip() or '{"items": []}').get("items", []):
@@ -168,7 +168,7 @@ def main():
     if outputs:
         with tempfile.TemporaryDirectory(prefix="eks-existing-preflight-") as directory:
             path = Path(directory) / "kubeconfig"
-            subprocess.run(configure_kubectl(a, outputs, path), env=env, check=True, timeout=45)
+            subprocess.run(configure_kubectl(a, outputs, path), env=env, check=True, timeout=45)  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit, dangerous-subprocess-use-tainted-env-args
             crd_ownership(path, env)
         print("Existing foundation pins and CRD ownership verified.")
     else:

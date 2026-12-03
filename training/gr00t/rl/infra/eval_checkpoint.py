@@ -196,7 +196,7 @@ def deploy_command(a):
 
 def save_state(path, state):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=path.name+".", delete=False) as stream:
-        temporary = Path(stream.name)
+        temporary = Path(stream.name)  # flushed and synced before the rename below. nosemgrep: tempfile-without-flush
         try:
             json.dump(state, stream)
             stream.flush()
@@ -250,6 +250,8 @@ def command(a, argv, deadline, *, capture=False, state_path=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("evaluation deadline exceeded")
+    # Argument list, no shell.
+    # nosemgrep: dangerous-subprocess-use-audit
     with subprocess.Popen(argv, cwd=INFRA, env=a.env, start_new_session=True,
                           stdout=subprocess.PIPE if capture else None, text=True) as proc:
         try:
@@ -320,7 +322,7 @@ def resize(a, aws, name, desired, deadline):
         except ClientError as exc:
             if exc.response["Error"]["Code"] != "ResourceInUseException":
                 raise
-            time.sleep(5)
+            time.sleep(5)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
     else:
         raise TimeoutError(f"nodegroup {name} remained busy")
     while time.monotonic() < deadline:
@@ -329,7 +331,7 @@ def resize(a, aws, name, desired, deadline):
             return
         if progress["status"] in ("Failed", "Cancelled"):
             raise RuntimeError(f"nodegroup update failed: {progress}")
-        time.sleep(5)
+        time.sleep(5)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
     raise TimeoutError(f"nodegroup {name} update exceeded deadline")
 
 
@@ -349,7 +351,7 @@ def cleanup(a, aws, deadline=None):
                 raise
         if not status.endswith("_IN_PROGRESS"):
             break
-        time.sleep(10)
+        time.sleep(10)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
     else:
         raise TimeoutError("CloudFormation still in progress; capacity release not confirmed")
     if a.backend == "hyperpod-eks":
@@ -362,7 +364,7 @@ def cleanup(a, aws, deadline=None):
             if (not deletion_requested and status != "Deleting") or status == "Failed":
                 aws["sagemaker"].delete_cluster(ClusterName=HP_CLUSTER)
                 deletion_requested = True
-            time.sleep(10)
+            time.sleep(10)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
     else:
         groups = nodegroups(a, aws)
         instance_ids = set()
@@ -387,7 +389,7 @@ def cleanup(a, aws, deadline=None):
                 if all(i["State"]["Name"] == "terminated" for r in reservations for i in r["Instances"]):
                     print("Eval nodegroups are empty; observed instances terminated. EKS/FSx retained.", flush=True)
                     return
-            time.sleep(10)
+            time.sleep(10)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
     raise TimeoutError("capacity release not confirmed before teardown deadline")
 
 
@@ -523,12 +525,14 @@ def retry_transient(operation, deadline):
                 raise
         if time.monotonic() + 5 >= deadline:
             raise TimeoutError("transient API failures persisted until the deadline")
-        time.sleep(5)
+        time.sleep(5)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
 
 
 def tool_preflight(a):
     # cdk.json synthesizes with python3 from PATH, which can differ from the
     # interpreter used to invoke this controller directly.
+    # Argument list, no shell.
+    # nosemgrep: dangerous-subprocess-use-audit
     subprocess.run(["python3", str(INFRA / "runbook_preflight.py"),
                     *(["--hyperpod"] if a.backend == "hyperpod-eks" else [])],
                    env=a.env, check=True, timeout=150)
@@ -672,6 +676,8 @@ def interrupted(signum, frame):
 
 def arm_watchdog(state_path):
     with (state_path.parent / "watchdog.log").open("w") as log:
+        # Argument list, no shell.
+        # nosemgrep: dangerous-subprocess-use-audit
         process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--watchdog", str(state_path)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -681,7 +687,7 @@ def arm_watchdog(state_path):
         if process.poll() is not None or time.monotonic() >= until:
             update_state(state_path, cancelled=True)
             raise RuntimeError("Watchdog did not acknowledge readiness; no deployment was started")
-        time.sleep(.1)
+        time.sleep(.1)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
 
 
 def execute(a):
@@ -768,7 +774,7 @@ def execute(a):
                         raise RuntimeError(doc["error"])
                     results.append(doc)
                     break
-                time.sleep(10)
+                time.sleep(10)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
             else:
                 raise TimeoutError(f"stage {stage} exceeded its deadline")
         report(a, results)

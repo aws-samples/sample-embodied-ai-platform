@@ -178,8 +178,8 @@ def watchdog(run_directory, token):
                     if time.monotonic() >= control.budget.cleanup():
                         print(f"Watchdog could not confirm release: {exc}", flush=True)
                         return 1
-                    time.sleep(1)
-        time.sleep(0.5)
+                    time.sleep(1)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
+        time.sleep(0.5)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
 
 
 def arm_watchdog(store):
@@ -205,7 +205,7 @@ def arm_watchdog(store):
                     and value.get("pgid") == process.pid
                     and os.getpgid(value["pid"]) == process.pid):
                 return process
-        time.sleep(0.1)
+        time.sleep(0.1)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
     os.killpg(process.pid, signal.SIGTERM)
     raise TimeoutError("Deadline watchdog did not arm")
 

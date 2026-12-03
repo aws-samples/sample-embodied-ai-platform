@@ -108,7 +108,7 @@ def publish(s3, bucket, owner, req, doc):
         except ClientError as exc:
             status = exc.response["ResponseMetadata"]["HTTPStatusCode"]
             if status == 409 and attempt == 0:
-                time.sleep(1)
+                time.sleep(1)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
                 continue
             if status != 412:
                 raise

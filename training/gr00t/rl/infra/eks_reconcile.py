@@ -74,7 +74,7 @@ def release(a, aws):
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Node release was not confirmed within {a.release_timeout}s; still present: "
                                + "; ".join(active) + ". Repeat --release-nodes --execute to check again.")
-        time.sleep(10)
+        time.sleep(10)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
 
 
 def intended_sizes(a, aws):
@@ -122,7 +122,7 @@ def reconcile_sizes(a, aws, timeout=SIZE_TIMEOUT):
 
 def kubectl(kubeconfig, environment, *args):
     command = ["kubectl", "--kubeconfig", str(kubeconfig), "--request-timeout=20s", "-n", NAMESPACE, *args]
-    result = subprocess.run(command, env=environment, text=True, capture_output=True, timeout=30)
+    result = subprocess.run(command, env=environment, text=True, capture_output=True, timeout=30)  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit
     if result.returncode:
         raise RuntimeError(f"kubectl {args[0]} failed: {result.stderr.strip()}")
     return result.stdout
@@ -218,7 +218,7 @@ def reconcile_pods(kubeconfig, environment, timeout=POD_TIMEOUT):
             problem = f"RayCluster pods could not be checked: {exc}"
         if time.monotonic() >= deadline:
             raise RuntimeError(f"{problem} (after {timeout}s)")
-        time.sleep(5)
+        time.sleep(5)  # intentional poll or retry interval. nosemgrep: arbitrary-sleep
 
 
 def after_provision(a, aws, kubeconfig):
@@ -226,5 +226,5 @@ def after_provision(a, aws, kubeconfig):
     reconcile_sizes(a, aws)
     # A first deployment had no outputs to read before the stack existed.
     outputs = owned(a, aws)
-    subprocess.run(eks_preflight.configure_kubectl(a, outputs, kubeconfig), env=a.env, check=True, timeout=45)
+    subprocess.run(eks_preflight.configure_kubectl(a, outputs, kubeconfig), env=a.env, check=True, timeout=45)  # argument list, no shell. nosemgrep: dangerous-subprocess-use-audit
     reconcile_pods(kubeconfig, a.env)
