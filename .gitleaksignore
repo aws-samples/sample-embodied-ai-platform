@@ -1,0 +1,8 @@
+# Reviewed false positive: line 16 is the SHA-256 checksum of a public Helm chart
+# file (charts/node-feature-discovery/crds/nfd-api-crds.yaml) in a checksum
+# manifest, not a credential. The "api" in the file name triggers the rule.
+# The three entries cover the scanner's commit, this repository's commit and a
+# scan without git history.
+8fa6e8f0475833b041135a119a1b7df6f7ebdd1e:training/gr00t/rl/infra/assets/nvidia-device-plugin-0.20.0.json:generic-api-key:16
+ce81b4fa07a4b4a27eee73693d4c288a4f78de81:training/gr00t/rl/infra/assets/nvidia-device-plugin-0.20.0.json:generic-api-key:16
+training/gr00t/rl/infra/assets/nvidia-device-plugin-0.20.0.json:generic-api-key:16
