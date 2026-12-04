@@ -1,0 +1,31 @@
+{
+  "name": "kuberay-operator",
+  "version": "1.2.2",
+  "source_url": "https://github.com/ray-project/kuberay-helm/releases/download/kuberay-operator-1.2.2/kuberay-operator-1.2.2.tgz",
+  "source_sha256": "c416e188261e4b948f327ffd20896f0d464f630993193af4993ba70a27d94d7c",
+  "archive_sha256": "78eda936a78e687cb67ed3b90a47aedac63e9e5626d90eca61d72635899036de",
+  "format": "zip; upstream chart directory removed; file contents unchanged",
+  "members": {
+    ".helmignore": "6a475186ccbaa9a0a4de5e96a5cb6ddcf9fad0d76bc38e04470ac84445b21a16",
+    "Chart.yaml": "04d8523e781c51ac85a0c4969095ee238856a51fc14a3620b5b4020c3ca3b6b8",
+    "README.md": "dd94eb11f221a81c69e278700d78ef10607a68d2dc2eb6a98ad519d8bbbc0574",
+    "crds/ray.io_rayclusters.yaml": "c862cd6305a2b0896e3d96731bf3b0cd2fb0fc029e36175f11b0d22bd47a7cc5",
+    "crds/ray.io_rayjobs.yaml": "63522a8639b0b00ddd9b02a1a6c2d023a1fce800c6ca2fb5574812ce979b42e3",
+    "crds/ray.io_rayservices.yaml": "448323e04c0c84db5e6c6ba3530cce759d8e51f8c9e2bed533442313102226e2",
+    "templates/_helpers.tpl": "3af3acbef892f302f8dcbcbeab96a621c62bb638565a96f55bb569654985f08a",
+    "templates/deployment.yaml": "fbef8bf721994070443a826589a7cca83a7380efd1d157bff2fe865d5993bba0",
+    "templates/leader_election_role.yaml": "6bdce22526c9dbf5ff4d0d3db3d9c497e7c3b86d63315c0b67993297b07435b9",
+    "templates/leader_election_role_binding.yaml": "f36c00d6d463ac0b4fef6004beb6a7e1ce99cc811664fd501e080fa10a2ac7d1",
+    "templates/multiple_namespaces_role.yaml": "3c75c8b2e9dbffc12159a377f435fcc21c2a16ac40b32977c5fee55e0477fc98",
+    "templates/multiple_namespaces_rolebinding.yaml": "96737ac49f0a85f1f85e30fc372da7f843ac16ea95d2de6777cde1d61f2a5974",
+    "templates/ray_rayjob_editor_role.yaml": "e7e1039d7b5bccea472d3da03f4685fb4bc84c2401dd5ef245005bf8823e08b1",
+    "templates/ray_rayjob_viewer_role.yaml": "e7f6437c6f8ac88f5e916d610d968b7953a8630b46e4d90d4c7cb115196ceda6",
+    "templates/ray_rayservice_editor_role.yaml": "aa87a4b29716ffa54be0137c7eeb9d5a5304e9799de3c75fce72671afc67936d",
+    "templates/ray_rayservice_viewer_role.yaml": "1403918a987d34d845245464a55095a1cfce1e386a01904590ced1061a94874d",
+    "templates/role.yaml": "a895f17d0024a69a2fda09fe170c292488248e4d1297630a233dd703fdb3445a",
+    "templates/rolebinding.yaml": "5dd9823e9e3d2b0170edf0da4e04ab15bc5ce6924a09753ad8aa389e86237939",
+    "templates/service.yaml": "026f9889f06316beaa60c470c9259b234face41cd27441d161a02642a1fde954",
+    "templates/serviceaccount.yaml": "49bc9b968896e5fa6e72d9462304913ecca500877ac7b916edeadb3d28b8d07a",
+    "values.yaml": "56e6557e82c572fb2f0bdded60dc0ad92058f593e6e26324d55ba343909b2e39"
+  }
+}

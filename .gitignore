@@ -54,7 +54,11 @@ CATKIN_IGNORE
 # credentials
 .env
 
-# AWS CDK
+# AWS CDK (repo-wide)
+cdk.out/
+cdk.context.json
+__pycache__/
+*.pyc
 training/**/infra/cdk.out/*
 training/**/infra/cdk.context.json
 workstation/cdk.out/*
@@ -73,4 +77,6 @@ workstation/cdk.out/*
 # agents settings
 .mcp.json
 CLAUDE.md
-.planning
+.planningworkstation/cdk.context.json
+workstation/cdk.context.json
+.planning/

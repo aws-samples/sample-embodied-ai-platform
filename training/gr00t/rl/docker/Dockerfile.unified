@@ -1,0 +1,117 @@
+# Unified GR00T RL Training Container
+# Shared by standard EKS and HyperPod EKS.
+# Contains: Isaac Sim + RLinf + GR00T + Ray + torch 2.8 + flash-attn
+# Based on the i4h-workflows Rheo Dockerfile (workflows/rheo/docker/Dockerfile.x86)
+#
+# Build requirements:
+#   - CodeBuild X2_LARGE (72 vCPU, 145 GB RAM, 824 GB disk) — no GPU needed
+#   - Internet access for PyPI, GitHub Releases, and nvcr.io (public, no auth needed)
+FROM nvcr.io/nvidia/isaac-sim:5.1.0
+
+USER root
+
+# System dependencies
+RUN mkdir -p /var/lib/apt/lists/partial \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+    git git-lfs cmake sudo curl wget \
+    && rm -rf /var/lib/apt/lists/*
+
+# Upgrade PyTorch to 2.8.0 (Isaac Sim ships 2.7.0, but flash-attn 2.8.3 needs 2.8.0 ABI)
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-build-isolation --use-pep517 \
+    torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0
+
+# flash-attn 2.8.3 via pre-built wheel (no compilation, no GPU requirement)
+# Wheel: cu12 + torch 2.8 + CXX11 ABI TRUE + Python 3.11 + linux x86_64
+# Source: https://github.com/Dao-AILab/flash-attention/releases/tag/v2.8.3
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir \
+    "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp311-cp311-linux_x86_64.whl"
+
+# Shared with the EKS RayCluster declarations; use --ignore-installed for Isaac Sim.
+COPY runtime-versions.json /opt/gr00t-runtime-versions.json
+RUN /isaac-sim/python.sh -c "import json,subprocess,sys; v=json.load(open('/opt/gr00t-runtime-versions.json'))['ray']; subprocess.check_call([sys.executable,'-m','pip','install','--no-cache-dir','--ignore-installed','ray[default]=='+v])"
+
+# GR00T + RLinf dependencies (pinned to match i4h-workflows v0.5.0)
+COPY requirements-unified.txt /tmp/requirements-unified.txt
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir -r /tmp/requirements-unified.txt
+
+# Remove Isaac Sim's prebundled torch to prevent version conflicts at runtime.
+# Isaac Sim bundles old torch/functorch/typing_extensions in extension directories that
+# shadow pip-installed packages on the Python path.
+RUN rm -rf /isaac-sim/exts/omni.isaac.ml_archive/pip_prebundle/torch* \
+           /isaac-sim/exts/omni.isaac.ml_archive/pip_prebundle/functorch* \
+           /isaac-sim/exts/omni.isaac.ml_archive/pip_prebundle/typing_extensions* \
+           /isaac-sim/exts/omni.pip.cloud/pip_prebundle/typing_extensions*
+
+# Import verification: fail the build if any critical import breaks
+RUN /isaac-sim/python.sh -c "\
+import torch; \
+assert torch.__version__.startswith('2.8'), f'Expected torch 2.8.x, got {torch.__version__}'; \
+import flash_attn; \
+assert flash_attn.__version__ == '2.8.3', f'Expected flash_attn 2.8.3, got {flash_attn.__version__}'; \
+import ray; \
+import json; \
+assert ray.__version__ == json.load(open('/opt/gr00t-runtime-versions.json'))['ray'], f'Unexpected Ray version: {ray.__version__}'; \
+from transformers import AutoModelForVision2Seq; \
+print(f'VERIFIED: torch={torch.__version__}, flash_attn={flash_attn.__version__}, ray={ray.__version__}, transformers OK') \
+"
+
+# IsaacLab (required by rlinf_ext env workers for isaaclab.app.AppLauncher)
+# Clone at specific commit and install editable into Isaac Sim's Python environment.
+# Install with --no-deps to avoid dependency resolver conflicts, then add
+# runtime deps (flatdict, prettytable, toml) that IsaacLab imports directly.
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir setuptools flatdict prettytable toml
+RUN git clone https://github.com/isaac-sim/IsaacLab.git /opt/IsaacLab \
+    && cd /opt/IsaacLab && git checkout 941ebdf4a \
+    && ln -s /isaac-sim /opt/IsaacLab/_isaac_sim \
+    && for DIR in /opt/IsaacLab/source/isaaclab*/; do \
+         /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps -e "$DIR"; \
+       done \
+    && /isaac-sim/python.sh -c "import isaaclab; print(f'IsaacLab installed: {isaaclab.__file__}')"
+
+# IsaacLab-Arena (required for isaaclab_arena_g1 task module used in assemble_trocar)
+# pin (pinocchio) is needed by isaaclab_arena_g1.g1_env.robot_model
+# Force numpy==1.26.4 after pinocchio install to prevent numpy 2.x upgrade
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir pin \
+    && /isaac-sim/python.sh -m pip install --no-cache-dir numpy==1.26.4
+RUN git clone https://github.com/isaac-sim/IsaacLab-Arena.git /opt/IsaacLab-Arena \
+    && cd /opt/IsaacLab-Arena && git checkout dba099565 \
+    && /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps -e /opt/IsaacLab-Arena \
+    && /isaac-sim/python.sh -c "import isaaclab_arena_g1; print(f'IsaacLab-Arena installed: {isaaclab_arena_g1.__file__}')"
+
+# lightwheel-sdk is imported at module level by IsaacLab-Arena's object_library.py
+# (`from lightwheel_sdk.loader import object_loader`), which Arena's asset
+# registration loads on any teleop or environment import. Arena is installed with
+# --no-deps above, so this dependency must be installed explicitly or the trocar
+# environment worker fails with `ModuleNotFoundError: No module named 'lightwheel_sdk'`.
+# The SDK is Apache-2.0 and public on PyPI. The version is pinned for repeatable builds.
+#
+# Runtime egress the trocar environment needs. Neither endpoint requires
+# credentials, but both must be reachable, so allow-list them on restricted networks:
+#   * omniverse-content-production.s3-us-west-2.amazonaws.com: the trocar scene and
+#     prop USD assets (workflows/.../simulation/assets/assets.py ASSET_PATH, CC-BY-NC-4.0).
+#   * api.lightwheel.net and api-s3-assets.lightwheel.net: Arena's generic object
+#     library calls object_loader.acquire_by_registry() at import time
+#     (POST /floorplan/v1/registry/get-object, then a signed download). The trocar
+#     task imports teleop unconditionally, so this runs even though these are not
+#     the trocar task's own assets. The image is therefore not offline-safe.
+# The import check below confirms only that the module is importable. Arena's
+# registration needs the Isaac Sim app context, which is unavailable at build time.
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir "lightwheel-sdk==1.0.3" \
+    && /isaac-sim/python.sh -c "from lightwheel_sdk.loader import object_loader; print('lightwheel_sdk import OK (object_loader present)')"
+
+# AWS utilities
+# HyperPod lifecycle control needs the current instance-group/AMI API fields.
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir \
+    awscli==1.46.2 boto3==1.43.123 botocore==1.43.123
+
+# Importing Ray alone does not exercise its agents. This catches generated
+# protobuf/runtime incompatibilities before the image reaches a GPU node.
+COPY verify-ray-runtime.py /opt/verify-ray-runtime.py
+RUN ulimit -n 65536 && timeout 180 /isaac-sim/python.sh /opt/verify-ray-runtime.py
+
+WORKDIR /workspace
+
+# Both backends set the container command in the RayCluster spec and mount the
+# current entrypoint from a ConfigMap; this copy is a reference only.
+COPY entrypoint-eks.sh /workspace/
